@@ -38,6 +38,7 @@ PG_FILES = {
     "tests/test_commission_authority_import_paths.py",
     "tests/test_ops_browser_observation.py",
     "tests/test_certified_month_close.py",
+    "tests/test_monthly_personal_exclusions.py",
     "tests/test_monthly_fee_posting.py",
     "tests/test_finance_download_localization.py",
     "tests/test_finance_import_batch_locking.py",
