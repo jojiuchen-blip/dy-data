@@ -1,88 +1,131 @@
-name: Resume verified Tencent deployment
+name: Preview or apply reviewed October store evidence
 "on":
   workflow_dispatch:
+    inputs:
+      phase:
+        required: true
+        type: choice
+        options:
+          - prepare
+          - preview
+          - apply
+      recipient_pem64:
+        description: Public certificate for the private evidence receipt
+        required: true
+        type: string
+      sealed_facts:
+        description: Encrypted evidence manifest for the production recipient
+        required: false
+        type: string
+      preview_sha256:
+        description: Exact reviewed preview digest for the apply phase
+        required: false
+        type: string
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: dydata104-october-store-evidence
   cancel-in-progress: false
 jobs:
-  resume:
+  evidence:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 6
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+      PHASE: ${{ inputs.phase }}
+      RECIPIENT_PEM64: ${{ inputs.recipient_pem64 }}
+      SEALED_FACTS: ${{ inputs.sealed_facts }}
+      PREVIEW_SHA256: ${{ inputs.preview_sha256 }}
     steps:
-      - name: Verify immutable release evidence
+      - name: Process October-only dated store evidence
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          capture="$(mktemp)"
+          envelope="$(mktemp)"
+          certificate="$(mktemp)"
+          bootstrap="$(mktemp)"
+          trap 'rm -f -- "$capture" "$envelope" "$certificate" "$bootstrap"' EXIT
+          printf '%s' "$RECIPIENT_PEM64" | base64 --decode > "$certificate"
+          openssl x509 -in "$certificate" -noout -checkend 0
+          case "$PHASE" in
+            prepare) test -z "$SEALED_FACTS" && test -z "$PREVIEW_SHA256" ;;
+            preview) [[ "$SEALED_FACTS" =~ ^[A-Za-z0-9+/=]+$ ]] && test -z "$PREVIEW_SHA256" ;;
+            apply) [[ "$SEALED_FACTS" =~ ^[A-Za-z0-9+/=]+$ ]] && [[ "$PREVIEW_SHA256" =~ ^[0-9a-f]{64}$ ]] ;;
+            *) exit 2 ;;
+          esac
+          test "${#SEALED_FACTS}" -le 48000
+          printf 'phase=%q\nprivate_envelope=%q\nreviewed_preview=%q\n' \
+            "$PHASE" "$SEALED_FACTS" "$PREVIEW_SHA256" > "$bootstrap"
+          cat >> "$bootstrap" <<'REMOTE'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          python3 -c 'import json; d=json.load(open("/opt/dy-dashboard/logs/last-deploy.json")); assert d["environment"]=="production" and d["sha"]=="5631339931b34f0e70e0ca773a553984dbd19523"; print("production_release",d["sha"],d["ts"])'
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
+          evidence_path=/run/dydata104-october-20261130-e0c2de6b575c46aa
+          if [ "$phase" = prepare ]; then
+            test ! -L "$evidence_path"
+            mkdir -m 700 "$evidence_path"
+            openssl req -x509 -newkey rsa:3072 -sha256 -nodes \
+              -keyout "$evidence_path/inbound.key" -out "$evidence_path/inbound.pem" \
+              -days 1 -subj /CN=dydata104-october-evidence 2>/dev/null
+            printf 'PRODUCTION_RECIPIENT '
+            base64 -w0 "$evidence_path/inbound.pem"
+            printf '\n'
+            exit 0
+          fi
+          test ! -L "$evidence_path" && test -d "$evidence_path"
+          test ! -L "$evidence_path/inbound.key" && test -f "$evidence_path/inbound.key"
+          test ! -L "$evidence_path/inbound.pem" && test -f "$evidence_path/inbound.pem"
+          openssl x509 -in "$evidence_path/inbound.pem" -noout -checkend 0
+          manifest="$(mktemp "$evidence_path/manifest.XXXXXXXX")"
+          trap 'rm -f -- "$manifest"' EXIT
+          printf '%s' "$private_envelope" | base64 --decode \
+            | openssl cms -decrypt -binary -inform DER -recip "$evidence_path/inbound.pem" \
+                -inkey "$evidence_path/inbound.key" -out "$manifest"
+          test "$(wc -c < "$manifest")" -le 30000
+          python3 - "$manifest" <<'PY'
+          import json,sys
+          manifest=json.load(open(sys.argv[1]))
+          assert manifest["business_month"]=="2026-10"
+          assert manifest["qualification_content_sha256"]=="a611026e6e4f5c437a962096cc10d685473c4070556f9974921ec0c76763a705"
+          assert len(manifest["facts"])==15
+          assert len({row["key"] for row in manifest["facts"]})==15
+          assert all(row["kind"]=="account" and row["source"]=="reviewed_archived_account_binding" for row in manifest["facts"])
+          assert sum(row["source_values"]["reviewed_coupon_count"] for row in manifest["facts"])==38
+          print("reviewed_fact_count=15 reviewed_coupon_count=38")
+          PY
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
+          apply_options=()
+          if [ "$phase" = apply ]; then
+            apply_options=(--apply --preview-sha256 "$reviewed_preview")
+          elif [ "$phase" != preview ]; then
+            exit 2
           fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          DY_WEB_BASE_URL=https://dy-business-engine.com PUBLICATION_CPUS=0.6 PUBLICATION_MEMORY_LIMIT=640m \
+            timeout --signal=TERM --kill-after=8s 165s docker compose \
+            --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
+            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 publication-worker \
+            python -m scripts.ops.freeze_monthly_store_evidence --month 2026-10 \
+            --qualification-sha256 a611026e6e4f5c437a962096cc10d685473c4070556f9974921ec0c76763a705 \
+            --facts-file /dev/stdin "${apply_options[@]}" < "$manifest"
           REMOTE
+          workflow_status=0
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s" \
+            < "$bootstrap" > "$capture" 2>&1 || workflow_status=$?
+          openssl cms -encrypt -aes256 -binary -in "$capture" -outform DER -out "$envelope" "$certificate"
+          base64 -w 2200 "$envelope" | sed 's/^/SEALED_EVIDENCE_CHUNK /'
+          exit "$workflow_status"
