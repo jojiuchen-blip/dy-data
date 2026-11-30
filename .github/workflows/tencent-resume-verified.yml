@@ -1,88 +1,148 @@
-name: Resume verified Tencent deployment
+name: Verify whether unmatched October accounts had certified historical bindings
 "on":
   workflow_dispatch:
+    inputs:
+      phase:
+        required: true
+        type: choice
+        options:
+          - preview
+      recipient_pem64:
+        description: Public certificate for the private evidence receipt
+        required: true
+        type: string
+      sealed_facts:
+        description: Encrypted evidence manifest for the production recipient
+        required: false
+        type: string
+      preview_sha256:
+        description: Exact reviewed preview digest for the apply phase
+        required: false
+        type: string
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: dydata104-october-store-evidence
   cancel-in-progress: false
 jobs:
-  resume:
+  evidence:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 6
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+      PHASE: ${{ inputs.phase }}
+      RECIPIENT_PEM64: ${{ inputs.recipient_pem64 }}
+      SEALED_FACTS: ${{ inputs.sealed_facts }}
+      PREVIEW_SHA256: ${{ inputs.preview_sha256 }}
     steps:
-      - name: Verify immutable release evidence
+      - name: Read historical qualifications for the reviewed October seller list
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          capture="$(mktemp)"
+          envelope="$(mktemp)"
+          certificate="$(mktemp)"
+          bootstrap="$(mktemp)"
+          trap 'rm -f -- "$capture" "$envelope" "$certificate" "$bootstrap"' EXIT
+          printf '%s' "$RECIPIENT_PEM64" | base64 --decode > "$certificate"
+          openssl x509 -in "$certificate" -noout -checkend 0
+          case "$PHASE" in
+            prepare) test -z "$SEALED_FACTS" && test -z "$PREVIEW_SHA256" ;;
+            preview) [[ "$SEALED_FACTS" =~ ^[A-Za-z0-9+/=]+$ ]] && test -z "$PREVIEW_SHA256" ;;
+            apply) [[ "$SEALED_FACTS" =~ ^[A-Za-z0-9+/=]+$ ]] && [[ "$PREVIEW_SHA256" =~ ^[0-9a-f]{64}$ ]] ;;
+            *) exit 2 ;;
+          esac
+          test "${#SEALED_FACTS}" -le 48000
+          printf 'phase=%q\nprivate_envelope=%q\nreviewed_preview=%q\n' \
+            "$PHASE" "$SEALED_FACTS" "$PREVIEW_SHA256" > "$bootstrap"
+          cat >> "$bootstrap" <<'REMOTE'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          python3 -c 'import json; d=json.load(open("/opt/dy-dashboard/logs/last-deploy.json")); assert d["environment"]=="production" and d["sha"]=="5631339931b34f0e70e0ca773a553984dbd19523"; print("production_release",d["sha"],d["ts"])'
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
+          evidence_path=/run/dydata104-october-20261130-e0c2de6b575c46aa
+          test "$phase" = preview
+          test ! -L "$evidence_path" && test -d "$evidence_path"
+          test ! -L "$evidence_path/inbound.key" && test -f "$evidence_path/inbound.key"
+          test ! -L "$evidence_path/inbound.pem" && test -f "$evidence_path/inbound.pem"
+          openssl x509 -in "$evidence_path/inbound.pem" -noout -checkend 0
+          manifest="$(mktemp "$evidence_path/manifest.XXXXXXXX")"
+          trap 'rm -f -- "$manifest"' EXIT
+          printf '%s' "$private_envelope" | base64 --decode \
+            | openssl cms -decrypt -binary -inform DER -recip "$evidence_path/inbound.pem" \
+                -inkey "$evidence_path/inbound.key" -out "$manifest"
+          test "$(wc -c < "$manifest")" -le 30000
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          DY_WEB_BASE_URL=https://dy-business-engine.com PUBLICATION_CPUS=0.4 PUBLICATION_MEMORY_LIMIT=640m \
+            timeout --signal=TERM --kill-after=8s 95s docker compose \
+            --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
+            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$manifest:/run/october-seller-handles.json:ro" \
+            publication-worker python - <<'SELLER_AUDIT'
+          from collections import defaultdict
+          from datetime import UTC, datetime, timedelta
+          import json, re
+          from sqlalchemy import select, text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import AccountQualificationObservation, AccountQualificationSnapshot, RawAwemeBinding
+
+          cutoff=datetime(2026,10,31,16,tzinfo=UTC)
+          with open("/run/october-seller-handles.json",encoding="utf-8") as source:
+              ids=json.load(source)
+          assert isinstance(ids,list) and 75<=len(ids)<=100
+          assert all(isinstance(id,str) and re.fullmatch("[A-Za-z0-9_.-]{3,64}",id) for id in ids)
+          account_ids=set(ids)
+          observed=defaultdict(set)
+          old_bindings=defaultdict(set)
+          current_bindings=defaultdict(set)
+          factory=get_session_factory()
+          with factory() as session,session.begin():
+              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+              session.execute(text("SET LOCAL statement_timeout = '15s'"))
+              session.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+              observations=session.execute(select(AccountQualificationObservation.ended_at,AccountQualificationSnapshot.records_json)
+                  .join(AccountQualificationSnapshot,AccountQualificationSnapshot.content_sha256==AccountQualificationObservation.content_sha256)
+                  .where(AccountQualificationObservation.state=="success",AccountQualificationObservation.complete.is_(True),
+                         AccountQualificationObservation.ended_at<=cutoff,
+                         AccountQualificationObservation.ended_at>=cutoff-timedelta(days=14))
+                  .order_by(AccountQualificationObservation.ended_at.desc()).limit(48)).all()
+              for ended,records in observations:
+                  for row in records:
+                      key=str(row.get("douyin_id") or "")
+                      if key in account_ids:
+                          observed[key].add((str(ended),str(row.get("account_type") or ""), str(row.get("binding_status") or ""), str(row.get("account_id") or "")))
+              for row in session.scalars(select(RawAwemeBinding).where(RawAwemeBinding.douyin_id.in_(account_ids),RawAwemeBinding.created_at<cutoff)):
+                  p=row.raw_payload or {}
+                  kind=str(p.get("账号类型") or p.get("账户类型") or p.get("account_type") or "")
+                  stored=(kind,str(row.binding_status or ""),str(row.account_id or ""),str(row.poi_id or ""))
+                  if row.updated_at is not None and row.updated_at<=cutoff:
+                      old_bindings[row.douyin_id].add(stored)
+                  else:
+                      current_bindings[row.douyin_id].add(stored)
+          summary={"distinct_accounts":len(account_ids),"historical_complete_observations":len(observations),
+                   "found_in_historical_complete_observations":len(observed),"dated_typed_before_cutoff":sum(any(row[0] for row in items) for items in old_bindings.values()),
+                   "dated_typed_current":sum(any(row[0] for row in items) for items in current_bindings.values())}
+          print(json.dumps({"summary":summary,"observed":{k:sorted(v) for k,v in observed.items()},
+                           "old_bindings":{k:sorted(v) for k,v in old_bindings.items()},
+                           "current_bindings":{k:sorted(v) for k,v in current_bindings.items()}},ensure_ascii=False))
+          SELLER_AUDIT
           REMOTE
+          workflow_status=0
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s" \
+            < "$bootstrap" > "$capture" 2>&1 || workflow_status=$?
+          openssl cms -encrypt -aes256 -binary -in "$capture" -outform DER -out "$envelope" "$certificate"
+          base64 -w 2200 "$envelope" | sed 's/^/SEALED_EVIDENCE_CHUNK /'
+          exit "$workflow_status"
