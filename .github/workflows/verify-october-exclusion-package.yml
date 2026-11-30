@@ -1,0 +1,135 @@
+name: Verify exact October exclusion release after coverage fixture correction
+'on':
+  push:
+    branches:
+    - codex/dydata104-oct43-release-verification
+    paths:
+    - .github/workflows/verify-october-exclusion-package.yml
+permissions:
+  contents: read
+  actions: read
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  PYTHON_VERSION: '3.12'
+  NODE_VERSION: '22'
+jobs:
+  verify-release:
+    name: Verify release continuation
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+    - name: Check out the exact fixed application commit
+      uses: actions/checkout@v4
+      with:
+        ref: 56b681d07638ac16f2531ac0d73cf501dc46a353
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Verify unchanged application and record the two prior coverage failures
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        python - <<'PY'
+        import json, os, re, subprocess
+        from pathlib import Path
+
+        def capture(*args):
+            return subprocess.check_output(args, text=True, encoding="utf-8")
+
+        previous = "868ac37fa60a83f29e056de9500709bf38751908"
+        candidate = "56b681d07638ac16f2531ac0d73cf501dc46a353"
+        ci_run = "46352690744"
+        assert capture("git", "rev-parse", "HEAD").strip() == candidate
+        assert capture("git", "rev-parse", previous+"^{tree}").strip() == "bec5356e87aa45b9de4c735c8d9d3e68b7228bbe"
+        assert capture("git", "diff", "--name-only", previous, candidate).splitlines() == [
+            "tests/test_dydata104_ci_coverage.py"
+        ]
+        changes = capture("git", "diff", "--unified=0", previous, candidate, "--", "tests/test_dydata104_ci_coverage.py").splitlines()
+        assert [row for row in changes if row.startswith(("+", "-")) and not row.startswith(("+++", "---"))] == [
+            '+    "tests/test_monthly_personal_exclusions.py",'
+        ]
+        repo = os.environ["GITHUB_REPOSITORY"]
+        run = json.loads(capture("gh", "api", f"repos/{repo}/actions/runs/{ci_run}"))
+        assert run["head_sha"] == previous and run["event"] == "pull_request" and run["run_attempt"] == 1
+        assert run["status"] == "completed" and run["conclusion"] == "failure"
+        jobs = json.loads(capture("gh", "api", f"repos/{repo}/actions/runs/{ci_run}/attempts/1/jobs"))["jobs"]
+        verify = next(job for job in jobs if job["name"] == "Verify")
+        stages = verify["steps"]
+        stop = next(i for i, step in enumerate(stages) if step["name"] == "Run tests")
+        assert [step["name"] for step in stages if step["conclusion"] == "failure"] == ["Run tests"]
+        assert all(step["conclusion"] == "success" for step in stages[:stop])
+        failed_log = capture("gh", "run", "view", ci_run, "--attempt", "1", "--log-failed")
+        failures = set(re.findall(r"\bFAILED (tests/[^\s]+)", failed_log))
+        assert failures == {
+            "tests/test_dydata104_ci_coverage.py::test_opt_in_databases_and_explicit_cases_are_verified_before_release[ci-cd.yml]",
+            "tests/test_dydata104_ci_coverage.py::test_opt_in_databases_and_explicit_cases_are_verified_before_release[tencent-lighthouse-deploy.yml]",
+        }, failures
+        assert re.search(r"\b2 failed, 6217 passed, 632 skipped\b", failed_log)
+        print(f"Prior verification {ci_run} exercised the same application files. The only changes repair the two failed assertions.")
+        PY
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: pip
+        cache-dependency-path: requirements.txt
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: npm
+        cache-dependency-path: apps/web/package-lock.json
+    - name: Install frontend dependencies
+      working-directory: apps/web
+      run: npm ci
+    - name: Run corrected CI coverage contract
+      run: python -m pytest -q tests/test_dydata104_ci_coverage.py
+    - name: Verify large-scope exports through Nginx
+      env:
+        DY_TEST_NGINX: '1'
+      run: |
+        docker pull nginx:1.27-alpine
+        python -m pytest tests/test_dydata105_export_nginx.py -q
+    - name: Build frontend
+      working-directory: apps/web
+      run: npm run build
+    - name: Build API Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/api/Dockerfile -t dy-dashboard-api:ci .
+    - name: Smoke test built API Docker image
+      env:
+        DY_API_IMAGE_SMOKE_IMAGE: dy-dashboard-api:ci
+      run: python -m pytest tests/test_api_image_runtime.py -q
+    - name: Build Worker Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/worker/Dockerfile -t dy-dashboard-worker:ci .
+    - name: Build Browser Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f deploy/browser/Dockerfile -t dy-dashboard-browser:ci .
+    - name: Verify browser image dependency compatibility
+      timeout-minutes: 5
+      run: |
+        mkdir -p logs/ci
+        docker run --rm --network none --entrypoint python3 dy-dashboard-browser:ci -c 'from importlib.metadata import version; from pathlib import Path; import PIL; from PIL import Image; assert PIL.__version__ == version("Pillow") == "13.0.0"; assert all(Path(module.__file__).resolve().is_relative_to("/usr/local/lib") for module in (PIL, Image))'
+        docker run --rm --network none --entrypoint python3 -v "$PWD/tests/test_browser_image_dependency_compat.py:/tmp/test_browser_image_dependency_compat.py:ro" -v "$PWD/logs/ci:/verification" dy-dashboard-browser:ci -m pytest -q -ra -p no:cacheprovider /tmp/test_browser_image_dependency_compat.py --junitxml=/verification/dydata104-browser-image.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser image gate must execute exactly three tests"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser image gate must not skip or fail selected tests"'
+        python -c 'import xml.etree.ElementTree as E; cases = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testcase")); executed = {c.get("name", "") for c in cases if c.get("classname", "").endswith("test_browser_image_dependency_compat") and not any(c.find(status) is not None for status in ("skipped", "failure", "error"))}; image_required = {"test_browser_pillow_rgb_image_round_trip[PNG]", "test_browser_pillow_rgb_image_round_trip[TIFF]", "test_browser_requests_urllib3_pool_handles_regular_and_chunked_responses"}; assert image_required <= executed, "browser image compatibility cases were not executed successfully"'
+    - name: Verify browser process recovery in the built image
+      timeout-minutes: 10
+      env:
+        DY_BROWSER_RECOVERY_IMAGE: dy-dashboard-browser:ci
+      run: |
+        mkdir -p logs/ci
+        python -m pytest -q -ra tests/test_browser_process_recovery_image.py --junitxml=logs/ci/dydata104-browser-recovery.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-recovery.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser recovery gate must execute three real process recovery cases"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser recovery gate must not skip or fail selected tests"'
+    - name: Upload DYDATA-104 browser image verification receipt
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dydata104-browser-image-${{ github.job }}-${{ github.sha }}
+        path: |
+          logs/ci/dydata104-browser-image.xml
+          logs/ci/dydata104-browser-recovery.xml
+        if-no-files-found: warn
+    - name: Build Web Docker image
+      run: docker build -f apps/web/Dockerfile -t dy-dashboard-web:ci apps/web
