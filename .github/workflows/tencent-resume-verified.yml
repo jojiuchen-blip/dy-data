@@ -14,7 +14,7 @@ concurrency:
 jobs:
   read-only:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -23,7 +23,7 @@ jobs:
       RECIPIENT_PEM64: ${{ inputs.recipient_pem64 }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Read only the certified October job and aggregate exceptions
+      - name: Reproduce the certified October scope read only
         run: |
           set -euo pipefail
           install -m 700 -d ~/.ssh
@@ -46,59 +46,188 @@ jobs:
           set -euo pipefail
           python3 -c 'import json; d=json.load(open("/opt/dy-dashboard/logs/last-deploy.json")); assert d["environment"]=="production" and d["sha"]=="5631339931b34f0e70e0ca773a553984dbd19523"; print("production_release",d["sha"],d["ts"])'
           cd /opt/dy-dashboard/repo
-          DY_WEB_BASE_URL=https://dy-business-engine.com docker compose \
+          DY_WEB_BASE_URL=https://dy-business-engine.com PUBLICATION_CPUS=0.6 PUBLICATION_MEMORY_LIMIT=640m \
+            timeout --signal=TERM --kill-after=8s 390s docker compose \
             --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
-            exec -T postgres sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At' <<'SQL'
-          BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-          SET LOCAL statement_timeout = '22s';
-          SET LOCAL lock_timeout = '2s';
-          SET LOCAL idle_in_transaction_session_timeout = '30s';
-          SELECT json_build_object(
-            'month_close_job', m.source_job_id, 'updated_utc', m.updated_at,
-            'completed', m.is_complete, 'unscoped_issue_count', m.unscoped_issue_count,
-            'blocked_store_count', jsonb_array_length(m.blocked_store_ids::jsonb),
-            'qualification_content', q.content_sha256, 'job_status', j.status,
-            'recorded_outcome', j.metadata_json->'monthly_close_outcome')
-          FROM settlement_month_close m JOIN account_qualification_version q
-            ON q.version_id=m.qualification_version_id
-          LEFT JOIN job_runs j ON j.job_id=m.source_job_id
-          WHERE m.business_month='2026-10';
-          SELECT json_build_object('month_job', job_id, 'status', status, 'started', started_at,
-            'finished', finished_at, 'error_code', error_code, 'outcome', metadata_json->'monthly_close_outcome')
-          FROM job_runs
-          WHERE job_id LIKE 'settlement-month-close-2026-10-%'
-          ORDER BY started_at DESC LIMIT 7;
-          SELECT json_build_object('month', statement_month, 'official_current', count(*),
-            'stores', count(DISTINCT store_id), 'frozen', count(*) FILTER (WHERE monthly_close_input_sha256 IS NOT NULL))
-          FROM settlement_statement WHERE statement_month BETWEEN '2026-08' AND '2026-10' AND is_current
-          GROUP BY statement_month ORDER BY statement_month;
-          SELECT json_build_object('kind', i.issue_type, 'reason', i.raw_context_json->>'reason_code',
-            'direction', i.raw_context_json->>'fee_direction', 'sku_state', i.raw_context_json->>'scope_state',
-            'n', count(*), 'coupons', count(DISTINCT i.coupon_id), 'orders', count(DISTINCT i.order_id),
-            'has_source_account_id', count(*) FILTER (WHERE nullif(o.owner_account_id,'') IS NOT NULL),
-            'has_source_douyin_id', count(*) FILTER (WHERE nullif(o.owner_douyin_uid,'') IS NOT NULL),
-            'has_source_name', count(*) FILTER (WHERE nullif(o.owner_account_name,'') IS NOT NULL),
-            'has_intention_poi', count(*) FILTER (WHERE nullif(o.intention_poi_id,'') IS NOT NULL))
-          FROM settlement_month_close m JOIN data_quality_issues i ON i.source_run_id=m.source_job_id
-          LEFT JOIN raw_douyin_orders o ON o.order_id=i.order_id
-          WHERE m.business_month='2026-10' AND i.severity='error'
-          GROUP BY i.issue_type, i.raw_context_json->>'reason_code', i.raw_context_json->>'fee_direction',
-            i.raw_context_json->>'scope_state'
-          ORDER BY count(*) DESC LIMIT 50;
-          SELECT json_build_object('store_evidence', e.version_id, 'created', e.created_at,
-            'facts', jsonb_array_length(e.records_json::jsonb),
-            'kinds', (SELECT jsonb_object_agg(kind,n) FROM (
-              SELECT f->>'kind' AS kind, count(*) AS n FROM jsonb_array_elements(e.records_json::jsonb) f
-              GROUP BY f->>'kind') t))
-          FROM monthly_store_evidence_snapshot e JOIN account_qualification_version q
-            ON q.version_id=e.qualification_version_id
-          WHERE q.business_month='2026-10'
-          ORDER BY e.created_at DESC LIMIT 4;
-          ROLLBACK;
-          SQL
+            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 publication-worker python - <<'PY'
+          """Read the certified October scope and the evidence available for its exceptions."""
+
+          from collections import Counter, defaultdict
+          from datetime import date
+          import json
+
+          from sqlalchemy import case, select, text
+
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import (
+              AccountQualificationSnapshot, DataQualityIssue, DimStore, JobRun,
+              RawDouyinOrder, RawDouyinOrderCoupon, SettlementFeeResult,
+              SettlementFeeResultCurrent, SettlementMonthClose, SkuFeeRule,
+          )
+          from apps.worker import monthly_close_scope as close_scope
+          from apps.worker.account_qualification import frozen_version
+          from apps.worker.monthly_store_evidence import frozen_store_evidence
+          from apps.worker.settlement import select_coupon_ids_by_verify_business_month
+
+
+          MONTH = "2026-10"
+
+
+          def report(session):
+              certificate = session.get(SettlementMonthClose, MONTH)
+              if certificate is None or certificate.is_complete:
+                  raise RuntimeError("October is no longer in the expected incomplete state")
+              version = frozen_version(session, MONTH)
+              evidence = frozen_store_evidence(session, qualification_version=version)
+              source = session.get(JobRun, certificate.source_job_id)
+              source_meta = source.metadata_json if source is not None else {}
+              issues = list(session.scalars(select(DataQualityIssue).where(
+                  DataQualityIssue.source_run_id == certificate.source_job_id,
+                  DataQualityIssue.severity == "error",
+              )))
+              primary = select_coupon_ids_by_verify_business_month(session, MONTH, monthly=True)
+              original_resolver = close_scope._exact_issue_stores
+              resolution = {}
+
+              def trace(db, coupon, direction, *, month, verify_id):
+                  key = (coupon, direction, verify_id)
+                  if key not in resolution:
+                      resolution[key] = original_resolver(db, coupon, direction, month=month, verify_id=verify_id)
+                  return resolution[key]
+
+              close_scope._exact_issue_stores = trace
+              try:
+                  replay = close_scope.inspect_month_close_scope(
+                      session,
+                      month=MONTH,
+                      calculation_run_id=certificate.source_job_id,
+                      qualification_version_id=certificate.qualification_version_id,
+                      coupon_ids=primary,
+                  )
+              finally:
+                  close_scope._exact_issue_stores = original_resolver
+
+              historical_candidates = {}
+              unidentified = set()
+              for issue in issues:
+                  if close_scope._is_confirmed_exclusion(issue):
+                      continue
+                  context = issue.raw_context_json or {}
+                  direction = context.get("fee_direction")
+                  key = (issue.coupon_id, direction)
+                  mapped = resolution.get((*key, context.get("verify_id")))
+                  if not mapped:
+                      unidentified.add(key)
+                  aggregate_key = (*key, issue.issue_type, context.get("reason_code"))
+                  historical_candidates[aggregate_key] = (issue, mapped)
+
+              coupon_ids = {key[0] for key in historical_candidates if key[0]} | set(primary)
+              coupons = dict(session.execute(select(
+                  RawDouyinOrderCoupon.coupon_id, RawDouyinOrderCoupon.order_id,
+              ).where(RawDouyinOrderCoupon.coupon_id.in_(coupon_ids))).all())
+              missing_coupons = {(coupon, 0) for coupon in set(primary) - set(coupons)}
+              stale_results = session.execute(select(
+                  SettlementFeeResult.coupon_id, SettlementFeeResult.fee_direction,
+                  case((SettlementFeeResult.fee_direction == 1, SettlementFeeResult.sale_store_id),
+                       else_=SettlementFeeResult.verify_store_id),
+              ).join(SettlementFeeResultCurrent,
+                     SettlementFeeResultCurrent.fee_result_id == SettlementFeeResult.fee_result_id)
+                .where(SettlementFeeResult.original_business_month == MONTH,
+                       close_scope.unfrozen_monthly_fee_condition(),
+                       ~close_scope.monthly_fee_evidence_condition(
+                           version, store_evidence_version_id=evidence.version_id))).all()
+              recorded_keys = {(issue.coupon_id, (issue.raw_context_json or {}).get("fee_direction"))
+                               for issue in issues}
+              extra_unscoped = [(coupon, direction, store) for coupon, direction, store in stale_results
+                                if (coupon, direction) not in recorded_keys]
+
+              order_ids = {issue.order_id or coupons.get(issue.coupon_id)
+                           for issue, _ in historical_candidates.values()}
+              orders = {row.order_id: row for row in session.scalars(select(RawDouyinOrder)
+                        .where(RawDouyinOrder.order_id.in_(order_ids - {None})))}
+              cut = date.fromisoformat(MONTH + "-31")
+              histories = defaultdict(list)
+              for rule in session.execute(select(SkuFeeRule.sku_id, SkuFeeRule.effective_date, SkuFeeRule.rule_status)
+                          .where(SkuFeeRule.sku_id.in_({o.sku_id for o in orders.values() if o.sku_id}),
+                                 SkuFeeRule.effective_date <= cut)
+                          .order_by(SkuFeeRule.sku_id, SkuFeeRule.effective_date)):
+                  histories[rule.sku_id].append((str(rule.effective_date), rule.rule_status))
+
+              exceptions = []
+              stats = defaultdict(set)
+              sku_groups = defaultdict(set)
+              for (_, direction, kind, reason), (issue, candidates) in historical_candidates.items():
+                  source_order = issue.order_id or coupons.get(issue.coupon_id)
+                  order = orders.get(source_order)
+                  sku = order.sku_id if order is not None else None
+                  history = histories.get(sku, [])
+                  category = reason or kind
+                  stats[(category, "bounded" if candidates else "unbounded")].add((issue.coupon_id, direction))
+                  if not candidates:
+                      sku_groups[(category, "has_active_rate_history" if any(status == 1 for _, status in history)
+                                  else "no_active_rate_history")].add((issue.coupon_id, direction))
+                  # Keep the affected store names even when the fee side is still unbounded.
+                  exceptions.append({
+                      "order": source_order, "coupon": issue.coupon_id, "direction": direction,
+                      "reason": category, "candidate_stores": sorted(candidates or ()),
+                      "sku": sku, "rate_history": history,
+                      "sale": str(order.sale_time or order.pay_time or "") if order else None,
+                      "seller_name": order.owner_account_name if order else None,
+                      "seller_account": order.owner_account_id if order else None,
+                      "seller_douyin": order.owner_douyin_uid if order else None,
+                  })
+
+              store_ids = set(replay.blocked_store_ids)
+              store_names = dict(session.execute(select(DimStore.store_id, DimStore.store_name)
+                                 .where(DimStore.store_id.in_(store_ids))).all())
+              roster = session.get(AccountQualificationSnapshot, version.content_sha256)
+              roster_rows = [{key: row.get(key) for key in (
+                  "account_id", "douyin_id", "douyin_nickname", "poi_id", "store_id",
+                  "account_type", "binding_status",
+              )} for row in roster.records_json]
+              return {
+                  "certificate": {
+                      "job": certificate.source_job_id, "unscoped": certificate.unscoped_issue_count,
+                      "blocked_stores": len(certificate.blocked_store_ids),
+                      "qualification": version.content_sha256, "cutoff": str(version.cutoff_at),
+                      "evidence": evidence.version_id, "job_scope": source_meta.get("monthly_close_outcome"),
+                  },
+                  "replay": {
+                      "unscoped": replay.unscoped_issue_count, "blocked_stores": len(replay.blocked_store_ids),
+                      "same_blocked_ids": set(certificate.blocked_store_ids) == store_ids,
+                      "explicit_unresolved": len(unidentified),
+                      "gaps_without_a_coupon": len(missing_coupons),
+                      "stale_without_recomputed_issue": len(extra_unscoped),
+                  },
+                  "reason_counts": [{"reason": r, "scope": s, "entries": len(keys),
+                                     "coupons": len({c for c, _ in keys})}
+                                    for (r, s), keys in sorted(stats.items())],
+                  "unscoped_rate_history": [{"reason": r, "rate": s, "entries": len(keys)}
+                                            for (r, s), keys in sorted(sku_groups.items())],
+                  "exceptions": exceptions,
+                  "unbounded_missing_coupons": sorted(missing_coupons),
+                  "unbounded_stale": extra_unscoped,
+                  "blocked_store_names": store_names,
+                  "roster": roster_rows,
+              }
+
+
+          def main():
+              factory = get_session_factory()
+              if factory is None:
+                  raise RuntimeError("No application database session factory")
+              with factory() as session, session.begin():
+                  session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout = '15s'"))
+                  session.execute(text("SET LOCAL lock_timeout = '1500ms'"))
+                  result = report(session)
+              print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+
+
+          if __name__ == "__main__":
+              main()
+          PY
           REMOTE
-          openssl cms -encrypt -aes256 -binary -in "$capture" -outform DER -out "$envelope" "$certificate"
-          printf 'SEALED_OCTOBER_READBACK '
-          base64 -w0 "$envelope"
-          printf '\n'
+          gzip -c "$capture" | openssl cms -encrypt -aes256 -binary -outform DER -out "$envelope" "$certificate"
+          base64 -w 2200 "$envelope" | sed 's/^/SEALED_OCTOBER_CHUNK /'
           exit "$readback_status"
