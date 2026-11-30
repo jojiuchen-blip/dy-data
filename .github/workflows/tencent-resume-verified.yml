@@ -106,19 +106,83 @@ jobs:
           print("reviewed_fact_count=15 reviewed_coupon_count=38")
           PY
           cd /opt/dy-dashboard/repo
-          apply_options=()
-          if [ "$phase" = apply ]; then
-            apply_options=(--apply --preview-sha256 "$reviewed_preview")
-          elif [ "$phase" != preview ]; then
-            exit 2
-          fi
           DY_WEB_BASE_URL=https://dy-business-engine.com PUBLICATION_CPUS=0.6 PUBLICATION_MEMORY_LIMIT=640m \
             timeout --signal=TERM --kill-after=8s 165s docker compose \
             --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
-            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 publication-worker \
-            python -m scripts.ops.freeze_monthly_store_evidence --month 2026-10 \
-            --qualification-sha256 a611026e6e4f5c437a962096cc10d685473c4070556f9974921ec0c76763a705 \
-            --facts-file /dev/stdin "${apply_options[@]}" < "$manifest"
+            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$manifest:/run/approved-october-evidence.json:ro" \
+            publication-worker python - "$phase" "$reviewed_preview" <<'BILLING_EVIDENCE'
+          import json
+          from collections import Counter
+          import sys
+
+          from sqlalchemy import text
+
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker.account_qualification import frozen_version
+          from apps.worker.monthly_store_evidence import (
+              CONFIRMED_ACCOUNT_SOURCE, _digest, freeze_store_evidence,
+              frozen_store_evidence, preview_store_evidence,
+          )
+
+          phase, reviewed = sys.argv[1:]
+          with open("/run/approved-october-evidence.json", encoding="utf-8") as source:
+              reviewed_input = json.load(source)
+          facts = [{**row, "reviewed_by": reviewed_input["reviewed_by"]} for row in reviewed_input["facts"]]
+          factory = get_session_factory()
+          if factory is None:
+              raise RuntimeError("No application database session factory")
+          with factory() as session, session.begin():
+              if phase == "preview":
+                  session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+              session.execute(text("SET LOCAL statement_timeout = '30s'"))
+              session.execute(text("SET LOCAL lock_timeout = '2s'"))
+              if phase == "apply" and not session.scalar(text("SELECT pg_try_advisory_xact_lock(7462180072)")):
+                  raise RuntimeError("Another evidence operation holds the month-end evidence lock")
+              version = frozen_version(session, "2026-10")
+              if version.content_sha256 != reviewed_input["qualification_content_sha256"]:
+                  raise RuntimeError("October qualification drifted")
+              previous = frozen_store_evidence(session, qualification_version=version)
+              if previous.version_id != "store-evidence-5de73829bc881970e7b27b91d03d2231de7bd6b2e1d444fe476cb17319b10bfb":
+                  raise RuntimeError("October evidence changed since the scope audit")
+              for row in facts:
+                  own = previous.account_store_ids(row["key"])
+                  mapped = previous.poi_store_ids(row["source_values"]["poi_id"])
+                  if (own | mapped) - {row["store_id"]}:
+                      raise RuntimeError("An archived binding conflicts with frozen account or POI evidence")
+
+              # The generator automatically preserves reviewed business confirmations.
+              # Pass all other existing reviewed records to retain historical aliases
+              # and prevent current dimensions from retracting previously frozen facts.
+              retained = [row for row in previous.records if row.get("source") != CONFIRMED_ACCOUNT_SOURCE]
+              requested = [*retained, *facts]
+              preview = preview_store_evidence(session, qualification_version=version, facts=requested)
+              before_ids = {_digest(row) for row in previous.records}
+              after_ids = {_digest(row) for row in preview["records"]}
+              if before_ids - after_ids:
+                  raise RuntimeError("Preview would drop previously frozen store or alias evidence")
+              added = [row for row in preview["records"] if _digest(row) not in before_ids]
+              expected = {(row["key"], row["store_id"]) for row in facts}
+              if len(added) != 15 or any(row["kind"] != "account" for row in added) or {
+                  (row["key"], row["store_id"]) for row in added
+              } != expected:
+                  raise RuntimeError(f"Unexpected October evidence preview delta: {dict(Counter(row['kind'] for row in added))}")
+              applied = None
+              if phase == "apply":
+                  if preview["content_sha256"] != reviewed:
+                      raise RuntimeError("October evidence preview changed after review")
+                  applied = freeze_store_evidence(session, qualification_version=version, facts=requested,
+                                                 expected_content_sha256=reviewed)
+              receipt = {
+                  "phase": phase, "month": version.business_month, "before": previous.version_id,
+                  "new_sha256": preview["content_sha256"], "prior_facts": len(previous.records),
+                  "next_facts": len(preview["records"]), "added_account_facts": len(added),
+                  "preserved_aliases": sum(row["kind"] == "alias" for row in preview["records"]),
+                  "reviewed_coupon_count": sum(row["source_values"]["reviewed_coupon_count"] for row in facts),
+                  "applied_version": applied.version_id if applied else None,
+              }
+          print(json.dumps(receipt, sort_keys=True))
+          BILLING_EVIDENCE
           REMOTE
           workflow_status=0
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
