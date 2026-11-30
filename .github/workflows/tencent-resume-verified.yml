@@ -1,4 +1,4 @@
-name: Request the normal October recalculation for reviewed evidence
+name: Retry the reviewed October close after the POI plan timeout
 "on":
   workflow_dispatch:
     inputs:
@@ -51,9 +51,10 @@ jobs:
             --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
             run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 publication-worker python - <<'PY'
           import json
+          import re
           from datetime import UTC, datetime, timedelta
 
-          from sqlalchemy import select, text
+          from sqlalchemy import event, select, text
 
           from apps.api.dy_api.db import get_session_factory
           from apps.api.dy_api.models import ComponentHeartbeat, JobRun
@@ -98,6 +99,33 @@ jobs:
               print(json.dumps({"dispatch":"deferred","reason":"daily_batch_or_heavy_work_pending"}))
               raise SystemExit(0)
 
+          # Compare the exact timed-out query's plans in the dispatch transaction.
+          # Planner settings are transaction-local in this one-off connection.
+          engine = factory.kw["bind"]
+          plan_checked = False
+
+          def inspect_poi_statement(conn, cursor, statement, parameters, context, executemany):
+              global plan_checked
+              if plan_checked or executemany or not re.match(
+                  r"\s*SELECT\s+dim_store_poi_mappings\.poi_id,\s+dim_store_poi_mappings\.store_id",
+                  statement, re.IGNORECASE
+              ) or "month_close_candidates" not in statement:
+                  return
+              with cursor.connection.cursor() as observer:
+                  observer.execute("EXPLAIN (FORMAT JSON) " + statement, parameters)
+                  default = observer.fetchone()[0][0]["Plan"]
+                  observer.execute("SET LOCAL enable_nestloop = off")
+                  observer.execute("EXPLAIN (FORMAT JSON) " + statement, parameters)
+                  alternate = observer.fetchone()[0][0]["Plan"]
+                  def node_count(plan, name):
+                      return int(plan["Node Type"] == name) + sum(node_count(child, name) for child in plan.get("Plans", []))
+                  print(json.dumps({"query":"october_poi_scope",
+                      "default_cost":default["Total Cost"],"alternative_cost":alternate["Total Cost"],
+                      "default_nested_loops":node_count(default,"Nested Loop"),
+                      "alternative_nested_loops":node_count(alternate,"Nested Loop")}), flush=True)
+              plan_checked = True
+
+          event.listen(engine, "before_cursor_execute", inspect_poi_statement)
           job_id = ensure_month_close_job(factory, now=now, bounded=True)
           if not job_id:
               print(json.dumps({"dispatch":"deferred","reason":"normal_month_close_discovery_did_not_admit"}))
