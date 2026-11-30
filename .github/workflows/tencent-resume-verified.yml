@@ -1,88 +1,119 @@
-name: Resume verified Tencent deployment
+name: Request the normal October recalculation for reviewed evidence
 "on":
   workflow_dispatch:
+    inputs:
+      recipient_pem64:
+        description: Ephemeral public certificate for returning the private audit
+        required: true
+        type: string
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: dydata104-october-month-close
   cancel-in-progress: false
 jobs:
-  resume:
+  read-only:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 17
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+      RECIPIENT_PEM64: ${{ inputs.recipient_pem64 }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: Request the normal certified October job if the resident worker can admit it
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
+          umask 077
+          capture="$(mktemp)"
+          envelope="$(mktemp)"
+          certificate="$(mktemp)"
+          trap 'rm -f -- "$capture" "$envelope" "$certificate"' EXIT
+          printf '%s' "$RECIPIENT_PEM64" | base64 --decode > "$certificate"
+          openssl x509 -in "$certificate" -noout -checkend 0
+          readback_status=0
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s" >"$capture" 2>&1 <<'REMOTE' || readback_status=$?
+          set -euo pipefail
+          python3 -c 'import json; d=json.load(open("/opt/dy-dashboard/logs/last-deploy.json")); assert d["environment"]=="production" and d["sha"]=="5631339931b34f0e70e0ca773a553984dbd19523"; print("production_release",d["sha"],d["ts"])'
+          cd /opt/dy-dashboard/repo
+          DY_WEB_BASE_URL=https://dy-business-engine.com PUBLICATION_CPUS=0.6 PUBLICATION_MEMORY_LIMIT=640m \
+            timeout --signal=TERM --kill-after=8s 930s docker compose \
+            --env-file /opt/dy-dashboard/env/production.env -f deploy/compose.yaml \
+            run --rm --no-deps -T -e PYTHONDONTWRITEBYTECODE=1 publication-worker python - <<'PY'
+          import json
+          from datetime import UTC, datetime, timedelta
+
+          from sqlalchemy import select, text
+
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import ComponentHeartbeat, JobRun
+          from apps.worker.account_qualification import frozen_version
+          from apps.worker.month_close import ensure_month_close_job, previous_business_month
+          from apps.worker.monthly_store_evidence import frozen_store_evidence
+          from apps.worker.scheduler import _month_close_discovery_deferred
+          from src.dy_data.settlement_schedule import monthly_settlement_enabled
+
+          month = "2026-10"
+          target_evidence = "store-evidence-8304a431ce3f41c5099ac3d305e4a5da8a42b842ffb96c8146d90c82211149cc"
+          now = datetime.now(UTC)
+          if not monthly_settlement_enabled() or previous_business_month(now) != month:
+              raise RuntimeError("Refusing dispatch outside the current certified October window")
+          factory = get_session_factory()
+          with factory() as session:
+              session.execute(text("SET TRANSACTION READ ONLY"))
+              session.execute(text("SET LOCAL lock_timeout = '1s'"))
+              session.execute(text("SET LOCAL statement_timeout = '10s'"))
+              frozen = frozen_version(session, month)
+              evidence = frozen_store_evidence(session, qualification_version=frozen)
+              if evidence.version_id != target_evidence:
+                  raise RuntimeError("October evidence changed since the reviewed apply")
+              guard_rows = session.scalars(select(ComponentHeartbeat)
+                  .where(ComponentHeartbeat.component_type == "worker",
+                         ComponentHeartbeat.last_heartbeat_at >= now - timedelta(seconds=20))
+                  .order_by(ComponentHeartbeat.last_heartbeat_at.desc()).limit(5)).all()
+              guards = [(row.activity_json or {}).get("resource_guard") for row in guard_rows]
+              guards = [guard for guard in guards if isinstance(guard, dict)]
+              if not guards or not all(guard.get("allow_daily") and guard.get("allow_history") for guard in guards):
+                  print(json.dumps({"dispatch":"deferred","reason":"resident_worker_resource_guard"}))
+                  raise SystemExit(0)
+              jobs = session.scalars(select(JobRun)
+                  .where(JobRun.job_id.like("settlement-month-close-2026-10-%"))
+                  .order_by(JobRun.started_at.desc()).limit(10)).all()
+              for job in jobs:
+                  if (job.metadata_json or {}).get("store_evidence_version_id") == target_evidence:
+                      print(json.dumps({"dispatch":"already_exists","job":job.job_id,"status":job.status}))
+                      raise SystemExit(0)
+
+          if _month_close_discovery_deferred(factory):
+              print(json.dumps({"dispatch":"deferred","reason":"daily_batch_or_heavy_work_pending"}))
+              raise SystemExit(0)
+
+          job_id = ensure_month_close_job(factory, now=now, bounded=True)
+          if not job_id:
+              print(json.dumps({"dispatch":"deferred","reason":"normal_month_close_discovery_did_not_admit"}))
+              raise SystemExit(0)
+          with factory() as session:
+              session.execute(text("SET TRANSACTION READ ONLY"))
+              job = session.get(JobRun, job_id)
+              meta = job.metadata_json or {}
+              if not job_id.startswith("settlement-month-close-2026-10-") or meta.get("store_evidence_version_id") != target_evidence:
+                  raise RuntimeError("Discovery did not return the reviewed October evidence job")
+              print(json.dumps({"dispatch":"accepted","job":job.job_id,"status":job.status,
+                                "evidence":meta["store_evidence_version_id"]}))
+          PY
+          REMOTE
+          openssl cms -encrypt -aes256 -binary -in "$capture" -outform DER -out "$envelope" "$certificate"
+          printf 'SEALED_OCTOBER_READBACK '
+          base64 -w0 "$envelope"
+          printf '\n'
+          exit "$readback_status"
