@@ -3177,6 +3177,10 @@ def rebuild_dual_fee_results(
     current results are left untouched during an ordinary repeat run; an explicit
     recalculation creates a new version and switches only an unlocked pointer.
     """
+    from apps.worker.monthly_personal_exclusions import (
+        DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE, PersonalCouponExclusionError,
+        load_personal_coupon_exclusions, validate_personal_coupon_exclusion,
+    )
 
     bounded_coupon_ids: tuple[str, ...] | None = None
     if coupon_ids is not None:
@@ -3201,7 +3205,9 @@ def rebuild_dual_fee_results(
         )
     coupons = list(session.scalars(coupon_query))
     frozen_directions = defaultdict(set)
+    personal_exclusions = {}
     if accounting_month is not None:
+        personal_exclusions = load_personal_coupon_exclusions(session, accounting_month)
         for coupon_id, fee_direction in session.execute(select(
             SettlementStatementEntry.coupon_id, SettlementStatementEntry.fee_direction,
         ).join(SettlementStatement, SettlementStatement.statement_id == SettlementStatementEntry.statement_id)
@@ -3251,6 +3257,31 @@ def rebuild_dual_fee_results(
         monthly_verify = None
         if accounting_month is not None:
             verify, unproven_verify = _monthly_verify_for_close(session, coupon.coupon_id, accounting_month)
+            approval = personal_exclusions.get(coupon.coupon_id)
+            observation = verify or unproven_verify
+            if (approval is not None and observation is not None
+                    and _business_month(observation.verify_time) == accounting_month):
+                context = {"business_month": accounting_month, "approval_id": approval.audit_id,
+                           "verify_id": observation.verify_id}
+                try:
+                    still_excluded = validate_personal_coupon_exclusion(
+                        session, approval, coupon=coupon, order=order,
+                        verify=verify, business_month=accounting_month,
+                    )
+                except PersonalCouponExclusionError as exc:
+                    blocked_count += _block_dual_fee(
+                        session, calculation_run_id, coupon, order, DRIFT_ISSUE_TYPE,
+                        "个人经营号排除依据或财务记录已变化，待重新审核。",
+                        directions=directions, context={**context, "reason_code": str(exc)},
+                    )
+                    continue
+                if still_excluded:
+                    blocked_count += _block_dual_fee(
+                        session, calculation_run_id, coupon, order, PERSONAL_EXCLUSION_ISSUE,
+                        "已审核为个人经营号，仅从指定账期排除。",
+                        directions=directions, context=context,
+                    )
+                    continue
             if unproven_verify is not None and _business_month(unproven_verify.verify_time) == accounting_month:
                 blocked_count += _block_dual_fee(
                     session, calculation_run_id, coupon, order, "dual_fee_cancelled_verify_basis_unproven",
@@ -3414,6 +3445,40 @@ def _materialize_dual_fee_direction(
             raise NewFeeQuoteError("correction quote has unproven verification evidence")
     verify = monthly_verify if accounting_month is not None else _select_valid_verify_record(session, coupon.coupon_id)
     verify_month = _business_month(verify.verify_time) if verify is not None and verify.verify_time is not None else None
+    if verify_month is not None and verify_month >= "2026-10" and (quote_only or accounting_month is None):
+        from apps.worker.monthly_personal_exclusions import (
+            DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE, PersonalCouponExclusionError,
+            load_personal_coupon_exclusions, validate_personal_coupon_exclusion,
+        )
+
+        if quote_only:
+            approvals = load_personal_coupon_exclusions(session, verify_month)
+        else:
+            cache = session.info.setdefault("personal_coupon_exclusions_for_legacy_fees", {})
+            if verify_month not in cache:
+                cache[verify_month] = load_personal_coupon_exclusions(session, verify_month)
+            approvals = cache[verify_month]
+        approval = approvals.get(coupon.coupon_id)
+        if approval is not None:
+            context = {"business_month": verify_month, "approval_id": approval.audit_id}
+            try:
+                still_excluded = validate_personal_coupon_exclusion(
+                    session, approval, coupon=coupon, order=order, verify=verify, business_month=verify_month,
+                )
+            except PersonalCouponExclusionError as exc:
+                reject_or_block(
+                    session, calculation_run_id, coupon, order, DRIFT_ISSUE_TYPE,
+                    "个人经营号排除依据或财务记录已变化，待重新审核。",
+                    directions=(direction,), context={**context, "reason_code": str(exc)},
+                )
+                return False
+            if still_excluded:
+                reject_or_block(
+                    session, calculation_run_id, coupon, order, PERSONAL_EXCLUSION_ISSUE,
+                    "已审核为个人经营号，仅从指定账期排除。",
+                    directions=(direction,), context=context,
+                )
+                return False
     non_commission_owner = _is_non_commission_owner_account(session, order.owner_account_name)
     if verify_month is not None and verify_month >= "2026-10":
         if non_commission_owner:
