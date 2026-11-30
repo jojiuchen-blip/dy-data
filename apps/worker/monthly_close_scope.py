@@ -13,6 +13,7 @@ from apps.api.dy_api.models import (
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement, utcnow,
 )
 from apps.worker.historical_sale_attribution import HistoricalAttributionError, resolve_historical_sale_attribution
+from apps.worker.monthly_personal_exclusions import DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE
 from apps.worker.account_qualification import (
     FIRST_MONTH, SALE_ACCOUNT_MATCH_POLICY, SALE_NAME_PATHS,
     AccountQualificationError, frozen_sale_candidate_stores, frozen_version,
@@ -87,7 +88,7 @@ def unfrozen_monthly_fee_condition() -> ColumnElement[bool]:
 def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
     context = issue.raw_context_json or {}
     return (
-        issue.issue_type == "dual_fee_non_commission_owner"
+        issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE}
         or (issue.issue_type == "dual_fee_missing_scope_rule" and context.get("scope_state") == "disabled")
         or (issue.issue_type == "dual_fee_monthend_account_qualification"
             and context.get("reason_code") == "account_not_qualified_in_frozen_month")
@@ -171,8 +172,10 @@ def inspect_month_close_scope(
             exclusions.add(key)
             continue
         diagnosed.add(key)
+        changed_fee_history = (issue.issue_type == DRIFT_ISSUE_TYPE
+                               and context.get("reason_code") == "monthly_personal_exclusion_fee_history_changed")
         store_ids = (_exact_issue_stores(session, *key, month=month, verify_id=context.get("verify_id"))
-                    if issue.coupon_id and direction in (1, 2) else None)
+                    if issue.coupon_id and direction in (1, 2) and not changed_fee_history else None)
         if not store_ids:
             unscoped.add(key)
         else:

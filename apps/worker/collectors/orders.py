@@ -11,6 +11,14 @@ from apps.worker.order_status import normalize_coupon_status, normalize_order_st
 from apps.worker.repositories import payload_fingerprint, upsert_order_coupon, upsert_raw_order
 
 
+def order_owner_account_source(order: dict) -> tuple[str | None, Any]:
+    for field in ("owner_account_id", "sale_info.transfer_uid", "sale_info.account_id", "order_sale_info.transfer_uid"):
+        value = get_path(order, field)
+        if value not in (None, ""):
+            return field, value
+    return None, None
+
+
 def collect_orders(
     session: Session,
     client: Any,
@@ -62,9 +70,7 @@ def collect_orders(
             create_order_time=source_datetime(first(order, "create_order_time", "create_time")),
             paid_amount_cent=paid_amount,
             order_paid_amount_cent=paid_amount or 0,
-            owner_account_id=text(
-                first(order, "owner_account_id", "sale_info.transfer_uid", "sale_info.account_id", "order_sale_info.transfer_uid")
-            ),
+            owner_account_id=text(order_owner_account_source(order)[1]),
             owner_douyin_uid=text(first(order, "owner_douyin_uid", "sale_info.transfer_douyin_uid", "order_sale_info.transfer_douyin_uid")),
             owner_account_name=owner_account_name,
             sale_role=text(first(order, "sale_role", "sale_info.role", "order_sale_info.sale_role")),

@@ -316,6 +316,8 @@ def _calculation_inputs_digest(
     session: Session, business_month: str, revisions: list[str], *, monthly: bool = False,
 ) -> str:
     """Stream only the month's source graph; fee outputs never advance this key."""
+    from apps.worker.monthly_personal_exclusions import load_personal_coupon_exclusions
+
     version = frozen_version(session, business_month)
     store_evidence = _store_evidence(session, version)
     _, end = month_bounds(business_month)
@@ -390,6 +392,10 @@ def _calculation_inputs_digest(
         "decisions": month_decision_digest(session, business_month)}, sort_keys=True).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
+    exclusions = load_personal_coupon_exclusions(session, business_month)
+    if exclusions:
+        approval_digests = sorted({approval.approval_sha256 for approval in exclusions.values()})
+        digest.update(json.dumps({"personal_coupon_exclusions": approval_digests}, separators=(",", ":")).encode())
 
     def feed(model, condition, fields, paths=(), extra=()):
         # JSON paths retain type/presence (missing != null != zero), while
