@@ -2939,7 +2939,7 @@ h2 {
   gap: var(--space-5);
   overflow: visible;
   border: 1px solid var(--surface-card-border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius-lg);
   padding: var(--space-10);
   background: var(--surface);
   box-shadow: var(--shadow-card-subtle);
