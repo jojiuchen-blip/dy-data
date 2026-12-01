@@ -13,7 +13,9 @@ from apps.api.dy_api.models import (
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement, utcnow,
 )
 from apps.worker.historical_sale_attribution import HistoricalAttributionError, resolve_historical_sale_attribution
-from apps.worker.monthly_personal_exclusions import DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE
+from apps.worker.monthly_personal_exclusions import (
+    DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE,
+)
 from apps.worker.account_qualification import (
     FIRST_MONTH, SALE_ACCOUNT_MATCH_POLICY, SALE_NAME_PATHS,
     AccountQualificationError, frozen_sale_candidate_stores, frozen_version,
@@ -88,7 +90,7 @@ def unfrozen_monthly_fee_condition() -> ColumnElement[bool]:
 def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
     context = issue.raw_context_json or {}
     return (
-        issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE}
+        issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE}
         or (issue.issue_type == "dual_fee_missing_scope_rule" and context.get("scope_state") == "disabled")
         or (issue.issue_type == "dual_fee_monthend_account_qualification"
             and context.get("reason_code") == "account_not_qualified_in_frozen_month")

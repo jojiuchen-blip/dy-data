@@ -316,7 +316,7 @@ def _calculation_inputs_digest(
     session: Session, business_month: str, revisions: list[str], *, monthly: bool = False,
 ) -> str:
     """Stream only the month's source graph; fee outputs never advance this key."""
-    from apps.worker.monthly_personal_exclusions import load_personal_coupon_exclusions
+    from apps.worker.monthly_personal_exclusions import load_reviewed_coupon_exclusions
     from apps.worker.standalone_month_close import standalone_close_month
 
     version = frozen_version(session, business_month)
@@ -397,10 +397,14 @@ def _calculation_inputs_digest(
         "decisions": month_decision_digest(session, business_month)}, sort_keys=True).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
-    exclusions = load_personal_coupon_exclusions(session, business_month)
+    exclusions = load_reviewed_coupon_exclusions(session, business_month)
     if exclusions:
         approval_digests = sorted({approval.approval_sha256 for approval in exclusions.values()})
         digest.update(json.dumps({"personal_coupon_exclusions": approval_digests}, separators=(",", ":")).encode())
+    approved_role_paths = (
+        (("order_sale_info", "sale_role"),)
+        if any(approval.non_subaccount_handle_sha256 for approval in exclusions.values()) else ()
+    )
 
     def feed(model, condition, fields, paths=(), extra=()):
         # JSON paths retain type/presence (missing != null != zero), while
@@ -430,7 +434,7 @@ def _calculation_inputs_digest(
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
-          *(tuple(path.split(".")) for path in SALE_NAME_PATHS)))
+          *(tuple(path.split(".")) for path in SALE_NAME_PATHS), *approved_role_paths))
     feed(RawDouyinOrderCoupon, RawDouyinOrderCoupon.order_id.in_(orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
     feed(RawDouyinVerifyRecord, RawDouyinVerifyRecord.coupon_id.in_(all_coupons),

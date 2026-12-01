@@ -1,7 +1,8 @@
-"""Approved, exact personal-seller exclusions for one settlement month."""
+"""Reviewed exclusions for exact coupons in one settlement month."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from hashlib import sha256
 import re
 from typing import Any
@@ -10,24 +11,29 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import (
-    DataQualityIssue, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinOrderCoupon,
+    AccountQualificationObservation, AccountQualificationSnapshot, AccountQualificationVersion, DataQualityIssue,
+    FinanceOperationAudit, JobRun, RawAwemeBinding, RawDouyinOrder, RawDouyinOrderCoupon,
     RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
     SettlementStatementEntry,
 )
 from apps.worker.account_qualification import (
-    FIRST_MONTH, AccountQualificationError, frozen_version, order_sale_name, qualified_records, qualified_sale_match,
+    ELIGIBLE_TYPES, FIRST_MONTH, SHANGHAI, AccountQualificationError, frozen_version, order_sale_name, qualified_records,
+    qualified_sale_match,
 )
 from apps.worker.collectors.normalizers import text as source_text
 from apps.worker.collectors.orders import order_owner_account_source
 
 ISSUE_TYPE = "dual_fee_approved_monthly_personal_exclusion"
+NON_SUBACCOUNT_ISSUE_TYPE = "dual_fee_approved_monthly_non_subaccount_exclusion"
 DRIFT_ISSUE_TYPE = "dual_fee_monthly_personal_exclusion_source_changed"
 OPERATION = "MONTHLY_PERSONAL_COUPON_EXCLUSION"
+NON_SUBACCOUNT_OPERATION = "MONTHLY_NON_SUBACCOUNT_COUPON_EXCLUSION"
 TARGET = "SETTLEMENT_MONTH"
 _MONTH = re.compile(r"20\d{2}-(?:0[1-9]|1[0-2])")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = {"business_month", "source_job_id", "approval_reference", "owner_account_sha256"}
 _CERTIFICATE_FIELDS = {"source_close_input_sha256", "qualification_version_id", "store_evidence_version_id"}
+_NON_SUBACCOUNT_HANDLE = "non_subaccount_handle_sha256"
 
 
 class PersonalCouponExclusionError(ValueError):
@@ -43,6 +49,18 @@ class PersonalCouponExclusion:
     owner_account_sha256: str
     audit_id: str
     approval_sha256: str
+    non_subaccount_handle_sha256: str | None = None
+    qualification_version_id: str | None = None
+
+    @property
+    def issue_type(self) -> str:
+        return NON_SUBACCOUNT_ISSUE_TYPE if self.non_subaccount_handle_sha256 else ISSUE_TYPE
+
+    @property
+    def description(self) -> str:
+        if self.non_subaccount_handle_sha256:
+            return "已核对销售账号在该账期认证子机构名单外，仅从该账期排除。"
+        return "已审核为个人经营号，仅从指定账期排除。"
 
 
 def _ident(value: Any, *, limit: int = 128) -> bool:
@@ -55,6 +73,8 @@ def _sha256_text(value: Any) -> bool:
 
 def _manifest(value: Any, *, receipt: bool = False) -> dict:
     fields = _MANIFEST_FIELDS | {"coupons"}
+    if isinstance(value, dict) and _NON_SUBACCOUNT_HANDLE in value:
+        fields.add(_NON_SUBACCOUNT_HANDLE)
     coupon_fields = {"coupon_id", "order_id"}
     if receipt:
         fields.update(_CERTIFICATE_FIELDS | {"reviewed_by"})
@@ -64,6 +84,7 @@ def _manifest(value: Any, *, receipt: bool = False) -> dict:
             or value["business_month"] < FIRST_MONTH
             or not _ident(value["source_job_id"]) or not _ident(value["approval_reference"], limit=500)
             or not _sha256_text(value["owner_account_sha256"])
+            or (_NON_SUBACCOUNT_HANDLE in fields and not _sha256_text(value[_NON_SUBACCOUNT_HANDLE]))
             or (receipt and (not _ident(value["reviewed_by"])
                 or not _sha256_text(value["source_close_input_sha256"])
                 or not all(_ident(value[key]) for key in _CERTIFICATE_FIELDS)))):
@@ -82,21 +103,27 @@ def _manifest(value: Any, *, receipt: bool = False) -> dict:
 
 
 def _base_manifest(receipt: dict) -> dict:
-    return {**{key: receipt[key] for key in _MANIFEST_FIELDS},
+    fields = _MANIFEST_FIELDS | ({_NON_SUBACCOUNT_HANDLE} if _NON_SUBACCOUNT_HANDLE in receipt else set())
+    return {**{key: receipt[key] for key in fields},
             "coupons": [{"coupon_id": row["coupon_id"], "order_id": row["order_id"]} for row in receipt["coupons"]]}
 
 
 def _audit_id(manifest: dict) -> str:
     from apps.worker.historical_fee_correction import evidence_sha256
 
-    return "monthly-personal-exclusion-" + evidence_sha256(manifest)
+    prefix = "monthly-non-subaccount-exclusion-" if _NON_SUBACCOUNT_HANDLE in manifest else "monthly-personal-exclusion-"
+    return prefix + evidence_sha256(manifest)
+
+
+def _operation(manifest: dict) -> str:
+    return NON_SUBACCOUNT_OPERATION if _NON_SUBACCOUNT_HANDLE in manifest else OPERATION
 
 
 def _checked_receipt(audit: FinanceOperationAudit, business_month: str) -> dict:
     from apps.worker.historical_fee_correction import evidence_sha256
 
     receipt = _manifest(audit.after_snapshot, receipt=True)
-    if (audit.operation_type != OPERATION or audit.target_type != TARGET or audit.result_status != 1
+    if (audit.operation_type != _operation(receipt) or audit.target_type != TARGET or audit.result_status != 1
             or audit.target_id != business_month or receipt["business_month"] != business_month
             or audit.operator_id != receipt["reviewed_by"] or audit.operator_role != 1 or audit.request_id != audit.audit_id
             or audit.audit_id != _audit_id(_base_manifest(receipt))
@@ -105,12 +132,13 @@ def _checked_receipt(audit: FinanceOperationAudit, business_month: str) -> dict:
     return receipt
 
 
-def load_personal_coupon_exclusions(session: Session, business_month: str) -> dict[str, PersonalCouponExclusion]:
+def load_reviewed_coupon_exclusions(session: Session, business_month: str) -> dict[str, PersonalCouponExclusion]:
     if business_month < FIRST_MONTH:
         return {}
     approvals: dict[str, PersonalCouponExclusion] = {}
     for audit in session.scalars(select(FinanceOperationAudit).where(
-        FinanceOperationAudit.operation_type == OPERATION, FinanceOperationAudit.target_type == TARGET,
+        FinanceOperationAudit.operation_type.in_((OPERATION, NON_SUBACCOUNT_OPERATION)),
+        FinanceOperationAudit.target_type == TARGET,
         FinanceOperationAudit.target_id == business_month, FinanceOperationAudit.result_status == 1,
     ).order_by(FinanceOperationAudit.id)):
         receipt = _checked_receipt(audit, business_month)
@@ -122,9 +150,77 @@ def load_personal_coupon_exclusions(session: Session, business_month: str) -> di
             approvals[coupon_id] = PersonalCouponExclusion(
                 row["order_id"], row["verify_id"], row["source_sha256"], row["owner_source_field"],
                 receipt["owner_account_sha256"],
-                audit.audit_id, audit.request_payload_sha256,
+                audit.audit_id, audit.request_payload_sha256, receipt.get(_NON_SUBACCOUNT_HANDLE),
+                receipt["qualification_version_id"],
             )
     return approvals
+
+
+def load_personal_coupon_exclusions(session: Session, business_month: str) -> dict[str, PersonalCouponExclusion]:
+    return {
+        coupon_id: approval for coupon_id, approval in load_reviewed_coupon_exclusions(session, business_month).items()
+        if approval.issue_type == ISSUE_TYPE
+    }
+
+
+def _outside_subaccount_roster(
+    session: Session, version: AccountQualificationVersion, order: RawDouyinOrder, handle_sha256: str,
+) -> str | None:
+    sale = (order.raw_payload or {}).get("order_sale_info")
+    if not isinstance(sale, dict) or sale.get("sale_role") != "职人":
+        return None
+    handle = source_text(sale.get("transfer_douyin_uid"))
+    account_id = source_text(sale.get("transfer_uid"))
+    if (not handle or handle != order.owner_douyin_uid or not account_id or account_id != order.owner_account_id
+            or sha256(handle.encode()).hexdigest() != handle_sha256):
+        return None
+    cache = session.info.setdefault("monthly_certified_subaccount_ids", {})
+    if version.version_id not in cache:
+        observation = session.get(AccountQualificationObservation, version.observation_id)
+        snapshot = session.get(AccountQualificationSnapshot, version.content_sha256)
+        if (observation is None or observation.state != "success" or not observation.complete
+                or observation.ended_at is None or observation.content_sha256 != version.content_sha256
+                or snapshot is None or not snapshot.records_json):
+            return None
+        qualified = [
+            row for row in snapshot.records_json
+            if row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"
+        ]
+        cache[version.version_id] = (
+            {source_text(row.get("douyin_id")) for row in qualified},
+            {source_text(row.get("account_id")) for row in qualified},
+        )
+    handles, accounts = cache[version.version_id]
+    return handle if handle not in handles and account_id not in accounts else None
+
+
+def _shanghai_date(value: datetime) -> date:
+    return value.replace(tzinfo=value.tzinfo or UTC).astimezone(SHANGHAI).date()
+
+
+def _confirmed_merchant_craftsman_binding(
+    session: Session, version: AccountQualificationVersion, order: RawDouyinOrder, handle: str,
+) -> bool:
+    observation = session.get(AccountQualificationObservation, version.observation_id)
+    if observation is None or observation.ended_at is None:
+        return False
+    captured_on = _shanghai_date(observation.ended_at)
+    bindings = session.scalars(select(RawAwemeBinding).join(JobRun, JobRun.job_id == RawAwemeBinding.source_run_id).where(
+        JobRun.status == "success", RawAwemeBinding.account_id == order.owner_account_id,
+        RawAwemeBinding.douyin_id == handle, RawAwemeBinding.binding_status.in_(("2", "105")),
+    ))
+    modes = set()
+    for binding in bindings:
+        source = binding.raw_payload or {}
+        mode = source.get("cooperation_mode")
+        if (binding.updated_at is not None and _shanghai_date(binding.updated_at) == captured_on
+                and binding.poi_id not in (None, "", "0", "-1")
+                and source_text(source.get("poi_id")) == binding.poi_id
+                and source_text(source.get("aweme_short_id")) == handle
+                and source_text(source.get("craftsman_uid")) == order.owner_account_id
+                and source_text(source.get("bind_status")) == binding.binding_status and type(mode) is int):
+            modes.add(mode)
+    return modes == {2}  # 来客职人管理的商家职人号分栏
 
 
 def _matches_order(order: RawDouyinOrder | None, order_id: str, owner_sha256: str) -> bool:
@@ -181,6 +277,18 @@ def validate_personal_coupon_exclusion(
         raise PersonalCouponExclusionError("monthly_personal_exclusion_fee_history_changed")
     if (in_month and same_owner and coupon.order_id == approval.order_id and verify.verify_id == approval.verify_id
             and _source_sha256(order, verify) == approval.source_sha256):
+        if approval.non_subaccount_handle_sha256:
+            version = frozen_version(session, business_month)
+            if (approval.qualification_version_id != version.version_id
+                    or not _outside_subaccount_roster(session, version, order, approval.non_subaccount_handle_sha256)):
+                raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven")
+            try:
+                qualified_records(session, version=version, order=order)
+            except AccountQualificationError as exc:
+                if str(exc) != "qualification_sale_name_unmatched":
+                    raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven") from exc
+            else:
+                raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven")
         return True
     raise PersonalCouponExclusionError("monthly_personal_exclusion_source_changed")
 
@@ -210,7 +318,7 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
             or close.qualification_version_id != version.version_id
             or evidence.version_id != metadata.get("store_evidence_version_id")):
         raise PersonalCouponExclusionError("monthly_personal_exclusion_source_certificate_changed")
-    existing_approvals = load_personal_coupon_exclusions(session, business_month)
+    existing_approvals = load_reviewed_coupon_exclusions(session, business_month)
     if (_has_fee_history(session, coupon_ids)
             or session.scalar(select(SettlementFeeResultCurrent.coupon_id).where(
                 SettlementFeeResultCurrent.coupon_id.in_(coupon_ids),
@@ -242,6 +350,10 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
                 or coupon.order_id != order_id or unproven is not None
                 or verify is None or _business_month(verify.verify_time) != business_month):
             raise PersonalCouponExclusionError("monthly_personal_exclusion_source_not_matched")
+        if handle_sha256 := manifest.get(_NON_SUBACCOUNT_HANDLE):
+            handle = _outside_subaccount_roster(session, version, order, handle_sha256)
+            if handle is None or not _confirmed_merchant_craftsman_binding(session, version, order, handle):
+                raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven")
         try:
             qualified_records(session, version=version, order=order)
         except AccountQualificationError as exc:
@@ -299,7 +411,7 @@ def register_personal_coupon_exclusions(
     if evidence_sha256(receipt) != expected_preview_sha256:
         raise PersonalCouponExclusionError("monthly_personal_exclusion_preview_changed")
     session.add(FinanceOperationAudit(
-        audit_id=audit_id, operation_type=OPERATION, target_type=TARGET, target_id=business_month,
+        audit_id=audit_id, operation_type=_operation(manifest), target_type=TARGET, target_id=business_month,
         operator_id=reviewed_by, operator_role=1, result_status=1, request_id=audit_id,
         request_payload_sha256=expected_preview_sha256, after_snapshot=receipt,
     ))
