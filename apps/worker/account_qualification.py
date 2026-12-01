@@ -299,14 +299,22 @@ def freeze_month(session: Session, month: str, *, now: datetime | None = None) -
             or utc(last.ended_at) < cutoff - MAX_AGE
             or any(row.state == "running" for row in observations)):
         raise AccountQualificationError("monthend_latest_attempt_not_complete_or_fresh")
-    snapshot = session.get(Snapshot, last.content_sha256)
+    return _freeze_observation(session, month, last, cutoff=cutoff, current=current)
+
+
+def _freeze_observation(
+    session: Session, month: str, observation: Observation, *, cutoff: datetime, current: datetime,
+) -> Version:
+    if observation.state != "success" or not observation.complete or observation.content_sha256 is None:
+        raise AccountQualificationError("qualification_observation_not_complete")
+    snapshot = session.get(Snapshot, observation.content_sha256)
     if snapshot is None:
         raise AccountQualificationError("qualification_snapshot_missing")
     policy = snapshot.policy_version
-    version_id = "account-month-" + digest({"month": month, "observation": last.observation_id,
-                                            "hash": last.content_sha256, "policy": policy})
+    version_id = "account-month-" + digest({"month": month, "observation": observation.observation_id,
+                                            "hash": observation.content_sha256, "policy": policy})
     _insert_once(session, Version, dict(version_id=version_id, business_month=month, cutoff_at=cutoff,
-                                        observation_id=last.observation_id, content_sha256=last.content_sha256,
+                                        observation_id=observation.observation_id, content_sha256=observation.content_sha256,
                                         policy_version=policy, frozen_at=current), "business_month")
     session.flush()
     return session.scalar(select(Version).where(Version.business_month == month))

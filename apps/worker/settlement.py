@@ -87,6 +87,7 @@ from apps.worker.repositories import (
     start_job_run,
     upsert_data_quality_issue,
 )
+from apps.worker.standalone_month_close import APPROVAL_KEY as STANDALONE_CLOSE_SESSION_KEY
 
 
 VALID_VERIFY_STATUSES = {"1", "valid", "verified", "success", "fulfilled", "used"}
@@ -3923,9 +3924,11 @@ def _materialize_dual_fee_direction(
     # A month/store move must serialize with both slots, not just its destination.
     for slot_store_id, slot_month in sorted({target_slot} | ({prior_slot} if prior_slot else set())):
         _lock_settlement_slot(session, slot_store_id, slot_month)
-    prior_slot_locked = prior_slot is not None and prior_slot != target_slot and _is_fee_result_locked(
-        session, store_id=prior_slot[0], month=prior_slot[1],
-        current_fee_result_id=current.fee_result_id,
+    prior_slot_locked = prior_slot is not None and prior_slot != target_slot and (
+        _outside_standalone_month(session, prior_slot[1])
+        or _is_fee_result_locked(
+            session, store_id=prior_slot[0], month=prior_slot[1], current_fee_result_id=current.fee_result_id,
+        )
     )
     adjustment_only = False
     if prior_slot_locked or (current is not None and current.reverification_anchor_id is not None) or _is_fee_result_locked(
@@ -4121,12 +4124,16 @@ def _materialize_refund_adjustments(
                 # Timestamp equality is possible on coarse clocks; the amount
                 # snapshot proves whether this event was actually included.
                 continue
+            posting_month = _business_month(event.occurred_at)
+            outside_close = _outside_standalone_month(session, posting_month)
             if manual_amount_override and event.refund_type != 2:
+                if outside_close:
+                    continue
                 _, effective_fee = _effective_adjustment_totals(
                     session, original_fee_result_id=original.fee_result_id,
                 )
                 if original.fee_amount_cent + effective_fee == 0 or any(
-                    later.refund_type == 2 and later.occurred_at >= event.occurred_at
+                    later.refund_type == 2 and _as_utc(later.occurred_at) >= _as_utc(event.occurred_at)
                     for later in events
                 ):
                     # A known full reversal closes the basis without assigning
@@ -4200,6 +4207,8 @@ def _materialize_refund_adjustments(
                 applied_base_adjustment += existing.adjustment_base_cent
                 applied_fee_adjustment += existing.adjustment_fee_cent
                 continue
+            if outside_close:
+                continue
             responsible_store_id = (
                 original.sale_store_id
                 if direction == PROMOTION_FEE
@@ -4238,7 +4247,6 @@ def _materialize_refund_adjustments(
                 if event.refund_type == 2
                 else "部分退款，按退款后净额和原规则版本同比例调减费用。"
             )
-            posting_month = _business_month(event.occurred_at)
             _lock_settlement_slot(session, responsible_store_id, posting_month)
             if _is_fee_result_locked(
                 session,
@@ -4395,6 +4403,8 @@ def _resolved_refund_events(
             direct_events.extend(order_events)
         elif record_ambiguous and calculation_run_id:
             for event in order_events:
+                if _outside_standalone_month(session, _business_month(event.occurred_at)):
+                    continue
                 _record_issue(
                     session,
                     issue_type="dual_fee_ambiguous_order_level_refund",
@@ -4411,7 +4421,7 @@ def _resolved_refund_events(
                 )
     return sorted(
         direct_events,
-        key=lambda event: (event.occurred_at, event.refund_event_id),
+        key=lambda event: (_as_utc(event.occurred_at), event.refund_event_id),
     )
 
 
@@ -4520,14 +4530,18 @@ def _materialize_direction_verify_cancellation(
         if cancelled is None:
             query = select(RawDouyinVerifyRecord).where(
                 RawDouyinVerifyRecord.coupon_id == coupon.coupon_id,
-                _monthly_cancellation_condition(accounting_month),
+                _monthly_cancellation_condition(
+                    accounting_month, standalone=session.info.get(STANDALONE_CLOSE_SESSION_KEY) == accounting_month,
+                ),
             )
             if original is not None and original.qualifying_verify_id:
                 query = query.where(RawDouyinVerifyRecord.verify_id == original.qualifying_verify_id)
             cancelled = session.scalar(query.order_by(RawDouyinVerifyRecord.verify_time.desc()).limit(1))
         if cancelled is not None:
-            if cancelled.cancel_time and _business_month(cancelled.cancel_time) > accounting_month:
-                return 0
+            if cancelled.cancel_time:
+                event_month = _business_month(cancelled.cancel_time)
+                if event_month > accounting_month or _outside_standalone_month(session, event_month):
+                    return 0
             if (original is None or not _same_qualifying_verification(original, cancelled)
                     or cancelled.cancel_time is None or cancelled.verify_time is None
                     or _as_utc(cancelled.cancel_time) < _as_utc(cancelled.verify_time)):
@@ -4859,7 +4873,7 @@ def _referenced_order_business_id(
 
 def _retire_unqualified_fee_result(session: Session, current: SettlementFeeResult) -> None:
     """Remove only an unlocked current pointer, preserving historical amounts."""
-    if current.reverification_anchor_id is not None:
+    if current.reverification_anchor_id is not None or _outside_standalone_month(session, current.original_business_month):
         return
     store_id = current.sale_store_id if current.fee_direction == PROMOTION_FEE else current.verify_store_id
     if not store_id:
@@ -7097,7 +7111,12 @@ def _verification_status_expression():
     return func.lower(func.trim(func.coalesce(RawDouyinVerifyRecord.verify_status, "")))
 
 
-def _monthly_cancellation_condition(month: str):
+def _outside_standalone_month(session: Session, month: str) -> bool:
+    approved_month = session.info.get(STANDALONE_CLOSE_SESSION_KEY)
+    return approved_month is not None and month != approved_month
+
+
+def _monthly_cancellation_condition(month: str, *, standalone: bool = False):
     """Known occurrence or a recently observed prior cancellation."""
     start, end = _accounting_month_bounds(month)
     record = RawDouyinVerifyRecord
@@ -7106,16 +7125,20 @@ def _monthly_cancellation_condition(month: str):
         JobImpact.new_values_json["verify_status_normalized"].as_string() == "cancelled",
     )
     recent = or_(record.source_observed_at >= start, record.verify_id.in_(observed_change))
+    occurrence_start = record.cancel_time >= start
+    if not standalone:
+        occurrence_start = or_(occurrence_start, recent)
     return or_(
-        and_(record.cancel_time < end, or_(record.cancel_time >= start, recent)),
+        and_(record.cancel_time < end, occurrence_start),
         and_(record.cancel_time.is_(None), _verification_status_expression().in_(sorted(CANCELLED_VERIFY_STATUSES)),
              record.verify_time < end, recent),
     )
 
 
 def select_coupon_ids_for_monthly_cancellations(session: Session, month: str) -> tuple[str, ...]:
+    standalone = session.info.get(STANDALONE_CLOSE_SESSION_KEY) == month
     return tuple(session.scalars(select(RawDouyinVerifyRecord.coupon_id).where(
-        RawDouyinVerifyRecord.coupon_id.is_not(None), _monthly_cancellation_condition(month),
+        RawDouyinVerifyRecord.coupon_id.is_not(None), _monthly_cancellation_condition(month, standalone=standalone),
     ).distinct().order_by(RawDouyinVerifyRecord.coupon_id)))
 
 
@@ -7233,6 +7256,9 @@ def select_coupon_ids_for_monthly_refunds(session: Session, month: str) -> tuple
     """Collect coupon candidates for this month's and newly observed prior refunds."""
     start, end = _accounting_month_bounds(month)
     event = DouyinRefundEvent
+    occurrence_start = event.occurred_at >= start
+    if session.info.get(STANDALONE_CLOSE_SESSION_KEY) != month:
+        occurrence_start = or_(occurrence_start, event.successful_observed_at >= start)
     return tuple(session.scalars(
         select(RawDouyinOrderCoupon.coupon_id)
         .join(event, and_(
@@ -7242,10 +7268,7 @@ def select_coupon_ids_for_monthly_refunds(session: Session, month: str) -> tuple
         .where(
             event.refund_status == SUCCESSFUL_REFUND,
             event.occurred_at < end,
-            or_(
-                event.occurred_at >= start,
-                event.successful_observed_at >= start,
-            ),
+            occurrence_start,
         )
         .distinct().order_by(RawDouyinOrderCoupon.coupon_id)
     ))

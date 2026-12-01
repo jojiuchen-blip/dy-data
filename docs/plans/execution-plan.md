@@ -1,4 +1,8 @@
-# 当前执行：DYDATA-104 十月试算与销售归属（2026-11-20）
+# 当前执行 DYDATA-104 十一月单月出账（2026-12-01）
+
+S4 / T3.1。11 月 30 天日采已齐。用户确认使用 12 月 1 日完整来客名单，推广和管理服务费均从 0 元期初按单月计算。证据、待出账门店和发布核验回填 104。[本轮确认](https://linear.app/keith-lim/issue/DYDATA-104#comment-39f58b02-bddd-492a-bf21-9c9e092c37c7)
+
+# 历史执行 DYDATA-104 十月试算与销售归属（2026-11-20）
 
 - 当前正式计划：[十月结算主计划](delivery-plans/main-delivery-plan-dydata-104-followthrough.md)、[任务看板](delivery-plans/task-kanban-dydata-104-followthrough.md)及[生产验收子计划](delivery-plans/sub-delivery-plan-dydata-104-followthrough-T3.1-release-acceptance.md)。
 
