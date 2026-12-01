@@ -106,25 +106,38 @@ class BackendExportTask:
         return ExportedWorkbook(path, export_proof=proof)
 
 
+def is_complete_export_task(proof: object) -> bool:
+    """Validate the unfiltered request and its completed upstream export task."""
+    if not isinstance(proof, dict) or not isinstance(proof.get("completed_task"), dict):
+        return False
+    metadata = proof["completed_task"]
+    start, end = metadata.get("generate_start_time"), metadata.get("generate_complete_time")
+    query_keys = proof.get("context_query_keys")
+    return (
+        proof.get("contract") == EXPORT_CONTRACT and proof.get("method") == "POST"
+        and proof.get("start_path") == EXPORT_START_PATH and proof.get("request_json") == {}
+        and protocol_code(proof.get("start_status"), 1) and protocol_code(proof.get("response_status_code"), 0)
+        and isinstance(query_keys, list) and all(key == "root_life_account_id" for key in query_keys)
+        and isinstance(proof.get("download_id"), str) and bool(proof["download_id"].strip())
+        and proof["download_id"] == metadata.get("download_id")
+        and protocol_code(metadata.get("download_type"), EXPORT_TASK_TYPE)
+        and protocol_code(metadata.get("status"), 2)
+        and type(start) is int and type(end) is int and start > 0 and end >= start
+    )
+
+
 def apply_export_task_proof(records, workbook):
     proof = getattr(workbook, "export_proof", None)
     if not isinstance(proof, dict):
         records.proof["complete"] = False
         records.proof["corroboration_error"] = "exact_export_task_proof_missing"
         return records
-    metadata = proof.get("completed_task") or {}
-    start, end = metadata.get("generate_start_time"), metadata.get("generate_complete_time")
-    valid = (proof.get("contract") == EXPORT_CONTRACT and proof.get("method") == "POST"
-             and proof.get("start_path") == EXPORT_START_PATH and proof.get("request_json") == {}
-             and protocol_code(proof.get("start_status"), 1) and protocol_code(proof.get("response_status_code"), 0)
-             and not (set(proof.get("context_query_keys") or []) - {"root_life_account_id"})
-             and proof.get("download_id") == metadata.get("download_id")
-             and protocol_code(metadata.get("download_type"), EXPORT_TASK_TYPE)
-             and protocol_code(metadata.get("status"), 2)
-             and type(start) is int and type(end) is int and start > 0 and end >= start
-             and Path(workbook).name == Path(metadata.get("file_name") or "").name
-             and proof.get("workbook_sha256") == records.proof.get("workbook_sha256")
-             and proof.get("file_bytes") == Path(workbook).stat().st_size)
+    valid = (
+        is_complete_export_task(proof)
+        and Path(workbook).name == Path(proof["completed_task"].get("file_name") or "").name
+        and proof.get("workbook_sha256") == records.proof.get("workbook_sha256")
+        and proof.get("file_bytes") == Path(workbook).stat().st_size
+    )
     records.proof.update({"export_task": proof,
                           "complete": bool(valid and records.proof.get("file_complete")),
                           "scope": "unfiltered_download_bc_empty_request"})

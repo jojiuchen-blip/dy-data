@@ -376,3 +376,17 @@
 | 状态 | 已采纳（主入口在104已授权修复范围接收技术预算缺口，候选参数合同已同步；不新增业务规则或数据库结构，生产仍独立验收）。 |
 
 不更改资源策略、初态、恢复/稳定阈值、采样、心跳归属、正式服务或源hash，不关闭guard或增加自动重试。短预算和持续不健康必须0服务调用。真实策略配受控测试时钟证明完整780秒后才准入；测试时钟不用于生产。证据见[CLI入场验证](../../verification/dydata-104-oct31-publication-cli-admission.md)。
+
+## S4-FCR-021 十一月资格与期初依据
+
+| 字段 | 内容 |
+|---|---|
+| ID | `S4-FCR-021` |
+| 来源 Task | `DYDATA-104 / T3.1` |
+| 分类 | GAP |
+| 改动项 | 记录已审批账期采用次日完整账号导出和零期初的受控入口及审计。 |
+| 原因 | 11 月末采集失败后，用户确认以当前完整名单处理 11 月，并按单月计算。 |
+| 指向代码块 | `apps/worker/standalone_month_close.py::register_standalone_month_close`、`apps/worker/monthly_statement_balances.py::freeze_statement_balances` |
+| 目标 foundation 文件及章节 | `foundation-api-dy-data/settlement-authority.md` §1、`foundation-schema-dy-data/account-qualification.md` §6 |
+| 严重度 | 建议 |
+| 状态 | 待评审 |

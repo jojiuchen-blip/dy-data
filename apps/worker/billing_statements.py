@@ -28,6 +28,7 @@ from apps.worker.settlement import (
     StatementSource, _apply_and_validate_statement_totals, _lock_settlement_slot,
     _projection_dimensions, _stable_business_id,
 )
+from apps.worker.standalone_month_close import standalone_close_month
 
 
 def generate_pending_statements(
@@ -42,6 +43,7 @@ def generate_pending_statements(
     The confirmation API and this writer lock the same statement row before
     checking current version/financial facts. Missing frozen input fails closed.
     """
+    standalone_month = standalone_close_month(session, qualification_version_id)
     stats = {"generated": 0, "skipped": 0, "blocked": 0, "created": 0,
              "unchanged": 0, "protected": 0}
     with session.begin_nested():
@@ -135,7 +137,7 @@ def generate_pending_statements(
                 if audit is not None:
                     if monthly_input_sha256 is not None:
                         _freeze_amount_basis(session, current, monthly_input_sha256, qualification_version_id,
-                                             source_job_id, generation_id)
+                                             source_job_id, generation_id, standalone=month == standalone_month)
                     stats["unchanged"] += 1
                     stats["skipped"] += 1
                     continue
@@ -166,7 +168,7 @@ def generate_pending_statements(
             _apply_and_validate_statement_totals(session, statement)
             if monthly_input_sha256 is not None:
                 _freeze_amount_basis(session, statement, monthly_input_sha256, qualification_version_id,
-                                     source_job_id, generation_id)
+                                     source_job_id, generation_id, standalone=month == standalone_month)
             if current is not None:
                 current.is_current = False
                 session.flush()
@@ -190,23 +192,28 @@ def generate_pending_statements(
 
 def _freeze_amount_basis(
     session: Session, statement: SettlementStatement, input_sha256: str, qualification_version_id: str | None,
-    source_job_id: str | None, generation_id: str,
+    source_job_id: str | None, generation_id: str, *, standalone: bool = False,
 ) -> None:
     from apps.worker.account_qualification import FIRST_MONTH
     from apps.worker.monthly_close_scope import preceding_period_has_no_statement
     from apps.worker.monthly_statement_balances import freeze_statement_balances
 
     statement.monthly_close_input_sha256 = input_sha256
-    freeze_statement_balances(session, statement, first_month=FIRST_MONTH,
-        preceding_period_has_no_statement=preceding_period_has_no_statement(
+    freeze_statement_balances(
+        session, statement, first_month=FIRST_MONTH, standalone=standalone,
+        preceding_period_has_no_statement=not standalone and preceding_period_has_no_statement(
             session, store_id=statement.store_id, month=statement.statement_month,
-        ))
+        ),
+    )
     session.add(FinanceOperationAudit(
         audit_id=_stable_business_id("freeze-monthly-billing", statement.statement_id),
         operation_type="FREEZE_MONTHLY_BILLING", target_type="SETTLEMENT_STATEMENT",
         target_id=statement.statement_id, operator_id="settlement-worker", operator_role=1,
-        after_snapshot={"generationId": generation_id, "sourceJobId": source_job_id,
-                        "qualificationVersionId": qualification_version_id, "versionNo": statement.version_no},
+        after_snapshot={
+            "generationId": generation_id, "sourceJobId": source_job_id,
+            "qualificationVersionId": qualification_version_id, "versionNo": statement.version_no,
+            **({"balanceBasis": "standalone"} if standalone else {}),
+        },
         result_status=1, request_id=source_job_id or generation_id, request_payload_sha256=input_sha256,
     ))
 

@@ -102,17 +102,20 @@ def freeze_statement_balances(
     *,
     first_month: str,
     preceding_period_has_no_statement: bool = False,
+    standalone: bool = False,
 ) -> None:
     """Persist balances before publishing a new immutable statement version.
 
     The caller holds the store/month publication lock and supplies evidence of
-    an empty prior slot when applicable. An unresolved slot cannot be treated
-    as an opening balance of zero.
+    an empty prior slot when applicable. Standalone closes begin from the
+    approved zero opening balance.
     """
-    preceding = preceding_statement_for_balance(
-        session, store_id=statement.store_id, month=statement.statement_month, first_month=first_month,
-        preceding_period_has_no_statement=preceding_period_has_no_statement,
-    )
+    preceding = None
+    if not standalone:
+        preceding = preceding_statement_for_balance(
+            session, store_id=statement.store_id, month=statement.statement_month, first_month=first_month,
+            preceding_period_has_no_statement=preceding_period_has_no_statement,
+        )
     for direction, period_net in (
         (1, statement.promotion_net_fee_cent),
         (2, statement.management_net_fee_cent),

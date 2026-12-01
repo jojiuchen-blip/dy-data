@@ -112,6 +112,35 @@ def test_late_verified_event_reuses_immutable_source_once(db_session):
             for audit in audits} == {("2026-10", "2026-11")}
 
 
+def test_standalone_posts_only_current_refunds_and_preserves_prior_applied_amounts(db_session):
+    _load_dual_fee_fixture(db_session, amount_cent=10000)
+    rebuild_dual_fee_results(db_session, calculation_run_id="initial-calc")
+    posted = _event("october-posted", occurred=datetime(2026, 10, 7, tzinfo=timezone.utc), amount=8000)
+    db_session.add(posted)
+    db_session.flush()
+    rebuild_dual_fee_results(db_session, calculation_run_id="october-refunds",
+                            coupon_ids=("coupon-dual",), accounting_month="2026-10")
+    late = _event("october-late", occurred=datetime(2026, 10, 25, tzinfo=timezone.utc), amount=1000)
+    late.successful_observed_at = datetime(2026, 11, 2, tzinfo=timezone.utc)
+    db_session.add(late)
+    db_session.flush()
+    db_session.info["standalone_month_close"] = "2026-11"
+    assert select_coupon_ids_for_monthly_refunds(db_session, "2026-11") == ()
+    db_session.add(_event("november-refund", occurred=datetime(2026, 11, 8, tzinfo=timezone.utc), amount=3000))
+    db_session.flush()
+    candidates = select_coupon_ids_for_monthly_refunds(db_session, "2026-11")
+    assert candidates == ("coupon-dual",)
+    rebuild_dual_fee_results(db_session, calculation_run_id="november-only",
+                            coupon_ids=candidates, accounting_month="2026-11")
+    deltas = list(db_session.scalars(select(SettlementFeeAdjustment).order_by(
+        SettlementFeeAdjustment.adjustment_posting_month, SettlementFeeAdjustment.fee_direction,
+    )))
+    assert [(row.refund_event_id, row.adjustment_posting_month, row.adjustment_fee_cent) for row in deltas] == [
+        ("october-posted", "2026-10", -2400), ("october-posted", "2026-10", -1600),
+        ("november-refund", "2026-11", -600), ("november-refund", "2026-11", -400),
+    ]
+
+
 def _cancel_prior_verify(session, *, occurred, observed):
     upsert_verify_record(
         session, "verify-coupon-dual", coupon_id="coupon-dual", verify_status="cancelled",

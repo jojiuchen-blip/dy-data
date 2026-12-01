@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select, text, union
+from sqlalchemy import and_, func, or_, select, text, union
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,7 +39,7 @@ from apps.api.dy_api.rule_utils import normalize_owner_account_name
 from apps.api.dy_api.models import (
     DataQualityIssue,
     InvoiceRecord, JobImpact, JobRun, ManagementCarryforwardApplication, PromotionInvoice, PromotionInvoiceAllocation,
-    SettlementFeeAdjustment,
+    SettlementCarryforwardSource, SettlementFeeAdjustment,
     SettlementFeeResult,
     SettlementFeeResultCurrent,
     SettlementStatement, SettlementMonthClose,
@@ -317,8 +317,10 @@ def _calculation_inputs_digest(
 ) -> str:
     """Stream only the month's source graph; fee outputs never advance this key."""
     from apps.worker.monthly_personal_exclusions import load_personal_coupon_exclusions
+    from apps.worker.standalone_month_close import standalone_close_month
 
     version = frozen_version(session, business_month)
+    standalone = monthly and standalone_close_month(session, version.version_id) == business_month
     store_evidence = _store_evidence(session, version)
     _, end = month_bounds(business_month)
     start = datetime.fromisoformat(f"{business_month}-01").replace(tzinfo=SHANGHAI).astimezone(timezone.utc)
@@ -332,7 +334,7 @@ def _calculation_inputs_digest(
     if monthly:
         from apps.worker.settlement import _monthly_cancellation_condition
         candidates = union(historical_coupons, current_verifies, select(RawDouyinVerifyRecord.coupon_id).where(
-            _monthly_cancellation_condition(business_month),
+            _monthly_cancellation_condition(business_month, standalone=standalone),
         )).subquery("month_close_candidates")
     else:
         candidates = union(historical_coupons, current_verifies).subquery("month_close_candidates")
@@ -346,11 +348,14 @@ def _calculation_inputs_digest(
 
         # A refund can belong to this close even though the original coupon
         # was verified and billed in a previous month.
-        earlier_refund_orders = select(DouyinRefundEvent.order_id).where(
+        refund_start = DouyinRefundEvent.occurred_at >= start
+        if not standalone:
+            refund_start = or_(refund_start, DouyinRefundEvent.successful_observed_at >= start)
+        refund_orders = select(DouyinRefundEvent.order_id).where(
             DouyinRefundEvent.occurred_at < end,
-            or_(DouyinRefundEvent.occurred_at >= start, DouyinRefundEvent.successful_observed_at >= start),
+            refund_start,
         )
-        orders = select(union(orders, earlier_refund_orders).subquery().c.order_id)
+        orders = select(union(orders, refund_orders).subquery().c.order_id)
     all_coupons = union(month_coupons, select(RawDouyinOrderCoupon.coupon_id).where(RawDouyinOrderCoupon.order_id.in_(orders)))
     skus = union(select(RawDouyinOrder.sku_id).where(RawDouyinOrder.order_id.in_(orders)),
                  select(RawDouyinVerifyRecord.sku_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons)))
@@ -464,11 +469,12 @@ def _calculation_inputs_digest(
              DimNonCommissionOwnerAccount.normalized_owner_account_name.in_(normalized_names[offset:offset + 500]),
              ("normalized_owner_account_name", "owner_account_name", "is_active"))
     if monthly:
-        previous = previous_business_month(start)
-        prior = session.get(SettlementMonthClose, previous)
-        if prior is not None:
-            digest.update(json.dumps([prior.source_input_sha256, prior.is_complete,
-                prior.blocked_store_ids, prior.unscoped_issue_count], separators=(",", ":")).encode())
+        if not standalone:
+            previous = previous_business_month(start)
+            prior = session.get(SettlementMonthClose, previous)
+            if prior is not None:
+                digest.update(json.dumps([prior.source_input_sha256, prior.is_complete,
+                    prior.blocked_store_ids, prior.unscoped_issue_count], separators=(",", ":")).encode())
         feed(JobImpact, (JobImpact.entity_type == "verify") & JobImpact.entity_key.in_(
             select(RawDouyinVerifyRecord.verify_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons))),
             ("id", "entity_key", "old_values_json", "new_values_json"))
@@ -476,6 +482,30 @@ def _calculation_inputs_digest(
              & approved_month_correction_condition(SettlementFeeAdjustment.adjustment_id),
              ("adjustment_id", "original_fee_result_id", "coupon_id", "fee_direction",
               "adjustment_fee_cent", "rule_version"))
+    if standalone:
+        # A November reversal may use a prior fee as evidence without waiting
+        # for the prior close. Include changes to that basis, but no new
+        # November results or postings written by this calculation.
+        prior_fees = and_(SettlementFeeResult.original_business_month < business_month,
+                          SettlementFeeResult.coupon_id.in_(all_coupons))
+        prior_fee_ids = select(SettlementFeeResult.fee_result_id).where(prior_fees)
+        has_pointer = select(SettlementFeeResultCurrent.fee_result_id).where(
+            SettlementFeeResultCurrent.fee_result_id == SettlementFeeResult.fee_result_id,
+        ).exists()
+        feed(SettlementFeeResult, prior_fees,
+             ("fee_result_id", "coupon_id", "fee_direction", "qualifying_verify_id", "qualifying_verify_time",
+              "source_amount_cent", "refunded_amount_cent", "fee_base_cent", "fee_amount_cent",
+              "fee_rate", "calculated_at", "rule_version", "sale_store_id", "verify_store_id",
+              "reverification_anchor_id", "result_version"), extra=(has_pointer,))
+        feed(SettlementFeeAdjustment, SettlementFeeAdjustment.original_fee_result_id.in_(prior_fee_ids)
+             & or_(SettlementFeeAdjustment.adjustment_posting_month < business_month,
+                   SettlementFeeAdjustment.occurred_at < start),
+             ("adjustment_id", "refund_event_id", "adjustment_type", "adjustment_base_cent",
+              "adjustment_fee_cent", "adjustment_posting_month"))
+        feed(SettlementCarryforwardSource, SettlementCarryforwardSource.original_fee_result_id.in_(prior_fee_ids)
+             & (SettlementCarryforwardSource.event_month < business_month),
+             ("carryforward_source_id", "source_event_key", "adjustment_base_cent", "adjustment_fee_cent"))
+    if monthly and not standalone:
         legacy_credits = select(SettlementStatement.statement_id).where(
             SettlementStatement.statement_month < FIRST_MONTH, SettlementStatement.is_current.is_(True),
             or_(SettlementStatement.promotion_net_fee_cent < 0, SettlementStatement.management_net_fee_cent < 0),
