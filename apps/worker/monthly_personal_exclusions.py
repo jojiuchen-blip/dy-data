@@ -34,6 +34,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = {"business_month", "source_job_id", "approval_reference", "owner_account_sha256"}
 _CERTIFICATE_FIELDS = {"source_close_input_sha256", "qualification_version_id", "store_evidence_version_id"}
 _NON_SUBACCOUNT_HANDLE = "non_subaccount_handle_sha256"
+_BINDING_PROOF = "non_subaccount_binding_proof"
+_BINDING_PROOF_FIELDS = {"source_run_id", "observed_at", "poi_sha256", "bind_status", "cooperation_mode"}
+_ACTIVE_CRAFTSMAN_BINDINGS = {"2", "105"}
+_MERCHANT_CRAFTSMAN_MODE = 2  # 来客职人管理的商家职人号分栏
 
 
 class PersonalCouponExclusionError(ValueError):
@@ -71,6 +75,24 @@ def _sha256_text(value: Any) -> bool:
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
 
 
+def _valid_binding_proof(rows: Any) -> bool:
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        if (not isinstance(row, dict) or row.keys() != _BINDING_PROOF_FIELDS
+                or not _ident(row["source_run_id"]) or not _ident(row["observed_at"], limit=64)
+                or not _sha256_text(row["poi_sha256"]) or not _ident(row["bind_status"])
+                or row["bind_status"] not in _ACTIVE_CRAFTSMAN_BINDINGS
+                or type(row["cooperation_mode"]) is not int or row["cooperation_mode"] != _MERCHANT_CRAFTSMAN_MODE):
+            return False
+        try:
+            if datetime.fromisoformat(row["observed_at"]).tzinfo is None:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def _manifest(value: Any, *, receipt: bool = False) -> dict:
     fields = _MANIFEST_FIELDS | {"coupons"}
     if isinstance(value, dict) and _NON_SUBACCOUNT_HANDLE in value:
@@ -78,6 +100,8 @@ def _manifest(value: Any, *, receipt: bool = False) -> dict:
     coupon_fields = {"coupon_id", "order_id"}
     if receipt:
         fields.update(_CERTIFICATE_FIELDS | {"reviewed_by"})
+        if _NON_SUBACCOUNT_HANDLE in fields:
+            fields.add(_BINDING_PROOF)
         coupon_fields.update({"verify_id", "source_sha256", "owner_source_field", "supersedes_audit_id"})
     if (not isinstance(value, dict) or value.keys() != fields
             or not _ident(value["business_month"]) or not _MONTH.fullmatch(value["business_month"])
@@ -85,6 +109,7 @@ def _manifest(value: Any, *, receipt: bool = False) -> dict:
             or not _ident(value["source_job_id"]) or not _ident(value["approval_reference"], limit=500)
             or not _sha256_text(value["owner_account_sha256"])
             or (_NON_SUBACCOUNT_HANDLE in fields and not _sha256_text(value[_NON_SUBACCOUNT_HANDLE]))
+            or (_BINDING_PROOF in fields and not _valid_binding_proof(value[_BINDING_PROOF]))
             or (receipt and (not _ident(value["reviewed_by"])
                 or not _sha256_text(value["source_close_input_sha256"])
                 or not all(_ident(value[key]) for key in _CERTIFICATE_FIELDS)))):
@@ -198,29 +223,39 @@ def _shanghai_date(value: datetime) -> date:
     return value.replace(tzinfo=value.tzinfo or UTC).astimezone(SHANGHAI).date()
 
 
-def _confirmed_merchant_craftsman_binding(
+def _merchant_craftsman_binding_proof(
     session: Session, version: AccountQualificationVersion, order: RawDouyinOrder, handle: str,
-) -> bool:
+) -> list[dict]:
     observation = session.get(AccountQualificationObservation, version.observation_id)
     if observation is None or observation.ended_at is None:
-        return False
+        return []
     captured_on = _shanghai_date(observation.ended_at)
     bindings = session.scalars(select(RawAwemeBinding).join(JobRun, JobRun.job_id == RawAwemeBinding.source_run_id).where(
-        JobRun.status == "success", RawAwemeBinding.account_id == order.owner_account_id,
-        RawAwemeBinding.douyin_id == handle, RawAwemeBinding.binding_status.in_(("2", "105")),
+        JobRun.status == "success",
+        or_(RawAwemeBinding.account_id == order.owner_account_id, RawAwemeBinding.douyin_id == handle),
+        RawAwemeBinding.binding_status.in_(sorted(_ACTIVE_CRAFTSMAN_BINDINGS)),
     ))
-    modes = set()
+    proof = []
     for binding in bindings:
         source = binding.raw_payload or {}
         mode = source.get("cooperation_mode")
-        if (binding.updated_at is not None and _shanghai_date(binding.updated_at) == captured_on
-                and binding.poi_id not in (None, "", "0", "-1")
-                and source_text(source.get("poi_id")) == binding.poi_id
-                and source_text(source.get("aweme_short_id")) == handle
-                and source_text(source.get("craftsman_uid")) == order.owner_account_id
-                and source_text(source.get("bind_status")) == binding.binding_status and type(mode) is int):
-            modes.add(mode)
-    return modes == {2}  # 来客职人管理的商家职人号分栏
+        if not (binding.updated_at is not None and _shanghai_date(binding.updated_at) == captured_on
+                and binding.douyin_id and source_text(source.get("aweme_short_id")) == binding.douyin_id
+                and binding.account_id and source_text(source.get("craftsman_uid")) == binding.account_id
+                and source_text(source.get("bind_status")) == binding.binding_status):
+            continue
+        if (binding.douyin_id != handle or binding.account_id != order.owner_account_id
+                or type(mode) is not int or mode != _MERCHANT_CRAFTSMAN_MODE):
+            return []
+        if binding.poi_id in (None, "", "0", "-1") or source_text(source.get("poi_id")) != binding.poi_id:
+            continue
+        seen_at = binding.updated_at.replace(tzinfo=binding.updated_at.tzinfo or UTC).astimezone(UTC)
+        proof.append({
+            "source_run_id": binding.source_run_id, "observed_at": seen_at.isoformat(),
+            "poi_sha256": sha256(binding.poi_id.encode()).hexdigest(),
+            "bind_status": binding.binding_status, "cooperation_mode": mode,
+        })
+    return sorted(proof, key=lambda row: (row["source_run_id"], row["observed_at"], row["poi_sha256"], row["bind_status"]))
 
 
 def _matches_order(order: RawDouyinOrder | None, order_id: str, owner_sha256: str) -> bool:
@@ -230,7 +265,7 @@ def _matches_order(order: RawDouyinOrder | None, order_id: str, owner_sha256: st
     return raw_owner == order.owner_account_id and sha256(order.owner_account_id.encode()).hexdigest() == owner_sha256
 
 
-def _source_sha256(order: RawDouyinOrder, verify: RawDouyinVerifyRecord) -> str:
+def _source_sha256(order: RawDouyinOrder, verify: RawDouyinVerifyRecord, *, include_seller_identity: bool = False) -> str:
     from apps.worker.historical_fee_correction import evidence_sha256
 
     try:
@@ -238,7 +273,13 @@ def _source_sha256(order: RawDouyinOrder, verify: RawDouyinVerifyRecord) -> str:
     except AccountQualificationError as exc:
         raise PersonalCouponExclusionError("monthly_personal_exclusion_source_sale_name_changed") from exc
     owner_source = order_owner_account_source(order.raw_payload or {})
-    return evidence_sha256([sale_name, owner_source, verify.verify_id, verify.verify_time, verify.poi_id])
+    fields = [sale_name, owner_source, verify.verify_id, verify.verify_time, verify.poi_id]
+    if include_seller_identity:
+        sale = (order.raw_payload or {}).get("order_sale_info")
+        if not isinstance(sale, dict):
+            sale = {}
+        fields.extend((order.owner_douyin_uid, sale.get("transfer_douyin_uid"), sale.get("sale_role")))
+    return evidence_sha256(fields)
 
 
 def _has_fee_history(session: Session, coupon_ids: tuple[str, ...], *, through_month: str | None = None) -> bool:
@@ -276,7 +317,8 @@ def validate_personal_coupon_exclusion(
     if has_history:
         raise PersonalCouponExclusionError("monthly_personal_exclusion_fee_history_changed")
     if (in_month and same_owner and coupon.order_id == approval.order_id and verify.verify_id == approval.verify_id
-            and _source_sha256(order, verify) == approval.source_sha256):
+            and _source_sha256(order, verify, include_seller_identity=bool(approval.non_subaccount_handle_sha256))
+            == approval.source_sha256):
         if approval.non_subaccount_handle_sha256:
             version = frozen_version(session, business_month)
             if (approval.qualification_version_id != version.version_id
@@ -342,6 +384,8 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
     ):
         raise PersonalCouponExclusionError("monthly_personal_exclusion_source_not_pending_in_both_directions")
     captured = []
+    handle_sha256 = manifest.get(_NON_SUBACCOUNT_HANDLE)
+    binding_proof = None
     for coupon in coupons:
         order_id = order_ids[coupon.coupon_id]
         order = _raw_order_for_coupon(session, coupon)
@@ -350,9 +394,13 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
                 or coupon.order_id != order_id or unproven is not None
                 or verify is None or _business_month(verify.verify_time) != business_month):
             raise PersonalCouponExclusionError("monthly_personal_exclusion_source_not_matched")
-        if handle_sha256 := manifest.get(_NON_SUBACCOUNT_HANDLE):
+        if handle_sha256:
             handle = _outside_subaccount_roster(session, version, order, handle_sha256)
-            if handle is None or not _confirmed_merchant_craftsman_binding(session, version, order, handle):
+            if handle is None:
+                raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven")
+            if binding_proof is None:
+                binding_proof = _merchant_craftsman_binding_proof(session, version, order, handle)
+            if not _valid_binding_proof(binding_proof):
                 raise PersonalCouponExclusionError("monthly_non_subaccount_not_proven")
         try:
             qualified_records(session, version=version, order=order)
@@ -361,7 +409,7 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
                 raise PersonalCouponExclusionError("monthly_personal_exclusion_sale_qualification_changed") from exc
         else:
             raise PersonalCouponExclusionError("monthly_personal_exclusion_sale_qualification_changed")
-        source_sha = _source_sha256(order, verify)
+        source_sha = _source_sha256(order, verify, include_seller_identity=bool(handle_sha256))
         prior = existing_approvals.get(coupon.coupon_id)
         if prior is not None and prior.order_id == order_id and prior.source_sha256 == source_sha:
             raise PersonalCouponExclusionError("coupon_already_has_matching_monthly_personal_exclusion")
@@ -369,7 +417,8 @@ def _capture(session: Session, manifest: dict, *, reviewed_by: str, lock: bool) 
                          "verify_id": verify.verify_id, "source_sha256": source_sha,
                          "owner_source_field": order_owner_account_source(order.raw_payload or {})[0],
                          "supersedes_audit_id": prior.audit_id if prior is not None else None})
-    return {**manifest, "reviewed_by": reviewed_by, "coupons": captured,
+    return {**manifest, **({_BINDING_PROOF: binding_proof} if handle_sha256 else {}),
+            "reviewed_by": reviewed_by, "coupons": captured,
             "source_close_input_sha256": close.source_input_sha256,
             "qualification_version_id": version.version_id, "store_evidence_version_id": evidence.version_id}
 
