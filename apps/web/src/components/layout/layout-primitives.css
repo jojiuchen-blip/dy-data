@@ -321,6 +321,11 @@
   background: var(--brand-orange-soft);
 }
 
+.ui-file-dropzone__surface:focus-within {
+  border-color: var(--brand-orange);
+  box-shadow: var(--focus-ring);
+}
+
 .ui-file-dropzone__surface.is-disabled {
   cursor: not-allowed;
   opacity: 0.65;
