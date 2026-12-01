@@ -1,4 +1,4 @@
-import { useId, useState, type ChangeEvent, type DragEvent } from "react";
+import { useEffect, useId, useState, type ChangeEvent, type DragEvent } from "react";
 import { SolarIcon } from "../SolarIcon";
 
 export interface FileDropzoneProps {
@@ -14,6 +14,16 @@ export interface FileDropzoneProps {
   onFileChange: (file: File | null) => void;
   placeholder?: string;
   triggerLabel?: string;
+}
+
+function acceptsFile(file: File, formats: readonly string[]): boolean {
+  const name = file.name.toLowerCase();
+  const mimeType = file.type.toLowerCase();
+  return formats.length === 0 || formats.some((format) => {
+    if (format.startsWith(".")) return name.endsWith(format);
+    if (format.endsWith("/*")) return mimeType.startsWith(format.slice(0, -1));
+    return mimeType === format;
+  });
 }
 
 export function FileDropzone({
@@ -32,16 +42,41 @@ export function FileDropzone({
 }: FileDropzoneProps) {
   const generatedId = useId();
   const fieldId = id ?? generatedId;
+  const selectionId = `${fieldId}-selection`;
+  const hintId = `${fieldId}-hint`;
+  const errorId = `${fieldId}-error`;
+  const formats = (accept ?? "")
+    .split(",")
+    .map((format) => format.trim().toLowerCase())
+    .filter(Boolean);
   const [dragging, setDragging] = useState(false);
+  const [formatRejected, setFormatRejected] = useState(false);
+
+  useEffect(() => {
+    setFormatRejected(false);
+  }, [accept, inputKey]);
+
+  const selectFile = (file: File | null) => {
+    if (disabled) return;
+    if (file && !acceptsFile(file, formats)) {
+      setFormatRejected(true);
+      return;
+    }
+    setFormatRejected(false);
+    onFileChange(file);
+  };
 
   const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
-    onFileChange(event.target.files?.[0] ?? null);
+    const input = event.currentTarget;
+    const file = input.files?.[0] ?? null;
+    // Clear the picker so the same path can be selected after a drop.
+    input.value = "";
+    selectFile(file);
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (disabled) return;
     event.preventDefault();
-    setDragging(true);
+    if (!disabled) setDragging(true);
   };
 
   const handleDragLeave = () => {
@@ -51,12 +86,11 @@ export function FileDropzone({
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    if (disabled) return;
-    const dropped = event.dataTransfer.files?.[0] ?? null;
-    if (dropped) {
-      onFileChange(dropped);
-    }
+    const file = event.dataTransfer.files[0];
+    if (file) selectFile(file);
   };
+
+  const describedBy = [selectionId, hintId, formatRejected && errorId].filter(Boolean).join(" ");
 
   return (
     <div className={["ui-file-dropzone", className].filter(Boolean).join(" ")}>
@@ -77,6 +111,7 @@ export function FileDropzone({
       >
         <input
           accept={accept}
+          aria-describedby={describedBy}
           aria-label={ariaLabel ?? label}
           className="ui-file-dropzone__input"
           disabled={disabled}
@@ -90,16 +125,21 @@ export function FileDropzone({
             <SolarIcon name="fileDownload" size={18} />
           </span>
           <div className="ui-file-dropzone__copy">
-            <span className="ui-file-dropzone__primary">
+            <span aria-live="polite" className="ui-file-dropzone__primary" id={selectionId}>
               {fileName || placeholder}
             </span>
-            <span className="ui-file-dropzone__hint">{hint}</span>
+            <span className="ui-file-dropzone__hint" id={hintId}>{hint}</span>
           </div>
         </div>
         <span aria-hidden="true" className="ui-file-dropzone__trigger">
           {fileName ? "更换文件" : triggerLabel}
         </span>
       </div>
+      {formatRejected ? (
+        <p className="ui-field__error" id={errorId} role="alert">
+          文件格式不支持。请选择 {formats.join("、")} 文件。
+        </p>
+      ) : null}
     </div>
   );
 }

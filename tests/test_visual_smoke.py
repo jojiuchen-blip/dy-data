@@ -4184,6 +4184,126 @@ def test_admin_rules_renders_product_fee_and_atomic_import_workflow(
         context.close()
 
 
+@pytest.mark.parametrize(
+    ("path", "open_label", "input_label", "preview_label", "upload_path"),
+    [
+        pytest.param(
+            "/finance/promotion?month=2026-08",
+            "导入推广服务费厂家信息",
+            "文件",
+            "上传并预览",
+            "/api/v1/admin/finance-imports",
+            id="finance",
+        ),
+        pytest.param(
+            "/admin/rules",
+            "批量导入设置",
+            "CSV / XLSX 文件",
+            "上传并预校验",
+            "/api/v1/admin/sku-fee-rule-imports",
+            id="sku",
+        ),
+    ],
+)
+def test_import_dropzone_keeps_the_selected_file_and_supports_keyboard(
+    browser: Browser,
+    vite_base_url: str,
+    tmp_path: Path,
+    path: str,
+    open_label: str,
+    input_label: str,
+    preview_label: str,
+    upload_path: str,
+) -> None:
+    selected_path = tmp_path / "first.csv"
+    selected_content = "skuId,rate\nSKU-FIRST,0.03\n"
+    selected_path.write_bytes(selected_content.encode("utf-8"))
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+
+    try:
+        install_api_routes(page)
+        page.route(
+            f"**{upload_path}",
+            lambda route: route.fulfill(status=422, json={"detail": "Test preview response"}),
+        )
+        page.add_init_script(
+            """const originalFetch = window.fetch.bind(window);
+            window.fetch = async (resource, options) => {
+              const body = options?.body;
+              if (body instanceof FormData) {
+                const file = body.get("file");
+                if (file instanceof File) {
+                  window.previewFile = {name: file.name, content: await file.text()};
+                }
+              }
+              return originalFetch(resource, options);
+            };"""
+        )
+        page.goto(f"{vite_base_url}{path}", wait_until="domcontentloaded")
+        page.get_by_role("button", name=open_label, exact=True).click()
+        file_input = page.get_by_label(input_label, exact=True)
+        zone = page.locator(".ui-file-dropzone").filter(has=file_input)
+        surface = zone.locator(".ui-file-dropzone__surface")
+        filename = zone.locator(".ui-file-dropzone__primary")
+        alert = zone.get_by_role("alert")
+
+        def drop_file(name: str) -> None:
+            transfer = page.evaluate_handle(
+                """name => {
+                  const data = new DataTransfer();
+                  data.items.add(new File(["dragged file"], name));
+                  return data;
+                }""",
+                name,
+            )
+            try:
+                surface.dispatch_event("drop", {"dataTransfer": transfer})
+            finally:
+                transfer.dispose()
+
+        file_input.focus()
+        page.keyboard.press("Shift+Tab")
+        expect(file_input).not_to_be_focused()
+        expect(surface).to_have_css("box-shadow", "none")
+        page.keyboard.press("Tab")
+        expect(file_input).to_be_focused()
+        expect(surface).not_to_have_css("box-shadow", "none")
+
+        with page.expect_file_chooser() as first_choice:
+            page.keyboard.press("Space")
+        first_choice.value.set_files(selected_path)
+        expect(filename).to_have_text("first.csv")
+
+        drop_file("unsupported.txt")
+        expect(alert).to_contain_text("文件格式不支持")
+        expect(filename).to_have_text("first.csv")
+        drop_file("second.XLSX")
+        expect(filename).to_have_text("second.XLSX")
+        expect(alert).to_have_count(0)
+
+        with page.expect_file_chooser() as repeated_choice:
+            file_input.press("Space")
+        repeated_choice.value.set_files(selected_path)
+        expect(filename).to_have_text("first.csv")
+
+        file_input.set_input_files(
+            {"name": "unsupported.txt", "mimeType": "text/plain", "buffer": b"invalid"}
+        )
+        expect(alert).to_contain_text("文件格式不支持")
+        expect(filename).to_have_text("first.csv")
+        with page.expect_request(
+            lambda request: request.method == "POST" and request.url.endswith(upload_path)
+        ):
+            page.get_by_role("button", name=preview_label, exact=True).click()
+        assert page.evaluate("window.previewFile") == {
+            "name": "first.csv",
+            "content": selected_content,
+        }
+    finally:
+        context.close()
+
+
 def test_admin_rules_invalid_import_explains_atomic_zero_write(
     browser: Browser,
     vite_base_url: str,
