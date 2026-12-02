@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from apps.api.dy_api.models import FinanceOperationAudit, SettlementMonthClose, SettlementStatement
+from apps.api.dy_api.models import FinanceOperationAudit, JobRun, SettlementMonthClose, SettlementStatement
 from apps.worker.account_qualification import (
     POLICY_VERSION, AccountQualificationError, BindingRecords, Observation, Version,
     _freeze_observation, canonical_records, complete_observation, digest, month_bounds, start_observation, utc,
@@ -21,6 +21,9 @@ from apps.worker.browser_exports.backend_aweme_proof import is_complete_export_t
 
 APPROVAL_KEY = "standalone_month_close"
 APPROVED_MONTH = "2026-11"
+VERIFIED_AMOUNTS_APPROVAL_KEY = "verified_amounts_approval_id"
+VERIFIED_AMOUNTS_AUDIT_PREFIX = "verified-amounts-close-"
+VERIFIED_AMOUNTS_OPERATION = "APPROVE_VERIFIED_AMOUNTS_MONTH_CLOSE"
 
 
 def standalone_close_month(session: Session, qualification_version_id: str | None) -> str | None:
@@ -33,6 +36,42 @@ def standalone_close_month(session: Session, qualification_version_id: str | Non
     if isinstance(approval, dict) and approval.get("business_month") == version.business_month:
         return version.business_month
     return None
+
+
+def verified_amounts_close_receipt(session: Session, month: str) -> FinanceOperationAudit | None:
+    row = session.scalar(select(FinanceOperationAudit).where(
+        FinanceOperationAudit.audit_id == VERIFIED_AMOUNTS_AUDIT_PREFIX + month,
+    ))
+    if row is None:
+        return None
+    proof = row.after_snapshot
+    if (month != APPROVED_MONTH or row.operation_type != VERIFIED_AMOUNTS_OPERATION
+            or row.target_type != "SETTLEMENT_MONTH_CLOSE" or row.target_id != month or row.result_status != 1
+            or not isinstance(proof, dict) or proof.get("business_month") != month
+            or not all(isinstance(proof.get(key), str) and proof[key] for key in (
+                "approval_reference", "source_job_id", "job_id", "qualification_version_id",
+                "store_evidence_version_id", "calculation_input_sha256",
+            )) or digest(proof) != row.request_payload_sha256):
+        raise AccountQualificationError("verified_amounts_month_close_receipt_invalid")
+    return row
+
+
+def verify_amounts_close_approval(session: Session, month: str, job: JobRun) -> None:
+    metadata = job.metadata_json or {}
+    if VERIFIED_AMOUNTS_APPROVAL_KEY not in metadata:
+        return
+    receipt = verified_amounts_close_receipt(session, month)
+    prior = session.get(SettlementMonthClose, month, populate_existing=True)
+    proof = receipt.after_snapshot if receipt is not None else {}
+    if (receipt is None or receipt.audit_id != metadata[VERIFIED_AMOUNTS_APPROVAL_KEY]
+            or proof.get("job_id") != job.job_id or prior is None or prior.is_complete
+            or proof.get("source_job_id") != prior.source_job_id
+            or proof.get("qualification_version_id") != prior.qualification_version_id
+            or proof.get("qualification_version_id") != metadata.get("account_qualification_version_id")
+            or proof.get("store_evidence_version_id") != metadata.get("store_evidence_version_id")
+            or proof.get("calculation_input_sha256") != metadata.get("calculation_input_sha256")
+            or standalone_close_month(session, proof["qualification_version_id"]) != month):
+        raise AccountQualificationError("verified_amounts_month_close_approval_mismatch")
 
 
 def _checked_capture(

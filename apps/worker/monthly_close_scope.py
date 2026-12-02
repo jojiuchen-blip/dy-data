@@ -35,10 +35,33 @@ class MonthlyCloseScope:
     unscoped_issue_count: int
     preceding_scope_unresolved: bool = False
     store_evidence_version_id: str | None = None
+    held_fee_keys: frozenset[tuple[str, int]] = frozenset()
+    held_order_ids: frozenset[str] = frozenset()
+    has_unlinked_issues: bool = False
+    verified_amounts_approval_id: str | None = None
 
     @property
     def complete(self) -> bool:
         return not (self.blocked_store_ids or self.unscoped_issue_count or self.preceding_scope_unresolved)
+
+    @property
+    def can_publish(self) -> bool:
+        return not self.unscoped_issue_count or (
+            self.verified_amounts_approval_id is not None and not self.has_unlinked_issues
+        )
+
+
+def verified_amount_fee_condition(scope: MonthlyCloseScope, coupon, direction, order) -> ColumnElement[bool]:
+    """Leave unresolved mutable amounts out of the approved partial statements."""
+    held = defaultdict(list)
+    for coupon_id, fee in sorted(scope.held_fee_keys):
+        held[fee].append(coupon_id)
+    conditions = [coupon.not_in(held[0])] if held[0] else []
+    if scope.held_order_ids:
+        conditions.append(order.not_in(sorted(scope.held_order_ids)))
+    conditions.extend(or_(direction != fee, coupon.not_in(held[fee]))
+                      for fee in (PROMOTION_FEE, MANAGEMENT_FEE) if held[fee])
+    return and_(True, *conditions)
 
 
 def monthly_fee_evidence_condition(
@@ -166,6 +189,8 @@ def inspect_month_close_scope(
     unscoped = {(coupon_id, 0) for coupon_id in candidate_ids - existing_candidates}
     exclusions = set()
     diagnosed = set()
+    held_orders = set()
+    has_unlinked_issues = False
     for issue in issues:
         context = issue.raw_context_json or {}
         direction = context.get("fee_direction")
@@ -174,6 +199,11 @@ def inspect_month_close_scope(
             exclusions.add(key)
             continue
         diagnosed.add(key)
+        if not issue.coupon_id:
+            if issue.order_id:
+                held_orders.add(issue.order_id)
+            else:
+                has_unlinked_issues = True
         changed_fee_history = (issue.issue_type == DRIFT_ISSUE_TYPE
                                and context.get("reason_code") == "monthly_personal_exclusion_fee_history_changed")
         store_ids = (_exact_issue_stores(session, *key, month=month, verify_id=context.get("verify_id"))
@@ -190,8 +220,13 @@ def inspect_month_close_scope(
             # lost its source. Its previous store alone is not an impact proof.
             unscoped.add(key)
             blocked.update(filter(None, prior_stores))
-    return MonthlyCloseScope(month, qualification_version_id, frozenset(blocked), len(unscoped),
-                             store_evidence_version_id=store_evidence_version_id)
+    return MonthlyCloseScope(
+        month, qualification_version_id, frozenset(blocked), len(unscoped),
+        store_evidence_version_id=store_evidence_version_id,
+        held_fee_keys=frozenset((coupon_id, direction if direction in (1, 2) else 0)
+                               for coupon_id, direction in unscoped | diagnosed if coupon_id),
+        held_order_ids=frozenset(held_orders), has_unlinked_issues=has_unlinked_issues,
+    )
 
 
 def current_frozen_stores(session: Session, month: str) -> set[str]:

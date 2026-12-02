@@ -1,5 +1,6 @@
 """Exercise the writer, immutable publication, and store-scoped readers together."""
 import base64
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -15,7 +16,7 @@ from apps.api.dy_api.dashboard_publications.finance import (
 from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError, publish_module
 from apps.api.dy_api.dashboard_publications.schema import metadata
 from apps.api.dy_api.models import (
-    DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinVerifyRecord,
+    DataQualityIssue, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinVerifyRecord,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
     SettlementProjectionActive, SettlementStatement, SettlementStatementBalance, SettlementStatementVisibility,
 )
@@ -232,6 +233,117 @@ def test_authorized_single_month_closes_independently_and_preserves_current_issu
 def test_authorized_single_month_with_postgres_migrations(postgres_engine, monkeypatch):
     with Session(postgres_engine, autoflush=False) as session:
         _approved_month_after_unresolved_prior(session, monkeypatch, False)
+
+
+def test_reviewed_november_amounts_publish_once_with_unassigned_fees(bootstrap_session, monkeypatch):
+    _reviewed_november_amounts(bootstrap_session, monkeypatch)
+
+
+@pytest.mark.parametrize("postgres_engine", ["migration"], indirect=True)
+def test_reviewed_november_amounts_publish_on_postgres(postgres_engine, monkeypatch):
+    with Session(postgres_engine, autoflush=False) as session:
+        _reviewed_november_amounts(session, monkeypatch)
+
+
+def _reviewed_november_amounts(bootstrap_session, monkeypatch):
+    from apps.worker.monthly_close_scope import MonthlyCloseScope, inspect_month_close_scope
+    from apps.worker.settlement import _sparse_authority_relation
+    from test_month_close_auto_bootstrap import _publish_day
+
+    month = "2026-11"
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session, days=False)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    metadata.create_all(bootstrap_session.get_bind())
+    bootstrap_session.rollback()
+    with factory.begin() as session:
+        for day in month_close.month_business_dates(month):
+            _publish_day(session, day)
+        for row in session.scalars(select(RawDouyinVerifyRecord)):
+            row.verify_time = row.verify_time.replace(month=11)
+        date_synthetic_store_sources(session, month)
+        _, options, _ = _seed_approved_current_roster(session, month)
+        order = session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.owner_account_name = None
+        order.owner_account_id = "unmapped"
+        order.raw_payload = {"sale_info": {"transfer_uid": "unmapped"}, "receipt_amount": 10001}
+
+    prior_job = month_close.ensure_month_close_job(factory, now=options["now"])
+    assert prior_job
+    assert settlement_rebuild.run_settlement_month_rebuild_job(factory=factory, job_id=prior_job, business_month=month)
+    with factory.begin() as session:
+        prior = session.get(SettlementMonthClose, month)
+        assert prior.unscoped_issue_count > 0 and not prior.is_complete
+        assert session.scalar(select(SettlementStatement.id).where(SettlementStatement.statement_month == month)) is None
+        prior_metadata = session.get(JobRun, prior_job).metadata_json
+        held_scope = MonthlyCloseScope(
+            month, prior.qualification_version_id, frozenset(), 1,
+            store_evidence_version_id=prior_metadata["store_evidence_version_id"],
+            held_fee_keys=frozenset({("coupon-dual", 1)}), verified_amounts_approval_id="test-approval",
+        )
+        relation = _sparse_authority_relation((month,), monthly_scope=held_scope)
+        assert "store-sale" not in set(session.scalars(select(relation.c.store_id)))
+        order_issue = DataQualityIssue(
+            issue_id="ambiguous-refund", issue_type="dual_fee_ambiguous_order_level_refund", severity="error",
+            order_id="order-coupon-dual", message="Unallocated order refund", source_run_id=prior_job,
+        )
+        session.add(order_issue)
+        session.flush()
+        report = inspect_month_close_scope(
+            session, month=month, calculation_run_id=prior_job, coupon_ids=("coupon-dual", "middle"),
+            qualification_version_id=prior.qualification_version_id,
+        )
+        assert report.held_order_ids == frozenset({"order-coupon-dual"})
+        assert ("middle", 2) in report.held_fee_keys
+        order_scope = replace(report, verified_amounts_approval_id="test-approval")
+        relation = _sparse_authority_relation((month,), monthly_scope=order_scope)
+        assert "store-sale" not in set(session.scalars(select(relation.c.store_id)))
+        anonymous_issue = DataQualityIssue(issue_id="unlinked-fee", issue_type="unlinked", severity="error",
+            message="Unlinked fee", source_run_id=prior_job)
+        session.add(anonymous_issue)
+        session.flush()
+        report = inspect_month_close_scope(
+            session, month=month, calculation_run_id=prior_job, coupon_ids=("coupon-dual", "middle"),
+            qualification_version_id=prior.qualification_version_id,
+        )
+        assert not replace(report, verified_amounts_approval_id="test-approval").can_publish
+        session.delete(anonymous_issue)
+        session.delete(order_issue)
+        session.flush()
+        request = {"month": month, "source_job_id": prior_job, "approval_reference": "DYDATA-104/verified-amounts-test",
+                   "now": options["now"]}
+        job_id, created = month_close.queue_verified_amounts_month_close(session, **request)
+        assert created and job_id != prior_job
+        assert month_close.queue_verified_amounts_month_close(session, **request) == (job_id, False)
+        with pytest.raises(account_qualification.AccountQualificationError, match="verified_amounts_month_close_request_conflict"):
+            month_close.queue_verified_amounts_month_close(session, **{**request, "approval_reference": "different-request"})
+
+    assert settlement_rebuild.run_settlement_month_rebuild_job(factory=factory, job_id=job_id, business_month=month)
+    publication = publish_module(factory, "settlement", build_settlement, now=options["now"])
+    with factory.begin() as session:
+        scope = session.get(SettlementMonthClose, month)
+        assert (scope.source_job_id, scope.is_complete) == (job_id, False)
+        assert scope.unscoped_issue_count > 0 and "store-verify" in scope.blocked_store_ids
+        bills = list(session.scalars(select(SettlementStatement).where(SettlementStatement.statement_month == month)))
+        assert [(bill.store_id, bill.promotion_net_fee_cent, bill.management_net_fee_cent) for bill in bills] == [
+            ("store-sale", 3000, 0),
+        ]
+        statement_id = bills[0].statement_id
+        assert session.get(SettlementStatementVisibility, statement_id) is not None
+        assert session.get(SettlementStatementBalance, (statement_id, 1)).opening_balance_cent == 0
+        assert session.get(JobRun, job_id).metadata_json["monthly_close_outcome"]["verified_amounts_published"] is True
+        assert read_monthly_settlement(session, publication.id, {"store_id": "store-sale", "month": month})[
+            "metrics"]["promotion_net_fee_cent"] == 3000
+        assert {row["store_id"] for row in read_store_ranking(session, publication.id, {"period_key": month})["list"]} == {
+            "store-sale",
+        }
+        with pytest.raises(PublicationError, match="尚未准备完成"):
+            read_monthly_settlement(session, publication.id, {"store_id": "store-verify", "month": month})
+        assert month_close.queue_verified_amounts_month_close(session, **request) == (job_id, False)
+
+    assert month_close.ensure_month_close_job(factory, now=options["now"]) == job_id
+    with factory() as session:
+        assert len(list(session.scalars(select(JobRun).where(JobRun.job_id.like(f"settlement-month-close-{month}-%"))))) == 2
 
 
 def _approved_month_after_unresolved_prior(

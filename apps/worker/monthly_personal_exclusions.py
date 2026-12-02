@@ -226,10 +226,13 @@ def _shanghai_date(value: datetime) -> date:
 def _merchant_craftsman_binding_proof(
     session: Session, version: AccountQualificationVersion, order: RawDouyinOrder, handle: str,
 ) -> list[dict]:
+    from apps.worker.standalone_month_close import standalone_close_month
+
     observation = session.get(AccountQualificationObservation, version.observation_id)
     if observation is None or observation.ended_at is None:
         return []
     captured_on = _shanghai_date(observation.ended_at)
+    accepts_refresh = standalone_close_month(session, version.version_id) == version.business_month
     bindings = session.scalars(select(RawAwemeBinding).join(JobRun, JobRun.job_id == RawAwemeBinding.source_run_id).where(
         JobRun.status == "success",
         or_(RawAwemeBinding.account_id == order.owner_account_id, RawAwemeBinding.douyin_id == handle),
@@ -237,10 +240,14 @@ def _merchant_craftsman_binding_proof(
     ))
     proof = []
     for binding in bindings:
+        if binding.updated_at is None:
+            continue
+        observed_on = _shanghai_date(binding.updated_at)
+        if observed_on < captured_on or (observed_on != captured_on and not accepts_refresh):
+            continue
         source = binding.raw_payload or {}
         mode = source.get("cooperation_mode")
-        if not (binding.updated_at is not None and _shanghai_date(binding.updated_at) == captured_on
-                and binding.douyin_id and source_text(source.get("aweme_short_id")) == binding.douyin_id
+        if not (binding.douyin_id and source_text(source.get("aweme_short_id")) == binding.douyin_id
                 and binding.account_id and source_text(source.get("craftsman_uid")) == binding.account_id
                 and source_text(source.get("bind_status")) == binding.binding_status):
             continue

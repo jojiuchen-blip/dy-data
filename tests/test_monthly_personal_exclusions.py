@@ -10,10 +10,11 @@ from apps.api.dy_api.models import (
     RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult, SettlementMonthClose, SettlementStatement,
 )
 from apps.worker import monthly_personal_exclusions as exclusions, settlement
+from apps.worker.account_qualification import frozen_version
 from apps.worker.monthly_store_evidence import freeze_store_evidence
 from apps.worker.repositories import upsert_verify_record
 from account_qualification_fixtures import binding, date_synthetic_store_sources, seed_month_qualification
-from test_certified_month_close import _close
+from test_certified_month_close import _close, _seed_approved_current_roster
 from test_data_settlement import _dual_time
 from test_month_close_auto_bootstrap import MONTH, _quiet_sqlite_progress, _seed
 from test_month_close_auto_bootstrap import bootstrap_session  # noqa: F401
@@ -67,6 +68,39 @@ def _craftsman_binding(session, *, uid="craftsman-uid", short="craftsman-short",
             "cooperation_mode": 2,
         },
     ))
+
+
+@pytest.mark.parametrize("approved,day_offset,conflicting,expected", [
+    (True, 1, False, True),
+    (True, 1, True, False),
+    (True, -1, False, False),
+    (False, 1, False, False),
+])
+def test_merchant_binding_after_roster_capture(bootstrap_session, approved, day_offset, conflicting, expected):
+    session = bootstrap_session
+    month = "2026-11" if approved else MONTH
+    if approved:
+        _seed_approved_current_roster(session, month)
+    else:
+        seed_month_qualification(session, month)
+    version = frozen_version(session, month)
+    session.add(JobRun(job_id="craftsman-source", job_name="douyin_collection", status="success"))
+    _craftsman_binding(session)
+    if conflicting:
+        _craftsman_binding(session, uid="competing-uid", poi=None)
+    session.flush()
+    refreshed = session.get(RawAwemeBinding, "craftsman-uid:craftsman-short:poi-sale")
+    refreshed.updated_at += timedelta(days=day_offset)
+    session.flush()
+
+    order = RawDouyinOrder(order_id="original-sale", owner_account_id="craftsman-uid")
+    proof = exclusions._merchant_craftsman_binding_proof(session, version, order, "craftsman-short")
+    if expected:
+        assert len(proof) == 1
+        assert proof[0]["source_run_id"] == "craftsman-source"
+        assert proof[0]["observed_at"].split("T", 1)[0] == refreshed.updated_at.date().isoformat()
+    else:
+        assert not proof
 
 
 def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None, another_unmatched=False):

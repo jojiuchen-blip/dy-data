@@ -757,6 +757,15 @@ def _sparse_authority_source(
         blocked_stores = sorted(monthly_scope.blocked_store_ids)
         result_rows = result_rows.where(result_store.not_in(blocked_stores))
         adjustment_rows = adjustment_rows.where(adjustment_store.not_in(blocked_stores))
+    if monthly_scope is not None and monthly_scope.verified_amounts_approval_id:
+        from apps.worker.monthly_close_scope import verified_amount_fee_condition
+
+        result_rows = result_rows.where(verified_amount_fee_condition(
+            monthly_scope, SettlementFeeResult.coupon_id, SettlementFeeResult.fee_direction, SettlementFeeResult.order_id,
+        ))
+        adjustment_rows = adjustment_rows.where(verified_amount_fee_condition(
+            monthly_scope, SettlementFeeAdjustment.coupon_id, SettlementFeeAdjustment.fee_direction, SettlementFeeAdjustment.order_id,
+        ))
     return union_all(result_rows, adjustment_rows, frozen_authority_rows(months, entries=protected_entries)).subquery("sparse_authority")
 
 
