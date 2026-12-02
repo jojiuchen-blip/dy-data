@@ -209,8 +209,13 @@ def test_ranking_and_store_settlement_use_page_specific_compact_metrics() -> Non
     settlement = read_source("pages/StoreSettlementPage.tsx")
     styles = read_source("styles.css")
 
+    metric_strip = read_source("components/layout/MetricStrip.tsx")
+    assert '"metric-grid"' in metric_strip
     for page in [ranking, settlement]:
-        assert 'className="metric-grid store-summary-metrics"' in page
+        assert (
+            'className="metric-grid store-summary-metrics"' in page
+            or ('<MetricStrip' in page and 'className="store-summary-metrics"' in page)
+        )
         assert 'label="\u5f53\u671f\u63a8\u5e7f\u670d\u52a1\u8d39"' in page
         assert 'label="\u7d2f\u8ba1\u63a8\u5e7f\u670d\u52a1\u8d39"' in page
         assert 'label="\u7ed3\u7b97\u53c2\u8003\u51c0\u989d"' not in page

@@ -15,15 +15,37 @@ export function FilterField({ label, children }: FilterFieldProps) {
 }
 
 interface FilterBarProps {
+  actions?: ReactNode;
+  ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  hint?: ReactNode;
   id?: string;
 }
 
-export function FilterBar({ children, className, id }: FilterBarProps) {
+export function FilterBar({
+  actions,
+  ariaLabel,
+  children,
+  className,
+  hint,
+  id,
+}: FilterBarProps) {
   return (
-    <div className={["filter-bar", className].filter(Boolean).join(" ")} id={id}>
+    <div
+      aria-label={ariaLabel}
+      className={[
+        "filter-bar",
+        actions || hint ? "ui-filter-bar--structured" : "",
+        className,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      id={id}
+    >
       {children}
+      {actions ? <div className="ui-filter-bar__actions">{actions}</div> : null}
+      {hint ? <div className="ui-filter-bar__hint">{hint}</div> : null}
     </div>
   );
 }

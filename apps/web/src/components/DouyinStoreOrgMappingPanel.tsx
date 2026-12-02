@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ApiRequestError, uploadDouyinRankingConfiguration } from "../api/client";
 import { Button } from "./Button";
+import { FileDropzone } from "./layout";
 import type { DouyinRankingConfigurationImportData } from "../types/dashboard";
 
 function resultText(result: DouyinRankingConfigurationImportData): string {
@@ -48,28 +49,30 @@ export function DouyinStoreOrgMappingPanel() {
         </div>
       </div>
       <div className="manual-sync-grid">
-        <label className="filter-field">
-          <span>门店组织表（CSV / XLSX，最大 10 MB）</span>
-          <input
-            accept=".csv,.xlsx,.xlsm"
-            className="field-input"
-            onChange={(event) => {
-              setFile(event.target.files?.[0] ?? null);
-              setStatusText("");
-              setResult(null);
-            }}
-            type="file"
-          />
-        </label>
-        <label className="filter-field">
-          <span>精诚养车适用门店名单（CSV / XLSX，最大 10 MB）</span>
-          <input accept=".csv,.xlsx,.xlsm" className="field-input" type="file"
-            onChange={(event) => {
-              setEligibilityFile(event.target.files?.[0] ?? null);
-              setStatusText("");
-              setResult(null);
-            }} />
-        </label>
+        <FileDropzone
+          accept=".csv,.xlsx,.xlsm"
+          disabled={uploading}
+          fileName={file?.name ?? null}
+          hint="CSV / XLSX / XLSM，最大 10 MB"
+          label="门店组织表（CSV / XLSX，最大 10 MB）"
+          onFileChange={(next) => {
+            setFile(next);
+            setStatusText("");
+            setResult(null);
+          }}
+        />
+        <FileDropzone
+          accept=".csv,.xlsx,.xlsm"
+          disabled={uploading}
+          fileName={eligibilityFile?.name ?? null}
+          hint="CSV / XLSX / XLSM，最大 10 MB"
+          label="精诚养车适用门店名单（CSV / XLSX，最大 10 MB）"
+          onFileChange={(next) => {
+            setEligibilityFile(next);
+            setStatusText("");
+            setResult(null);
+          }}
+        />
         <Button disabled={uploading} onClick={handleUpload} type="button" variant="primary">
           {uploading ? "上传中…" : "上传并更新名单"}
         </Button>

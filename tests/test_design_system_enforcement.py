@@ -659,3 +659,35 @@ def test_layout_primitives_are_exported_and_registered_in_component_manifest() -
         assert export_name in barrel
         assert component_id in manifest_ids
         assert export_name in manifest_exports
+
+
+def test_file_uploads_are_centralized_in_file_dropzone() -> None:
+    file_dropzone_path = (
+        WEB_SRC_DIR / "components" / "layout" / "FileDropzone.tsx"
+    ).resolve()
+    offenders: list[str] = []
+    file_input_pattern = re.compile(r'type=["\']file["\']')
+
+    for folder in (WEB_SRC_DIR / "pages", WEB_SRC_DIR / "components"):
+        for path in folder.rglob("*.tsx"):
+            if path.resolve() == file_dropzone_path:
+                continue
+            if file_input_pattern.search(read_text(path)):
+                offenders.append(path.relative_to(REPO_ROOT).as_posix())
+
+    assert offenders == [], (
+        "业务页面与共享组件禁止直接使用 type=\"file\"，请统一使用 FileDropzone。"
+        f"违规文件: {offenders}"
+    )
+
+
+def test_filter_bar_supports_governed_actions_and_hint_slots() -> None:
+    filters_source = read_text(WEB_SRC_DIR / "components" / "Filters.tsx")
+    layout_css = read_text(WEB_SRC_DIR / "components" / "layout" / "layout-primitives.css")
+
+    assert "actions?: ReactNode;" in filters_source
+    assert "hint?: ReactNode;" in filters_source
+    assert "ui-filter-bar__actions" in filters_source
+    assert "ui-filter-bar__hint" in filters_source
+    assert ".ui-filter-bar__actions" in layout_css
+    assert ".ui-filter-bar__hint" in layout_css

@@ -16,6 +16,7 @@ import { Dialog } from "../components/Dialog";
 import { CheckboxField, FieldInput, FieldTextarea, SelectField } from "../components/FormControls";
 import { SegmentedControl } from "../components/SelectionControls";
 import { TablePagination } from "../components/TablePagination";
+import { FileDropzone } from "../components/layout";
 import { clueRoutingBodyForResults, parseClueRoutingProductLists, parseClueRoutingStoreIds } from "../utils/clueRoutingDraft";
 import { formatDateTime } from "../utils/format";
 import "./AdminClueRoutingProductsPage.css";
@@ -334,7 +335,7 @@ export function AdminClueRoutingProductsPage() {
         {action === "publish_list" ? <div className="clue-routing-editor">
           <SegmentedControl ariaLabel="门店名单导入方式" onChange={(value) => { setListMode(value); setListText(""); setFileName(""); setOperationError(""); setFileRevision((current) => current + 1); }} options={[{ value: "shared", label: "同一名单应用多商品" }, { value: "per_product", label: "按商品导入不同名单" }]} value={listMode} />
           <p className="admin-muted">{listMode === "shared" ? "每行一个门店编码，也可用逗号、空格分隔。发布会替换所选商品的完整有效名单。" : "CSV 每行填写商品 ID、门店编码；同一商品可占多行。重复编码自动去重，前导零保留。发布会替换每个商品的完整有效名单。"}</p>
-          <div className="clue-routing-file-actions"><Button disabled={Boolean(busy)} onClick={downloadTemplate}>下载名单模板</Button><label className="filter-field"><span>导入 CSV 或文本文件</span><FieldInput accept=".csv,.txt,.tsv" disabled={Boolean(busy)} key={fileRevision} onChange={(event) => void importFile(event.target.files?.[0])} type="file" /></label></div>
+          <div className="clue-routing-file-actions"><Button disabled={Boolean(busy)} onClick={downloadTemplate}>下载名单模板</Button><FileDropzone accept=".csv,.txt,.tsv" disabled={Boolean(busy)} fileName={fileName || null} hint="支持 CSV / TXT / TSV 名单文件" inputKey={fileRevision} label="导入 CSV 或文本文件" onFileChange={(next) => void importFile(next ?? undefined)} /></div>
           {fileName ? <p className="admin-muted">已读取：{fileName}</p> : null}
           <label className="filter-field"><span>{listMode === "shared" ? "门店编码名单" : "商品与门店名单"}</span><FieldTextarea disabled={Boolean(busy)} onChange={(event) => { setListText(event.target.value); setFileName(""); }} placeholder={listMode === "shared" ? "001001\n001002" : "product_id,store_id\n000001,001001\n000001,001002"} rows={8} spellCheck={false} value={listText} /></label>
           {listMode === "per_product" ? <>

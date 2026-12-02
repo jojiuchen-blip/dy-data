@@ -444,10 +444,11 @@ def test_detail_export_buttons_use_table_scope_and_solar_icon() -> None:
     assert "未加密明文" in clue_section
 
     order_section = order_source[
-        order_source.index("<h2>明细记录</h2>") :
-        order_source.index("<DataTable", order_source.index("<h2>明细记录</h2>"))
+        order_source.index("<SectionCard") :
+        order_source.index("<DataTable", order_source.index("<SectionCard"))
     ]
-    assert 'className="section-title-actions"' in order_section
+    assert 'title="明细记录"' in order_section
+    assert 'className="section-title-actions"' in order_section or "actions={" in order_section
     assert '<Button' in order_section
     assert 'icon="fileDownload"' in order_section
     assert "导出" in order_section
@@ -778,12 +779,16 @@ def test_detail_pages_use_fixed_data_workspace_with_inner_table_scroll() -> None
     assert "height: auto;" in mobile_rules
     assert "overflow: visible;" in mobile_rules
 
+    section_card_source = read_source("components/layout/SectionCard.tsx")
     assert "page-stack page-stack--data-workspace" in clue_page_source
     assert "clue-page-content clue-page-content--details" in clue_page_source
     assert "content-section content-section--data-workspace" in clue_page_source
     assert "<TablePagination" in clue_page_source
     assert "page-stack page-stack--data-workspace" in order_details_source
-    assert "content-section content-section--data-workspace" in order_details_source
+    assert (
+        "content-section content-section--data-workspace" in order_details_source
+        or ("<SectionCard" in order_details_source and "workspace" in order_details_source and "content-section--data-workspace" in section_card_source)
+    )
     assert "<TablePagination" in order_details_source
 
 

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Button } from './Button';
 import { Dialog } from './Dialog';
 import { FieldInput, SelectField } from './FormControls';
+import { FileDropzone } from './layout';
 import { downloadAccountStoreTemplate, previewAccountStoreImport } from '../api/client';
 import type { AccountUpsertPayload, AccountStoreOption, AccountStorePreview } from '../types/dashboard';
 import './AccountScopePicker.css';
@@ -83,7 +84,14 @@ export function AccountScopePicker({ draft, stores, onChange }: {
       </Dialog>
       <div className="account-scope-actions">
         <Button type="button" disabled={busy} onClick={() => { void downloadAccountStoreTemplate().catch(error => setMessage(error.message)); }}>下载门店导入模板</Button>
-        <label className="filter-field"><span>批量导入门店（Excel / CSV）</span><FieldInput type="file" aria-label="批量导入门店" disabled={busy} accept=".xlsx,.csv,.txt" onChange={event => { void importFile(event.target.files?.[0]); event.target.value = ''; }} /></label>
+        <FileDropzone
+          accept=".xlsx,.csv,.txt"
+          ariaLabel="批量导入门店"
+          disabled={busy}
+          hint="支持 XLSX / CSV / TXT，导入后需预览并保存账号"
+          label="批量导入门店（Excel / CSV）"
+          onFileChange={next => { void importFile(next ?? undefined); }}
+        />
       </div>
       <small>模板含填写说明和可选门店名单。门店 ID 使用文本格式；导入后需预览并保存账号。</small>
       {busy && <p role="status">正在校验门店名单…</p>}

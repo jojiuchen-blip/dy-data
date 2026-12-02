@@ -8,11 +8,13 @@ import {
   transitionFinanceDispute,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { SelectField, TextareaField, TextField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
+import { PageHeader } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import type {
   FeeDirection,
@@ -152,15 +154,22 @@ export function FinanceDisputesPage({ searchParams }: { searchParams: URLSearchP
     setTransitionKey(crypto.randomUUID());
   };
 
+  const disputeStatusTone = (value: string): ChipTone => {
+    if (value === "ACCEPTED_WITH_ADJUSTMENT") return "success";
+    if (value === "REJECTED") return "danger";
+    if (value === "PENDING" || value === "PENDING_ADMIN_APPROVAL") return "warning";
+    return "info";
+  };
+
   const columns: Column<FinanceDisputeRow>[] = [
-    { key: "id", title: "异议编号", minWidth: 190, sticky: true, render: (row) => row.disputeId },
-    { key: "type", title: "异议类型", minWidth: 150, render: (row) => displayFinanceDisputeType(row.disputeType) },
-    { key: "store", title: "门店", minWidth: 220, render: (row) => <span><strong>{row.storeName}</strong><br /><small>{row.storeId}</small></span> },
-    { key: "directionMonth", title: "费用方向 / 账期", minWidth: 170, render: (row) => `${displayFeeDirection(row.feeDirection)} / ${row.statementMonth}` },
-    { key: "amount", title: "异议金额", minWidth: 130, align: "right", render: (row) => formatCurrency(row.disputedAmountCent) },
-    { key: "detection", title: "系统检测结果", minWidth: 260, render: detectionSummary },
-    { key: "status", title: "状态", minWidth: 150, render: (row) => displayFinanceDisputeStatus(row.status) },
-    { key: "action", title: "操作", minWidth: 140, render: (row) => <Button size="sm" onClick={() => openDetail(row)} variant="text">{isDetectionActive(row.latestDetection) ? "查看检测进度" : "处理"}</Button> },
+    { key: "id", title: "异议编号", align: "left", mono: true, nowrap: true, minWidth: 190, sticky: true, render: (row) => row.disputeId },
+    { key: "type", title: "异议类型", align: "left", nowrap: true, minWidth: 150, render: (row) => displayFinanceDisputeType(row.disputeType) },
+    { key: "store", title: "门店", align: "left", minWidth: 220, render: (row) => <span><strong>{row.storeName}</strong><br /><small>{row.storeId}</small></span> },
+    { key: "directionMonth", title: "费用方向 / 账期", nowrap: true, minWidth: 170, render: (row) => `${displayFeeDirection(row.feeDirection)} / ${row.statementMonth}` },
+    { key: "amount", title: "异议金额", minWidth: 130, align: "right", numeric: true, render: (row) => formatCurrency(row.disputedAmountCent) },
+    { key: "detection", title: "系统检测结果", align: "left", minWidth: 260, render: detectionSummary },
+    { key: "status", title: "状态", nowrap: true, minWidth: 150, render: (row) => <StatusChip tone={disputeStatusTone(row.status)}>{displayFinanceDisputeStatus(row.status)}</StatusChip> },
+    { key: "action", title: "操作", nowrap: true, minWidth: 140, render: (row) => <Button size="sm" onClick={() => openDetail(row)} variant="text">{isDetectionActive(row.latestDetection) ? "查看检测进度" : "处理"}</Button> },
   ];
 
   const startDetection = async () => {
@@ -245,17 +254,22 @@ export function FinanceDisputesPage({ searchParams }: { searchParams: URLSearchP
 
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div><p className="eyebrow">财务管理员</p><h1>账单异议</h1><p>处理账单金额、费率和订单遗漏异议；系统检测只提供正式事实一致性证据，不自动作出业务裁决。</p></div>
-        <div
-          className="finance-heading__actions"
-          // 详情抽屉为 fixed 覆盖层；导出入口与反馈需在其之上，导出不受详情打开影响。
-          style={{ position: "relative", zIndex: 50 }}
-        >
-          {exportMessage ? <span role={exportIsError ? "alert" : "status"}>{exportMessage}</span> : null}
-          <Button loading={exportBusy} onClick={handleExport} variant="secondary">导出账单异议</Button>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div
+            className="finance-heading__actions"
+            // 详情抽屉为 fixed 覆盖层；导出入口与反馈需在其之上，导出不受详情打开影响。
+            style={{ position: "relative", zIndex: 50 }}
+          >
+            {exportMessage ? <span role={exportIsError ? "alert" : "status"}>{exportMessage}</span> : null}
+            <Button loading={exportBusy} onClick={handleExport} variant="secondary">导出账单异议</Button>
+          </div>
+        }
+        className="finance-heading"
+        description="处理账单金额、费率和订单遗漏异议；系统检测只提供正式事实一致性证据，不自动作出业务裁决。"
+        eyebrow="财务管理员"
+        title="账单异议"
+      />
 
       <section className="metric-grid finance-metric-grid finance-metric-grid--four">
         <MetricCard label="账单金额异议" value={countMetric(metrics?.amountDisputeCount)} />

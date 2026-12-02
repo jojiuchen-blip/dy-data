@@ -20,6 +20,7 @@ import { FieldInput, FieldTextarea, SelectField } from "../components/FormContro
 import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { SearchableStoreSelect } from "../components/SearchableStoreSelect";
+import { MetricStrip, PageHeader } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import { useDownloadFeedback } from "../hooks/useDownloadFeedback";
 import type {
@@ -304,13 +305,13 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   };
 
   const orderColumns: Column<OrderFeeDetailRow>[] = [
-    { key: "order", title: "订单号", minWidth: 170, render: (row) => row.orderId },
-    { key: "product", title: "商品", minWidth: 180, render: (row) => row.productName || row.skuName || row.skuId },
-    { key: "channel", title: "销售渠道", render: (row) => displayFinanceSaleChannel(row.saleChannel) },
-    { key: "verifiedAt", title: "核销时间", minWidth: 170, render: (row) => row.verifyTime ? formatDateTime(row.verifyTime) : "尚未核销" },
-    { key: "sourceAmount", title: "实收金额", align: "right", render: (row) => formatCurrency(row.sourceAmountCent) },
-    { key: "rate", title: "实际费率", align: "right", render: (row) => `${(Number(row.feeRate) * 100).toFixed(2).replace(/\.00$/, "")}%` },
-    { key: "fee", title: "服务费", align: "right", render: (row) => formatCurrency(row.adjustedNetFeeCent) },
+    { key: "order", title: "订单号", align: "left", mono: true, nowrap: true, minWidth: 170, render: (row) => row.orderId },
+    { key: "product", title: "商品", align: "left", minWidth: 180, render: (row) => row.productName || row.skuName || row.skuId },
+    { key: "channel", title: "销售渠道", nowrap: true, render: (row) => displayFinanceSaleChannel(row.saleChannel) },
+    { key: "verifiedAt", title: "核销时间", nowrap: true, minWidth: 170, render: (row) => row.verifyTime ? formatDateTime(row.verifyTime) : "尚未核销" },
+    { key: "sourceAmount", title: "实收金额", align: "right", numeric: true, render: (row) => formatCurrency(row.sourceAmountCent) },
+    { key: "rate", title: "实际费率", align: "right", numeric: true, render: (row) => `${(Number(row.feeRate) * 100).toFixed(2).replace(/\.00$/, "")}%` },
+    { key: "fee", title: "服务费", align: "right", numeric: true, render: (row) => formatCurrency(row.adjustedNetFeeCent) },
   ];
   const activeOrderResource = activeFeeDirection === "PROMOTION"
     ? promotionOrderResource
@@ -322,11 +323,7 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
 
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div>
-          <h1>单店分账</h1>
-        </div>
-      </section>
+      <PageHeader className="finance-heading" title="单店分账" />
       <ResourceNotice analysis
         loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
         fallbackReason={periodBlocked ? unavailableNotice : monthlyClose?.status === "partial" && view ? "本账期部分账单已发布，累计金额暂不可用。" : undefined}
@@ -353,14 +350,14 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
       </FilterBar>
       {monthlyClose?.status !== "partial" && availability?.monthlyReady && availability.cumulativeReady === false ? <ResourcePanel>本月数据已完整；累计数据{incompleteMonths ? `因 ${incompleteMonths} 尚未完成` : "尚未完成"}，暂不可用。</ResourcePanel> : null}
 
-      <section className="metric-grid store-summary-metrics" aria-label="分账指标">
+      <MetricStrip ariaLabel="分账指标" className="store-summary-metrics" columns={6}>
             <MetricCard label="销售金额" value={unavailableAmount ?? displayMetricCurrency(metrics?.salesAmountCent)} meta={periodBlocked ? undefined : displayMetricCount(metrics?.salesOrderCount, "笔订单")} />
             <MetricCard label="核销金额" value={unavailableAmount ?? displayMetricCurrency(metrics?.verifiedAmountCent)} meta={periodBlocked ? undefined : displayMetricCount(metrics?.verifiedOrderCount, "笔核销")} />
             <MetricCard label="当期推广服务费" value={unavailableAmount ?? displayMetricCurrency(metrics?.promotionNetFeeCent)} meta={metrics ? `${activeMonth} 单月 · 原始 ${formatCurrency(metrics.promotionOriginalFeeCent)} · 调整 ${formatCurrency(metrics.promotionAdjustmentFeeCent)}` : undefined} />
             <MetricCard label="累计推广服务费" value={unavailableAmount ?? displayCumulativeCurrency(cumulativeMetrics?.promotionNetFeeCent, cumulativeApplies)} meta={periodBlocked ? undefined : cumulativeApplies ? `${cumulativeStartMonth} 至 ${activeMonth} 正式账期累计` : `正式累计自 ${cumulativeStartMonth || "正式账期"} 起，所选月不参与累计`} />
             <MetricCard label="当期管理服务费" value={unavailableAmount ?? displayMetricCurrency(metrics?.managementNetFeeCent)} meta={metrics ? `${activeMonth} 单月 · 原始 ${formatCurrency(metrics.managementOriginalFeeCent)} · 调整 ${formatCurrency(metrics.managementAdjustmentFeeCent)}` : undefined} />
             <MetricCard label="累计管理服务费" value={unavailableAmount ?? displayCumulativeCurrency(cumulativeMetrics?.managementNetFeeCent, cumulativeApplies)} meta={periodBlocked ? undefined : cumulativeApplies ? `${cumulativeStartMonth} 至 ${activeMonth} 正式账期累计` : `正式累计自 ${cumulativeStartMonth || "正式账期"} 起，所选月不参与累计`} />
-      </section>
+      </MetricStrip>
 
       <section className="content-section" aria-label="账单确认与异议">
             <div className="section-title">
