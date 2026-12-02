@@ -11,6 +11,7 @@ import { FieldInput, SelectField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
+import { MetricStrip, PageHeader, SectionCard } from "../components/layout";
 import { usePublishedView } from "../hooks/usePublishedView";
 import type {
   SettlementStoreRankingRow,
@@ -128,7 +129,7 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
     : undefined;
 
   const columns: Column<SettlementStoreRankingRow>[] = [
-    { key: "rank", title: "排名", align: "center", render: (row) => <span className="rank-badge">{row.rank}</span> },
+    { key: "rank", title: "排名", align: "center", nowrap: true, render: (row) => <span className="rank-badge">{row.rank}</span> },
     {
       key: "store",
       title: "门店",
@@ -136,19 +137,15 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
       minWidth: 180,
       render: (row) => row.storeName,
     },
-    { key: "salesAmount", title: "销售金额（累计）", align: "right", render: (row) => displayMetricCurrency(row.salesAmountCumulativeCent) },
-    { key: "verifiedAmount", title: "核销金额（累计）", align: "right", render: (row) => displayMetricCurrency(row.verifiedAmountCumulativeCent) },
-    { key: "promotionMonth", title: "当期推广服务费", align: "right", minWidth: 150, render: (row) => displayMetricCurrency(row.promotionMonthFeeCent) },
-    { key: "promotionCumulative", title: "累计推广服务费", align: "right", minWidth: 150, render: (row) => displayMetricCurrency(row.promotionCumulativeFeeCent) },
+    { key: "salesAmount", title: "销售金额（累计）", align: "right", numeric: true, render: (row) => displayMetricCurrency(row.salesAmountCumulativeCent) },
+    { key: "verifiedAmount", title: "核销金额（累计）", align: "right", numeric: true, render: (row) => displayMetricCurrency(row.verifiedAmountCumulativeCent) },
+    { key: "promotionMonth", title: "当期推广服务费", align: "right", numeric: true, minWidth: 150, render: (row) => displayMetricCurrency(row.promotionMonthFeeCent) },
+    { key: "promotionCumulative", title: "累计推广服务费", align: "right", numeric: true, minWidth: 150, render: (row) => displayMetricCurrency(row.promotionCumulativeFeeCent) },
   ];
 
   return (
     <div className="page-stack settlement-ranking-page">
-      <section className="page-heading">
-        <div>
-          <h1>全国门店月度榜单</h1>
-        </div>
-      </section>
+      <PageHeader title="全国门店月度榜单" />
       <ResourceNotice analysis
         loading={rankingResource.loading || rankingResource.refreshing}
         fallbackReason={periodNotice}
@@ -175,22 +172,23 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
         </ResourcePanel>
       ) : (
         <>
-          <section className="metric-grid store-summary-metrics">
+          <MetricStrip className="store-summary-metrics" columns={4}>
             <MetricCard label="销售金额（累计）" value={unavailableAmount ?? displayMetricCurrency(totals?.salesAmountCumulativeCent)} meta={unavailableAmount ? undefined : displayMetricCount(totals?.salesOrderCountCumulative, "笔销售订单")} />
             <MetricCard label="核销金额（累计）" value={unavailableAmount ?? displayMetricCurrency(totals?.verifiedAmountCumulativeCent)} meta={unavailableAmount ? undefined : displayMetricCount(totals?.verifiedOrderCountCumulative, "笔核销订单")} />
             <MetricCard label="当期推广服务费" value={unavailableAmount ?? displayMetricCurrency(totals?.promotionMonthFeeCent)} meta={totals ? (showsCalculatedFees ? "当期已核算金额" : "当期调整后金额") : undefined} />
             <MetricCard label="累计推广服务费" value={unavailableAmount ?? displayMetricCurrency(totals?.promotionCumulativeFeeCent)} meta={totals ? "正式账期累计" : undefined} />
-          </section>
-          <section className="content-section">
-            <div className="section-title">
-              <div><h2>门店排名</h2>{ranking ? <p>{ranking.scopeMode === "GLOBAL_TOP_20_EXCEPTION" ? "全国前 20 家门店；明细按门店权限查看" : `共 ${ranking.total} 家门店`}</p> : null}</div>
-            </div>
+          </MetricStrip>
+          <SectionCard
+            className="content-section"
+            description={ranking ? (ranking.scopeMode === "GLOBAL_TOP_20_EXCEPTION" ? "全国前 20 家门店；明细按门店权限查看" : `共 ${ranking.total} 家门店`) : undefined}
+            title="门店排名"
+          >
             {ranking ? (
               <DataTable columns={columns} rows={rows} emptyText="当前筛选下没有门店结果。"
                 rowHref={ranking.scopeMode === "AUTHORIZED" ? (row) => `/settlement?storeId=${encodeURIComponent(row.storeId)}&month=${activePeriodKey}&productType=${encodeURIComponent(activeProductType)}` : undefined} />
             ) : <ResourcePanel>暂无已发布的排名。</ResourcePanel>}
             {ranking?.scopeMode === "AUTHORIZED" ? <TablePagination page={ranking.page} pageSize={ranking.pageSize} total={ranking.total} totalPages={Math.max(1, Math.ceil(ranking.total / ranking.pageSize))} rowsOnPage={rows.length} loading={rankingResource.loading} onPageChange={setPage} /> : null}
-          </section>
+          </SectionCard>
         </>
       )}
     </div>

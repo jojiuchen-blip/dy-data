@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { FileDropzone } from "./layout";
 import {
   commitSkuFeeRuleImport,
   createIdempotencyKey,
@@ -334,7 +335,14 @@ export function AdminSkuGovernancePanel() {
         <div className="section-title"><div><h2>批量导入与原子提交</h2><p>先上传并全量预校验；任一行错误时整批未写入，只有全部通过才可确认原子提交。</p></div><Button loading={download.busy} onClick={() => void download.run(downloadSkuFeeRuleImportTemplate, "模板已下载。")} type="button">下载标准模板</Button></div>
         {download.message ? <p className="resource-notice" role={download.isError ? "alert" : "status"}>{download.message}</p> : null}
         <div className="admin-form-grid">
-          <label className="filter-field"><span>CSV / XLSX 文件</span><input accept=".csv,.xlsx" onChange={(event) => setImportFile(event.target.files?.[0] ?? null)} type="file" /></label>
+          <FileDropzone
+            accept=".csv,.xlsx"
+            disabled={working}
+            fileName={importFile?.name ?? null}
+            hint="支持 UTF-8 CSV 或 XLSX，上传后全量预校验"
+            label="CSV / XLSX 文件"
+            onFileChange={setImportFile}
+          />
           <label className="filter-field"><span>整批生效自然日</span><input min={FIRST_EFFECTIVE_DATE} onChange={(event) => setImportDate(event.target.value)} type="date" value={importDate} /></label>
           <Button disabled={working || !importFile} onClick={() => void uploadImport()} type="button">上传并预校验</Button>
           <label className="filter-field admin-form-grid__wide"><span>提交变更原因</span><input maxLength={512} onChange={(event) => setImportReason(event.target.value)} value={importReason} /></label>

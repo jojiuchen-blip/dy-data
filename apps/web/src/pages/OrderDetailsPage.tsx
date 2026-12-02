@@ -13,6 +13,7 @@ import { FilterBar, FilterField } from "../components/Filters";
 import { FieldInput, SelectField } from "../components/FormControls";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
+import { PageHeader, SectionCard } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import type { FeeDirection, OrderFeeDetailRow } from "../types/dashboard";
 import { formatCurrency, formatDateTime } from "../utils/format";
@@ -195,11 +196,11 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
       minWidth: 250,
       render: (row) => <span className="identifier-stack"><strong>{row.saleStoreName || "-"} → {row.verifyStoreName || "-"}</strong><small>销售 {formatDateTime(row.saleTime)} · 核销 {formatDateTime(row.verifyTime)}</small><small>匹配日 {row.ruleMatchDate || "-"}</small></span>,
     },
-    { key: "months", title: "原始 / 销售 / 核销月", minWidth: 190, render: (row) => `${row.originalBusinessMonth} / ${row.saleMonth || "-"} / ${row.verifyMonth || "-"}` },
-    { key: "source", title: "来源金额 / 退款", align: "right", minWidth: 160, render: (row) => <span className="identifier-stack"><strong>{formatCurrency(row.sourceAmountCent)}</strong><small>退款 {formatCurrency(row.refundedAmountCent)}</small></span> },
-    { key: "bases", title: "原始 / 调整 / 净基数", align: "right", minWidth: 190, render: (row) => `${formatCurrency(row.originalBaseCent)} / ${formatCurrency(row.adjustmentBaseCent)} / ${formatCurrency(row.adjustedNetBaseCent)}` },
-    { key: "rate", title: "实际费率", align: "right", render: (row) => percent(row.feeRate) },
-    { key: "fees", title: "原始 / 调整 / 净费用", align: "right", minWidth: 190, render: (row) => `${formatCurrency(row.originalFeeCent)} / ${formatCurrency(row.adjustmentFeeCent)} / ${formatCurrency(row.adjustedNetFeeCent)}` },
+    { key: "months", title: "原始 / 销售 / 核销月", nowrap: true, minWidth: 190, render: (row) => `${row.originalBusinessMonth} / ${row.saleMonth || "-"} / ${row.verifyMonth || "-"}` },
+    { key: "source", title: "来源金额 / 退款", align: "right", numeric: true, minWidth: 160, render: (row) => <span className="identifier-stack"><strong>{formatCurrency(row.sourceAmountCent)}</strong><small>退款 {formatCurrency(row.refundedAmountCent)}</small></span> },
+    { key: "bases", title: "原始 / 调整 / 净基数", align: "right", numeric: true, minWidth: 190, render: (row) => `${formatCurrency(row.originalBaseCent)} / ${formatCurrency(row.adjustmentBaseCent)} / ${formatCurrency(row.adjustedNetBaseCent)}` },
+    { key: "rate", title: "实际费率", align: "right", numeric: true, render: (row) => percent(row.feeRate) },
+    { key: "fees", title: "原始 / 调整 / 净费用", align: "right", numeric: true, minWidth: 190, render: (row) => `${formatCurrency(row.originalFeeCent)} / ${formatCurrency(row.adjustmentFeeCent)} / ${formatCurrency(row.adjustedNetFeeCent)}` },
     {
       key: "status",
       title: "结果 / 数据状态",
@@ -222,7 +223,11 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
 
   return (
     <div className="page-stack page-stack--data-workspace">
-      <section className="page-heading"><div><p className="eyebrow">门店结算</p><h1>{displayedDirection === "PROMOTION" ? "推广费订单明细" : "管理服务费订单明细"}</h1><p>{normalizedContext?.statementId || hasStatementSource ? "账单行冻结来源" : normalizedContext?.month || hasPreviewSource ? `${normalizedContext?.month ?? month} 预览来源` : "当前账号授权范围"} · 费用不在前端重算</p></div></section>
+      <PageHeader
+        description={`${normalizedContext?.statementId || hasStatementSource ? "账单行冻结来源" : normalizedContext?.month || hasPreviewSource ? `${normalizedContext?.month ?? month} 预览来源` : "当前账号授权范围"} · 费用不在前端重算`}
+        eyebrow="门店结算"
+        title={displayedDirection === "PROMOTION" ? "推广费订单明细" : "管理服务费订单明细"}
+      />
       <ResourceNotice loading={metaResource.loading || detailsResource.loading} error={metaError ?? (detailsError ? errorText(detailsError, hasSourceContext) : undefined)} />
       <div className="fee-direction-tabs" role="group" aria-label="费用类型">
         <Button type="button" aria-pressed={displayedDirection === "PROMOTION"} disabled={directionIsFrozen && displayedDirection !== "PROMOTION"} onClick={() => setDirection("PROMOTION")}>推广服务费</Button>
@@ -237,11 +242,16 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
         <SelectField label="数据状态" value={dataStatus} onChange={(value) => { setDataStatus(value); setPage(1); }} options={[{ value: "", label: "全部" }, { value: "VALID", label: "有效" }, { value: "ADJUSTED", label: "有调整" }, { value: "BLOCKED", label: "数据阻断" }, { value: "LOCKED", label: "已锁账" }]} />
         <FilterField label="搜索"><FieldInput value={queryText} placeholder="订单、券码、SKU 或商品" onChange={(event) => { setQueryText(event.target.value); setPage(1); }} /></FilterField>
       </FilterBar>
-      <section className="content-section content-section--data-workspace">
-        <div className="section-title"><div><h2>明细记录</h2><p>{details ? `${details.total} 条 · ${details.context.feeRates.length} 种费率 · ${details.context.ruleVersions.length} 个版本` : hasSourceContext ? "正在读取来源上下文" : "正在读取当前授权范围"}</p></div><div className="section-title-actions"><Button type="button" icon="fileDownload" size="sm" loading={exporting} disabled={exporting || !details?.total} onClick={handleExportOrders}>{exporting ? "导出中" : "导出"}</Button></div></div>
+      <SectionCard
+        actions={<Button type="button" icon="fileDownload" size="sm" loading={exporting} disabled={exporting || !details?.total} onClick={handleExportOrders}>{exporting ? "导出中" : "导出"}</Button>}
+        className="content-section"
+        description={details ? `${details.total} 条 · ${details.context.feeRates.length} 种费率 · ${details.context.ruleVersions.length} 个版本` : hasSourceContext ? "正在读取来源上下文" : "正在读取当前授权范围"}
+        title="明细记录"
+        workspace
+      >
         {exportError ? <p className="export-error" role="status">{exportError}</p> : null}
         {!details && (metaResource.loading || detailsResource.loading) ? <ResourcePanel>正在加载订单费用明细…</ResourcePanel> : !details ? <ResourcePanel tone="error">{errorText(detailsError, hasSourceContext)}{hasSourceContext ? <><br /><Button type="button" variant="text" onClick={() => navigate(returnHref)}>返回单店分账</Button></> : null}</ResourcePanel> : rows.length ? <><DataTable columns={columns} rows={rows} stickyHeader="container" tableClassName="data-table--details" /><TablePagination page={details.page} pageSize={details.pageSize} total={details.total} totalPages={Math.max(1, Math.ceil(details.total / details.pageSize))} rowsOnPage={rows.length} loading={detailsResource.loading} onPageChange={setPage} /></> : <ResourcePanel>当前筛选下没有费用记录。</ResourcePanel>}
-      </section>
+      </SectionCard>
     </div>
   );
 }

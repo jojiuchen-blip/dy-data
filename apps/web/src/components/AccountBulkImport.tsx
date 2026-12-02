@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from './Button';
-import { FieldInput } from './FormControls';
+import { FileDropzone } from './layout';
 import { commitBulkAccounts, downloadBulkAccountTemplate, previewBulkAccounts, type BulkAccountPreview } from '../api/client';
 
 export function AccountBulkImport({ onCreated }: { onCreated: () => void }) {
@@ -36,7 +36,15 @@ export function AccountBulkImport({ onCreated }: { onCreated: () => void }) {
     <div className="section-title"><div><h2>批量开通账号</h2><p>下载标准表格给人员填写，上传后统一校验和创建。每批最多 200 个账号。</p></div></div>
     <div className="account-scope-actions">
       <Button type="button" onClick={() => void downloadBulkAccountTemplate().catch(error => setMessage(error.message))}>下载账号开通模板</Button>
-      <label className="filter-field"><span>上传账号开通表（xlsx）</span><FieldInput type="file" accept=".xlsx" disabled={busy} aria-label="上传账号开通表" onChange={event => { void upload(event.target.files?.[0] ?? null); event.target.value = ''; }} /></label>
+      <FileDropzone
+        accept=".xlsx"
+        ariaLabel="上传账号开通表"
+        disabled={busy}
+        fileName={file?.name ?? null}
+        hint="支持标准账号开通表 XLSX，每批最多 200 个账号"
+        label="上传账号开通表（xlsx）"
+        onFileChange={next => { void upload(next); }}
+      />
     </div>
     {busy && <p role="status">正在处理，请勿重复提交…</p>}
     {preview && <>

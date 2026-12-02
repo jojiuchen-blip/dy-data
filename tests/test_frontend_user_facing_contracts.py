@@ -695,14 +695,16 @@ def test_finance_navigation_and_headings_match_the_v2_clean_contract() -> None:
         '`/finance/orders/management?month=${encodeURIComponent(query.month)}`',
     ]:
         assert item in order_details
-    assert '<TertiaryNav' in order_details.split('<section className="page-heading', 1)[0]
+    page_header = read_source("components/layout/PageHeader.tsx")
+    assert '<h1 className="ui-page-header__title">{title}</h1>' in page_header
+    assert '<TertiaryNav' in order_details.split('<PageHeader', 1)[0]
     assert 'feeDirection === "PROMOTION" ? "推广服务费订单明细" : "管理服务费订单明细"' in order_details
 
     assert 'const title = feeDirection === "PROMOTION" ? "推广服务费" : "管理服务费";' in fee_page
-    assert '<h1>门店基础信息</h1>' in stores_page
+    assert ('<h1>门店基础信息</h1>' in stores_page or 'title="门店基础信息"' in stores_page)
     assert 'label: "SAP异议处理"' in stores_page
-    assert '<h1>账单异议</h1>' in disputes_page
-    assert '<h1>导入记录</h1>' in imports_page
+    assert ('<h1>账单异议</h1>' in disputes_page or 'title="账单异议"' in disputes_page)
+    assert ('<h1>导入记录</h1>' in imports_page or 'title="导入记录"' in imports_page)
 
 
 def test_dydata_81_finance_is_an_independent_primary_module_before_admin() -> None:

@@ -7,11 +7,13 @@ import {
   fetchStoreInvoiceStatus,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
+import { MetricStrip, PageHeader, SectionCard } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import { initialStatementMonth } from "../utils/statementMonth";
 import type {
@@ -196,33 +198,39 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
     }
   };
 
+  const invoiceStatusTone = (status: string): ChipTone => {
+    if (status === "APPROVED_SETTLED") return "success";
+    if (status === "REJECTED_REUPLOAD") return "danger";
+    return "info";
+  };
+
   const promotionColumns: Column<StorePromotionInvoiceStatusRow>[] = [
-    { key: "month", title: "账期", render: (row) => row.statementMonth },
-    { key: "number", title: "发票号码", minWidth: 210, render: (row) => row.invoiceNumber },
-    { key: "invoiceStatus", title: "发票状态", render: (row) => displayPromotionInvoiceRecordStatus(row.status) },
-    { key: "review", title: "审核结果", minWidth: 180, render: (row) => displayFinanceInvoiceStatus(row.status) },
-    { key: "reason", title: "原因", minWidth: 180, render: (row) => row.rejectionReason ?? "暂无数据" },
-    { key: "settlement", title: "结算归属", render: (row) => row.settlementBatchMonth || "暂无数据" },
-    { key: "action", title: "操作", render: (row) => <Button onClick={() => setSelectedInvoiceId(row.invoiceId)} size="sm" variant={selectedInvoiceId === row.invoiceId ? "soft" : "secondary"}>查看详情</Button> },
+    { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
+    { key: "number", title: "发票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoiceNumber },
+    { key: "invoiceStatus", title: "发票状态", nowrap: true, render: (row) => <StatusChip tone={invoiceStatusTone(row.status)}>{displayPromotionInvoiceRecordStatus(row.status)}</StatusChip> },
+    { key: "review", title: "审核结果", nowrap: true, minWidth: 180, render: (row) => <StatusChip tone={invoiceStatusTone(row.status)}>{displayFinanceInvoiceStatus(row.status)}</StatusChip> },
+    { key: "reason", title: "原因", align: "left", minWidth: 180, render: (row) => row.rejectionReason ?? "暂无数据" },
+    { key: "settlement", title: "结算归属", nowrap: true, render: (row) => row.settlementBatchMonth || "暂无数据" },
+    { key: "action", title: "操作", nowrap: true, render: (row) => <Button onClick={() => setSelectedInvoiceId(row.invoiceId)} size="sm" variant={selectedInvoiceId === row.invoiceId ? "soft" : "secondary"}>查看详情</Button> },
   ];
   const replacementColumns: Column<PromotionInvoiceReplacementCandidate>[] = [
-    { key: "number", title: "原发票号码", minWidth: 210, render: (row) => row.invoice.invoiceNumber },
-    { key: "event", title: "已登记事实", render: (row) => row.lifecycleEvent.eventType === "RED_FLUSHED" ? "红冲" : "作废" },
-    { key: "months", title: "释放账期", render: (row) => row.releasedStatementMonths.join("、") },
-    { key: "action", title: "操作", render: (row) => <Button aria-label={`重新开票 ${row.invoice.invoiceNumber}`} onClick={() => resumeReplacementCandidate(row)} size="sm" variant="primary">重新开票</Button> },
+    { key: "number", title: "原发票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoice.invoiceNumber },
+    { key: "event", title: "已登记事实", nowrap: true, render: (row) => <StatusChip tone="warning">{row.lifecycleEvent.eventType === "RED_FLUSHED" ? "红冲" : "作废"}</StatusChip> },
+    { key: "months", title: "释放账期", nowrap: true, render: (row) => row.releasedStatementMonths.join("、") },
+    { key: "action", title: "操作", nowrap: true, render: (row) => <Button aria-label={`重新开票 ${row.invoice.invoiceNumber}`} onClick={() => resumeReplacementCandidate(row)} size="sm" variant="primary">重新开票</Button> },
   ];
   const managementColumns: Column<StoreManagementInvoiceStatusRow>[] = [
-    { key: "service", title: "服务名称", render: () => "管理服务费" },
-    { key: "month", title: "账期", render: (row) => row.statementMonth },
-    { key: "number", title: "发票号码", minWidth: 210, render: (row) => row.invoiceNumber },
-    { key: "date", title: "开票日期", render: (row) => row.invoiceDate || "暂无数据" },
-    { key: "status", title: "发票状态", minWidth: 150, render: (row) => displayFinanceInvoiceStatus(row.status) },
+    { key: "service", title: "服务名称", align: "left", nowrap: true, render: () => "管理服务费" },
+    { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
+    { key: "number", title: "发票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoiceNumber },
+    { key: "date", title: "开票日期", nowrap: true, render: (row) => row.invoiceDate || "暂无数据" },
+    { key: "status", title: "发票状态", nowrap: true, minWidth: 150, render: (row) => <StatusChip tone={invoiceStatusTone(row.status)}>{displayFinanceInvoiceStatus(row.status)}</StatusChip> },
   ];
   const differenceColumns: Column<StoreInvoiceDifferenceRow>[] = [
-    { key: "source", title: "来源账期", render: (row) => row.sourceStatementMonth },
-    { key: "reason", title: "差额原因", render: (row) => row.reason },
-    { key: "amount", title: "差额金额", align: "right", render: (row) => formatCurrency(row.differenceAmountCent) },
-    { key: "target", title: "目标账期", render: (row) => row.targetStatementMonth },
+    { key: "source", title: "来源账期", nowrap: true, render: (row) => row.sourceStatementMonth },
+    { key: "reason", title: "差额原因", align: "left", render: (row) => row.reason },
+    { key: "amount", title: "差额金额", align: "right", numeric: true, render: (row) => formatCurrency(row.differenceAmountCent) },
+    { key: "target", title: "目标账期", nowrap: true, render: (row) => row.targetStatementMonth },
   ];
   const detail = detailResource.data?.data as PromotionInvoiceDetail | undefined;
   const latestStatus = detail?.statusEvents[detail.statusEvents.length - 1];
@@ -232,9 +240,7 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
 
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div><p className="eyebrow">门店结算</p><h1>发票状态查看</h1></div>
-      </section>
+      <PageHeader className="finance-heading" eyebrow="门店结算" title="发票状态查看" />
       <form className="store-finance-invoice-search" onSubmit={(event) => { event.preventDefault(); applyInvoiceSearch(); }}>
         <label className="ui-field">
           <span className="ui-field__label">发票号码</span>
@@ -245,32 +251,28 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
       {invoiceSearchMessage ? <p className="store-finance-action-message" role="alert">{invoiceSearchMessage}</p> : null}
       <ResourceNotice error={metaError ?? invoiceError} loading={metaResource.loading || invoiceResource.loading} />
 
-      <section className="metric-grid store-summary-metrics" aria-label="发票汇总">
+      <MetricStrip ariaLabel="发票汇总" className="store-summary-metrics" columns={5}>
         <MetricCard label="账单总额" value={displayAmount(metrics, "statementTotalCent")} />
         <MetricCard label="已确认金额" value={displayAmount(metrics, "confirmedAmountCent")} />
         <MetricCard label="已开票金额" value={displayAmount(metrics, "issuedAmountCent")} />
         <MetricCard label="审核通过/已结算金额" value={displayAmount(metrics, "approvedAmountCent")} />
         <MetricCard label="待开票金额" value={displayAmount(metrics, "pendingInvoiceAmountCent")} />
-      </section>
+      </MetricStrip>
 
-      <section className="content-section">
-        <div className="section-title"><div><h2>推广发票记录</h2><p>发票号码在服务端跨授权账期精确查询后分页。</p></div></div>
+      <SectionCard className="content-section" description="发票号码在服务端跨授权账期精确查询后分页。" title="推广发票记录">
         <DataTable columns={promotionColumns} emptyText="暂无数据" rows={promotionInvoices} state={invoiceResource.loading ? "loading" : invoiceError ? "error" : "ready"} />
         {data ? <TablePagination loading={invoiceResource.loading} onPageChange={(nextPage) => { setInvoicePage(nextPage); setSelectedInvoiceId(null); }} page={data.page} pageSize={data.pageSize} rowsOnPage={promotionInvoices.length} total={data.promotionTotal} totalPages={Math.max(1, Math.ceil(data.promotionTotal / data.pageSize))} /> : null}
-      </section>
-      {replacementCandidates.length > 0 || replacementCandidateError || replacementCandidatesLoading ? <section className="content-section" aria-label="待重新开票">
-        <div className="section-title"><div><h2>待重新开票</h2><p>此门店已登记红冲或作废、尚未完成替换的发票。重新开票将恢复原发票释放的全部账期。</p></div></div>
+      </SectionCard>
+      {replacementCandidates.length > 0 || replacementCandidateError || replacementCandidatesLoading ? <SectionCard ariaLabel="待重新开票" className="content-section" description="此门店已登记红冲或作废、尚未完成替换的发票。重新开票将恢复原发票释放的全部账期。" title="待重新开票">
         <ResourceNotice error={replacementCandidateError} loading={replacementCandidatesLoading} />
         <DataTable columns={replacementColumns} emptyText="暂无待重新开票记录" rows={replacementCandidates} state={replacementCandidatesLoading ? "loading" : replacementCandidateError ? "error" : "ready"} />
-      </section> : null}
-      <section className="content-section">
-        <div className="section-title"><div><h2>管理服务费发票信息</h2><p>无正式记录时显示暂无数据。</p></div></div>
+      </SectionCard> : null}
+      <SectionCard className="content-section" description="无正式记录时显示暂无数据。" title="管理服务费发票信息">
         <DataTable columns={managementColumns} emptyText="暂无数据" rows={managementInvoices} state={invoiceResource.loading ? "loading" : invoiceError ? "error" : "ready"} />
-      </section>
-      <section className="content-section">
-        <div className="section-title"><div><h2>差额台账</h2><p>仅展示正式接口返回的管理服务费结转抵扣记录。</p></div></div>
+      </SectionCard>
+      <SectionCard className="content-section" description="仅展示正式接口返回的管理服务费结转抵扣记录。" title="差额台账">
         <DataTable columns={differenceColumns} emptyText="暂无数据" rows={differenceLedger} state={invoiceResource.loading ? "loading" : invoiceError ? "error" : "ready"} />
-      </section>
+      </SectionCard>
       {selectedInvoiceId ? <section className="content-section store-finance-status-detail" aria-label="发票审核详情">
         <div className="section-title"><div><h2>审核详情</h2><p>发票状态事件和账期分配来自真实接口。</p></div></div>
         {detailResource.loading ? <ResourcePanel>正在加载发票详情…</ResourcePanel> : !detail ? <ResourcePanel>暂无数据</ResourcePanel> : <>

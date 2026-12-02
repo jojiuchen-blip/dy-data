@@ -8,6 +8,7 @@ import {
   fetchFinanceStores,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FinanceImportActionPanel } from "../components/FinanceImportActionPanel";
 import { SelectField, TextField } from "../components/FormControls";
@@ -15,6 +16,7 @@ import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
 import { Tabs } from "../components/SelectionControls";
+import { MetricStrip, PageHeader } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import type {
   AdminUser,
@@ -86,20 +88,27 @@ export function FinanceStoresPage({ currentUser, searchParams }: FinanceStoresPa
     if (result && !resourceBusy && !financeResource.error && page > pageCount) setPage(pageCount);
   }, [result, resourceBusy, financeResource.error, page, pageCount]);
 
+  const sapStatusTone = (status: string | null | undefined): ChipTone => {
+    if (status === "CONFIRMED" || status === "MATCHED") return "success";
+    if (status === "DISCREPANCY" || status === "CONFLICT") return "danger";
+    if (status === "PENDING_STORE_CONFIRMATION" || status === "PENDING") return "warning";
+    return "info";
+  };
+
   const baseColumns: Column<FinanceStoreRow>[] = [
-    { key: "storeId", title: "门店ID（所属账户关联poi-id）", minWidth: 230, sticky: true, render: (row) => row.storeId },
-    { key: "storeName", title: "服务店名称", minWidth: 220, render: (row) => row.storeName },
-    { key: "effectiveSap", title: "有效SAP编码", minWidth: 150, render: (row) => row.effectiveSapCode ?? "—" },
-    { key: "updatedAt", title: "最近导入时间", minWidth: 170, render: (row) => formatDateTime(row.effectiveSapUpdatedAt ?? row.updatedAt) },
+    { key: "storeId", title: "门店ID（所属账户关联poi-id）", align: "left", mono: true, nowrap: true, minWidth: 230, sticky: true, render: (row) => row.storeId },
+    { key: "storeName", title: "服务店名称", align: "left", minWidth: 220, render: (row) => row.storeName },
+    { key: "effectiveSap", title: "有效SAP编码", align: "left", mono: true, nowrap: true, minWidth: 150, render: (row) => row.effectiveSapCode ?? "—" },
+    { key: "updatedAt", title: "最近导入时间", nowrap: true, minWidth: 170, render: (row) => formatDateTime(row.effectiveSapUpdatedAt ?? row.updatedAt) },
   ];
 
   const sapColumns: Column<FinanceStoreRow>[] = [
-    { key: "dispute", title: "异议编号", minWidth: 180, sticky: true, render: (row) => row.discrepancyId ?? "—" },
-    { key: "store", title: "门店", minWidth: 220, render: (row) => <span><strong>{row.storeName}</strong><br /><small>{row.storeId}</small></span> },
-    { key: "effectiveSap", title: "有效 SAP", minWidth: 150, render: (row) => row.effectiveSapCode ?? "—" },
-    { key: "status", title: "当前状态", minWidth: 150, render: (row) => displayFinanceSapStatus(row.sapStatus) },
-    { key: "detected", title: "检测时间", minWidth: 170, render: (row) => formatDateTime(row.discrepancyDetectedAt) },
-    { key: "action", title: "操作", minWidth: 120, render: (row) => <Button onClick={() => openCorrection(row)} size="sm" variant="text">查看详情</Button> },
+    { key: "dispute", title: "异议编号", align: "left", mono: true, nowrap: true, minWidth: 180, sticky: true, render: (row) => row.discrepancyId ?? "—" },
+    { key: "store", title: "门店", align: "left", minWidth: 220, render: (row) => <span><strong>{row.storeName}</strong><br /><small>{row.storeId}</small></span> },
+    { key: "effectiveSap", title: "有效 SAP", align: "left", mono: true, nowrap: true, minWidth: 150, render: (row) => row.effectiveSapCode ?? "—" },
+    { key: "status", title: "当前状态", nowrap: true, minWidth: 150, render: (row) => <StatusChip tone={sapStatusTone(row.sapStatus)}>{displayFinanceSapStatus(row.sapStatus)}</StatusChip> },
+    { key: "detected", title: "检测时间", nowrap: true, minWidth: 170, render: (row) => formatDateTime(row.discrepancyDetectedAt) },
+    { key: "action", title: "操作", nowrap: true, minWidth: 120, render: (row) => <Button onClick={() => openCorrection(row)} size="sm" variant="text">查看详情</Button> },
   ];
 
   const openCorrection = (row: FinanceStoreRow) => {
@@ -195,20 +204,21 @@ export function FinanceStoresPage({ currentUser, searchParams }: FinanceStoresPa
 
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div>
-          <p className="eyebrow">{roleContext}</p>
-          <h1>门店基础信息</h1>
-          <p>门店 ID 是唯一匹配键；财务导入值是当前有效 SAP 来源，门店原值和每次财务版本永久保留。</p>
-        </div>
-        {tab === "base" ? (
-          <div className="finance-heading__actions">
-            <Button loading={downloadBusy} onClick={() => handleTemplateDownload("BASIC_INFO")} variant="secondary">下载基础信息导入模板</Button>
-            <Button loading={downloadBusy} onClick={handleBaseExport} variant="secondary">导出门店基础信息</Button>
-            <Button onClick={() => setShowImport((current) => !current)} variant="primary">导入门店基础信息</Button>
-          </div>
-        ) : null}
-      </section>
+      <PageHeader
+        actions={
+          tab === "base" ? (
+            <div className="finance-heading__actions">
+              <Button loading={downloadBusy} onClick={() => handleTemplateDownload("BASIC_INFO")} variant="secondary">下载基础信息导入模板</Button>
+              <Button loading={downloadBusy} onClick={handleBaseExport} variant="secondary">导出门店基础信息</Button>
+              <Button onClick={() => setShowImport((current) => !current)} variant="primary">导入门店基础信息</Button>
+            </div>
+          ) : undefined
+        }
+        className="finance-heading"
+        description="门店 ID 是唯一匹配键；财务导入值是当前有效 SAP 来源，门店原值和每次财务版本永久保留。"
+        eyebrow={roleContext}
+        title="门店基础信息"
+      />
 
       <Tabs
         ariaLabel="门店基础信息页面"
@@ -234,12 +244,12 @@ export function FinanceStoresPage({ currentUser, searchParams }: FinanceStoresPa
             <Button onClick={() => setShowImport((current) => !current)} variant="primary">导入最终确认 SAP 编码</Button>
           </div>
           {showImport ? <FinanceImportActionPanel fixedImportType="SAP_CONFIRMATION" month={month} onCommitted={() => financeResource.reload()} scope="STORE" /> : null}
-          <section className="metric-grid finance-metric-grid finance-metric-grid--four">
+          <MetricStrip className="finance-metric-grid finance-metric-grid--four" columns={4}>
             <MetricCard label="SAP 差异" value={countMetric(sapMetrics?.discrepancyCount)} />
             <MetricCard label="待门店确认" value={countMetric(sapMetrics?.pendingStoreConfirmationCount)} />
             <MetricCard label="财务可代确认" value={countMetric(sapMetrics?.financeActionableCount)} />
             <MetricCard label="今日已确认" value={countMetric(sapMetrics?.confirmedTodayCount)} />
-          </section>
+          </MetricStrip>
         </>
       )}
 

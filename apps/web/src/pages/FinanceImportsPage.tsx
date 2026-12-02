@@ -7,12 +7,14 @@ import {
   reverseFinanceImport,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput } from "../components/FormControls";
 import { ResourceNotice } from "../components/ResourceState";
 import { SearchableStoreSelect } from "../components/SearchableStoreSelect";
 import { TablePagination } from "../components/TablePagination";
 import { FinanceImportPreviewTable } from "../components/FinanceImportPreviewTable";
+import { PageHeader } from "../components/layout";
 import { displayFinanceImportField } from "../utils/financeImportLabels";
 import { useApiResource } from "../hooks/useApiResource";
 import type {
@@ -74,8 +76,15 @@ export function FinanceImportsPage({ searchParams }: { searchParams: URLSearchPa
     setErrorDownloadMessage("");
   };
 
+  const importScenarioTone = (scenario: string): ChipTone => {
+    if (scenario === "VALIDATION_FAILED" || scenario === "FAILED") return "danger";
+    if (scenario === "NO_CHANGE" || scenario === "REVERSED") return "neutral";
+    if (scenario === "PARTIAL" || scenario === "PENDING_COMMIT") return "warning";
+    return "success";
+  };
+
   const columns: Column<FinanceImportBatchRow>[] = [
-    { key: "id", title: "导入编号", minWidth: 190, sticky: true, render: (row) => <Button onClick={() => {
+    { key: "id", title: "导入编号", align: "left", mono: true, nowrap: true, minWidth: 190, sticky: true, render: (row) => <Button onClick={() => {
       setSelectedBatchId(row.batchId);
       setErrorPage(1);
       setReversalPage(1);
@@ -86,29 +95,29 @@ export function FinanceImportsPage({ searchParams }: { searchParams: URLSearchPa
       setErrorDownloadState("idle");
       setErrorDownloadMessage("");
     }} size="sm" variant="text">{row.batchId}</Button> },
-    { key: "type", title: "导入类型", minWidth: 180, render: (row) => displayFinanceImportType(row.importType) },
-    { key: "file", title: "源文件名称（仅日志）", minWidth: 230, render: (row) => row.fileName },
-    { key: "rows", title: "记录数", align: "right", render: (row) => formatInteger(row.totalRows) },
-    { key: "status", title: "状态", minWidth: 180, render: (row) => displayFinanceImportScenario(row.scenario) },
-    { key: "operator", title: "操作人", minWidth: 140, render: (row) => row.committedBy ?? row.submittedBy },
-    { key: "submitted", title: "导入时间", minWidth: 170, render: (row) => formatDateTime(row.submittedAt) },
-    { key: "summary", title: "结果摘要", minWidth: 260, render: (row) => row.resultSummary },
+    { key: "type", title: "导入类型", align: "left", nowrap: true, minWidth: 180, render: (row) => displayFinanceImportType(row.importType) },
+    { key: "file", title: "源文件名称（仅日志）", align: "left", mono: true, minWidth: 230, render: (row) => row.fileName },
+    { key: "rows", title: "记录数", align: "right", numeric: true, render: (row) => formatInteger(row.totalRows) },
+    { key: "status", title: "状态", nowrap: true, minWidth: 180, render: (row) => <StatusChip tone={importScenarioTone(row.scenario)}>{displayFinanceImportScenario(row.scenario)}</StatusChip> },
+    { key: "operator", title: "操作人", align: "left", nowrap: true, minWidth: 140, render: (row) => row.committedBy ?? row.submittedBy },
+    { key: "submitted", title: "导入时间", nowrap: true, minWidth: 170, render: (row) => formatDateTime(row.submittedAt) },
+    { key: "summary", title: "结果摘要", align: "left", minWidth: 260, render: (row) => row.resultSummary },
   ];
   const errorColumns: Column<FinanceImportErrorRow>[] = [
-    { key: "row", title: "原文件行号", render: (row) => row.rowNumber },
-    { key: "business", title: "业务唯一键", minWidth: 180, render: (row) => row.businessKey },
-    { key: "field", title: "字段", render: (row) => displayFinanceImportField(row.field) },
-    { key: "value", title: "原始值", minWidth: 160, render: (row) => row.originalValue ?? "-" },
-    { key: "reason", title: "错误原因", minWidth: 220, render: (row) => row.reason },
-    { key: "suggestion", title: "建议修正方式", minWidth: 220, render: (row) => row.suggestion },
+    { key: "row", title: "原文件行号", align: "right", numeric: true, render: (row) => row.rowNumber },
+    { key: "business", title: "业务唯一键", align: "left", mono: true, nowrap: true, minWidth: 180, render: (row) => row.businessKey },
+    { key: "field", title: "字段", align: "left", nowrap: true, render: (row) => displayFinanceImportField(row.field) },
+    { key: "value", title: "原始值", align: "left", mono: true, minWidth: 160, render: (row) => row.originalValue ?? "-" },
+    { key: "reason", title: "错误原因", align: "left", minWidth: 220, render: (row) => row.reason },
+    { key: "suggestion", title: "建议修正方式", align: "left", minWidth: 220, render: (row) => row.suggestion },
   ];
   const reversalColumns: Column<FinanceImportReversalRow>[] = [
-    { key: "business", title: "业务唯一键", minWidth: 180, render: (row) => row.businessKey },
-    { key: "original", title: "原目标", minWidth: 180, render: (row) => row.originalTargetRecordId ?? "-" },
-    { key: "previous", title: "上一目标", minWidth: 180, render: (row) => row.previousTargetRecordId ?? "-" },
-    { key: "reversal", title: "反向目标", minWidth: 180, render: (row) => row.reversalTargetRecordId ?? "-" },
-    { key: "effect", title: "覆盖效果", render: (row) => displayFinanceImportReversalEffect(row.effectType) },
-    { key: "current", title: "当前有效", render: (row) => row.isCurrent ? "是" : "否" },
+    { key: "business", title: "业务唯一键", align: "left", mono: true, nowrap: true, minWidth: 180, render: (row) => row.businessKey },
+    { key: "original", title: "原目标", align: "left", mono: true, nowrap: true, minWidth: 180, render: (row) => row.originalTargetRecordId ?? "-" },
+    { key: "previous", title: "上一目标", align: "left", mono: true, nowrap: true, minWidth: 180, render: (row) => row.previousTargetRecordId ?? "-" },
+    { key: "reversal", title: "反向目标", align: "left", mono: true, nowrap: true, minWidth: 180, render: (row) => row.reversalTargetRecordId ?? "-" },
+    { key: "effect", title: "覆盖效果", nowrap: true, render: (row) => displayFinanceImportReversalEffect(row.effectType) },
+    { key: "current", title: "当前有效", nowrap: true, render: (row) => <StatusChip tone={row.isCurrent ? "success" : "neutral"}>{row.isCurrent ? "是" : "否"}</StatusChip> },
   ];
   const detail = detailResource.data?.data?.batchId === selectedBatchId
     ? detailResource.data.data
@@ -151,10 +160,13 @@ export function FinanceImportsPage({ searchParams }: { searchParams: URLSearchPa
 
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div><p className="eyebrow">财务管理员</p><h1>导入记录</h1><p>四类数据均从对应业务页面发起导入；本页用于查询批次、错误、覆盖关系和操作审计，并可对符合条件的批次发起撤销。</p></div>
-        <span className="finance-scope-note">整批成功或整批失败</span>
-      </section>
+      <PageHeader
+        actions={<span className="finance-scope-note">整批成功或整批失败</span>}
+        className="finance-heading"
+        description="四类数据均从对应业务页面发起导入；本页用于查询批次、错误、覆盖关系和操作审计，并可对符合条件的批次发起撤销。"
+        eyebrow="财务管理员"
+        title="导入记录"
+      />
       <div className="finance-policy-banner finance-import-policy" role="note">
         <strong>仅保存导入日志，不保存原始上传文件。</strong>
         <span>日志记录导入类型、源文件名称、数据行数、校验结果、操作人、导入时间和覆盖摘要。</span>

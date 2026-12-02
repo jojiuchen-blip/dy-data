@@ -1,8 +1,10 @@
 import { FormEvent, useEffect, useState } from "react";
 import { downloadFinanceOrderDetails, fetchFinanceOrderDetails } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput, SelectField, TextField } from "../components/FormControls";
+import { PageHeader, SectionCard } from "../components/layout";
 import { ResourceNotice } from "../components/ResourceState";
 import { TertiaryNav } from "../components/TertiaryNav";
 import { TablePagination } from "../components/TablePagination";
@@ -57,6 +59,14 @@ function displayOrderInvoiceStatus(
     if (value === "PENDING_INVOICE") return "待开票";
   }
   return displayFinanceInvoiceStatus(value);
+}
+
+function orderInvoiceStatusTone(value: string | null): ChipTone {
+  if (value === "APPROVED_SETTLED") return "success";
+  if (value === "REJECTED_REUPLOAD") return "danger";
+  if (value === "SUBMITTED_PENDING_FACTORY_REVIEW") return "info";
+  if (value === "PENDING_INVOICE") return "warning";
+  return "neutral";
 }
 
 function optionalDate(value: string, endOfDay = false): string | undefined {
@@ -196,29 +206,39 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
       ];
 
   const columns: Column<FinanceOrderDetailRow>[] = [
-    { key: "month", title: "账期", sticky: true, width: 100, render: (row) => row.statementMonth },
-    { key: "billingStore", title: "账单归属门店", minWidth: 210, render: (row) => storeCell(row.billingStoreName, row.billingStoreId) },
-    { key: "serviceStore", title: "服务店名称", minWidth: 190, render: (row) => row.serviceStoreName ?? "—" },
-    { key: "sap", title: "有效 SAP", minWidth: 130, render: (row) => row.effectiveSapCode ?? "—" },
-    { key: "order", title: "订单", minWidth: 190, render: (row) => row.orderId },
-    { key: "coupon", title: "券", minWidth: 180, render: (row) => row.couponId ?? "—" },
-    { key: "status", title: "状态", minWidth: 180, render: (row) => `${displayFinanceOrderStatus(row.orderStatus)} / ${displayFinanceOrderStatus(row.couponStatus)}` },
-    { key: "product", title: "商品", minWidth: 190, render: (row) => row.productName ?? "—" },
-    { key: "sku", title: "SKU ID", minWidth: 150, render: (row) => row.skuId ?? "—" },
-    { key: "productType", title: "商品类型", minWidth: 140, render: (row) => row.productType ?? "—" },
-    { key: "channel", title: "销售渠道", minWidth: 120, render: (row) => displayFinanceSaleChannel(row.saleChannel) },
-    { key: "saleStore", title: "销售门店", minWidth: 190, render: (row) => storeCell(row.saleStoreName, row.saleStoreId) },
-    { key: "verifyStore", title: "核销门店", minWidth: 190, render: (row) => storeCell(row.verifyStoreName, row.verifyStoreId) },
-    { key: "saleTime", title: "销售时间", minWidth: 170, render: (row) => formatDateTime(row.saleTime) },
-    { key: "verifyTime", title: "核销时间", minWidth: 170, render: (row) => formatDateTime(row.verifyTime) },
-    { key: "refundTime", title: "退款时间", minWidth: 170, render: (row) => formatDateTime(row.refundTime) },
-    { key: "received", title: "实收金额", minWidth: 130, align: "right", render: (row) => row.receivedAmountCent == null ? "—" : formatCurrency(row.receivedAmountCent) },
-    { key: "rate", title: "实际费率", minWidth: 120, align: "right", render: (row) => row.actualFeeRate ?? "—" },
-    { key: "invoiceNumber", title: "对应发票号码", minWidth: 210, render: (row) => row.invoiceNumber ?? "—" },
-    { key: "submitted", title: "发票提交时间", minWidth: 170, render: (row) => formatDateTime(row.submittedAt ?? row.importedAt) },
-    { key: "invoiceStatus", title: "发票审核状态", minWidth: 180, render: (row) => displayOrderInvoiceStatus(row.invoiceStatus, row.feeDirection) },
-    { key: "settlementDate", title: "发票结算日期", minWidth: 160, render: (row) => row.settlementDate ?? "—" },
-    { key: "rejection", title: "审核不通过原因", minWidth: 220, render: (row) => row.rejectionReason ?? "—" },
+    { key: "month", title: "账期", sticky: true, width: 100, nowrap: true, render: (row) => row.statementMonth },
+    { key: "billingStore", title: "账单归属门店", minWidth: 210, align: "left", render: (row) => storeCell(row.billingStoreName, row.billingStoreId) },
+    { key: "serviceStore", title: "服务店名称", minWidth: 190, align: "left", render: (row) => row.serviceStoreName ?? "—" },
+    { key: "sap", title: "有效 SAP", minWidth: 130, align: "left", mono: true, nowrap: true, render: (row) => row.effectiveSapCode ?? "—" },
+    { key: "order", title: "订单", minWidth: 190, align: "left", mono: true, nowrap: true, render: (row) => row.orderId },
+    { key: "coupon", title: "券", minWidth: 180, align: "left", mono: true, nowrap: true, render: (row) => row.couponId ?? "—" },
+    { key: "status", title: "状态", minWidth: 180, nowrap: true, render: (row) => `${displayFinanceOrderStatus(row.orderStatus)} / ${displayFinanceOrderStatus(row.couponStatus)}` },
+    { key: "product", title: "商品", minWidth: 190, align: "left", render: (row) => row.productName ?? "—" },
+    { key: "sku", title: "SKU ID", minWidth: 150, align: "left", mono: true, nowrap: true, render: (row) => row.skuId ?? "—" },
+    { key: "productType", title: "商品类型", minWidth: 140, nowrap: true, render: (row) => row.productType ?? "—" },
+    { key: "channel", title: "销售渠道", minWidth: 120, nowrap: true, render: (row) => displayFinanceSaleChannel(row.saleChannel) },
+    { key: "saleStore", title: "销售门店", minWidth: 190, align: "left", render: (row) => storeCell(row.saleStoreName, row.saleStoreId) },
+    { key: "verifyStore", title: "核销门店", minWidth: 190, align: "left", render: (row) => storeCell(row.verifyStoreName, row.verifyStoreId) },
+    { key: "saleTime", title: "销售时间", minWidth: 170, nowrap: true, render: (row) => formatDateTime(row.saleTime) },
+    { key: "verifyTime", title: "核销时间", minWidth: 170, nowrap: true, render: (row) => formatDateTime(row.verifyTime) },
+    { key: "refundTime", title: "退款时间", minWidth: 170, nowrap: true, render: (row) => formatDateTime(row.refundTime) },
+    { key: "received", title: "实收金额", minWidth: 130, align: "right", numeric: true, render: (row) => row.receivedAmountCent == null ? "—" : formatCurrency(row.receivedAmountCent) },
+    { key: "rate", title: "实际费率", minWidth: 120, align: "right", numeric: true, render: (row) => row.actualFeeRate ?? "—" },
+    { key: "invoiceNumber", title: "对应发票号码", minWidth: 210, align: "left", mono: true, nowrap: true, render: (row) => row.invoiceNumber ?? "—" },
+    { key: "submitted", title: "发票提交时间", minWidth: 170, nowrap: true, render: (row) => formatDateTime(row.submittedAt ?? row.importedAt) },
+    {
+      key: "invoiceStatus",
+      title: "发票审核状态",
+      minWidth: 180,
+      nowrap: true,
+      render: (row) => (
+        <StatusChip tone={orderInvoiceStatusTone(row.invoiceStatus)}>
+          {displayOrderInvoiceStatus(row.invoiceStatus, row.feeDirection)}
+        </StatusChip>
+      ),
+    },
+    { key: "settlementDate", title: "发票结算日期", minWidth: 160, nowrap: true, render: (row) => row.settlementDate ?? "—" },
+    { key: "rejection", title: "审核不通过原因", minWidth: 220, align: "left", render: (row) => row.rejectionReason ?? "—" },
   ];
 
   const setField = <K extends keyof FilterDraft>(key: K, value: FilterDraft[K]) => {
@@ -272,12 +292,15 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
           { href: `/finance/orders/management?month=${encodeURIComponent(query.month)}`, label: "管理服务费明细", current: feeDirection === "MANAGEMENT" },
         ]}
       />
-      <section className="page-heading finance-heading">
-        <div>
-          <h1>{feeDirection === "PROMOTION" ? "推广服务费订单明细" : "管理服务费订单明细"}</h1>
-        </div>
-        <Button disabled={!resource.data || resourceBusy || Boolean(resource.error)} loading={exportState === "loading"} onClick={handleExport} variant="primary">{exportState === "loading" ? "导出中" : "导出全部命中结果"}</Button>
-      </section>
+      <PageHeader
+        actions={
+          <Button disabled={!resource.data || resourceBusy || Boolean(resource.error)} loading={exportState === "loading"} onClick={handleExport} variant="primary">
+            {exportState === "loading" ? "导出中" : "导出全部命中结果"}
+          </Button>
+        }
+        className="finance-heading"
+        title={feeDirection === "PROMOTION" ? "推广服务费订单明细" : "管理服务费订单明细"}
+      />
 
       <div className="finance-guidance" role="note">
         <strong>导出文件包含全部底层字段。</strong>
@@ -311,11 +334,10 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
       <ResourceNotice loading={resourceBusy} error={resource.error} />
       {exportMessage ? <p role={exportState === "error" ? "alert" : "status"}>{exportMessage}</p> : null}
 
-      <section className="content-section">
-        <div className="section-title"><h2>订单费用明细</h2></div>
+      <SectionCard className="content-section" title="订单费用明细">
         <DataTable columns={columns} emptyText="当前筛选下暂无订单明细" onRowAction={setSelectedRow} onRowDoubleClick={setSelectedRow} rowActionLabel={() => "查看完整字段"} rows={rows} state={resourceBusy ? "loading" : resource.error ? "error" : "ready"} stickyHeader="container" tableClassName="finance-order-table" />
         {resource.data ? <TablePagination loading={resourceBusy} onPageChange={changePage} onPageSizeChange={onPageSizeChange} page={page} pageSize={pageSize} pageSizeOptions={[20, 50, 100, 200, 500]} rowsOnPage={rows.length} total={total} totalPages={pageCount} /> : null}
-      </section>
+      </SectionCard>
 
       {selectedRow ? (
         <aside className="finance-detail-drawer" aria-label="订单完整字段">

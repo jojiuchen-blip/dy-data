@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { downloadSubmittedPromotionInvoices, fetchSubmittedPromotionInvoices } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip, type ChipTone } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { SelectField, TextField } from "../components/FormControls";
 import { TablePagination } from "../components/TablePagination";
+import { SectionCard } from "../components/layout";
 import { useApiResource } from "../hooks/useApiResource";
 import type { SubmittedPromotionInvoiceRow } from "../types/dashboard";
 import { formatCurrency, formatDateTime } from "../utils/format";
@@ -18,17 +20,24 @@ export const promotionInvoiceStatusOptions = [
   { value: "REJECTED_REUPLOAD", label: "审核不通过" },
 ];
 
+const submittedStatusTone = (status: string): ChipTone => {
+  if (status === "APPROVED_SETTLED") return "success";
+  if (status === "REJECTED_REUPLOAD") return "danger";
+  if (status === "PENDING_INVOICE") return "warning";
+  return "info";
+};
+
 const PAGE_SIZE = 50;
 const columns: Column<SubmittedPromotionInvoiceRow>[] = [
-  { key: "store", title: "门店", minWidth: 210, sticky: true, render: (row) => row.storeName ?? row.storeId },
-  { key: "number", title: "数电专票号码", minWidth: 210, render: (row) => row.invoiceNumber },
-  { key: "amount", title: "发票金额", align: "right", render: (row) => formatCurrency(row.invoiceAmountCent) },
-  { key: "submitted", title: "提交时间", minWidth: 160, render: (row) => formatDateTime(row.registeredAt) },
-  { key: "month", title: "原账期", minWidth: 110, render: (row) => row.statementMonths.join("、") || "—" },
-  { key: "settlementMonth", title: "结算归属月", minWidth: 110, render: (row) => row.settlementBatchMonths.join("、") || "—" },
-  { key: "status", title: "发票审核状态", minWidth: 165, render: (row) => displayFinanceInvoiceStatus(row.status) },
-  { key: "reason", title: "审核原因", minWidth: 150, render: (row) => row.rejectionReason ?? "—" },
-  { key: "sap", title: "有效 SAP", minWidth: 120, render: (row) => row.effectiveSapCode ?? "—" },
+  { key: "store", title: "门店", align: "left", minWidth: 210, sticky: true, render: (row) => row.storeName ?? row.storeId },
+  { key: "number", title: "数电专票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoiceNumber },
+  { key: "amount", title: "发票金额", align: "right", numeric: true, render: (row) => formatCurrency(row.invoiceAmountCent) },
+  { key: "submitted", title: "提交时间", nowrap: true, minWidth: 160, render: (row) => formatDateTime(row.registeredAt) },
+  { key: "month", title: "原账期", nowrap: true, minWidth: 110, render: (row) => row.statementMonths.join("、") || "—" },
+  { key: "settlementMonth", title: "结算归属月", nowrap: true, minWidth: 110, render: (row) => row.settlementBatchMonths.join("、") || "—" },
+  { key: "status", title: "发票审核状态", nowrap: true, minWidth: 165, render: (row) => <StatusChip tone={submittedStatusTone(row.status)}>{displayFinanceInvoiceStatus(row.status)}</StatusChip> },
+  { key: "reason", title: "审核原因", align: "left", minWidth: 150, render: (row) => row.rejectionReason ?? "—" },
+  { key: "sap", title: "有效 SAP", align: "left", mono: true, nowrap: true, minWidth: 120, render: (row) => row.effectiveSapCode ?? "—" },
 ];
 
 export function FinanceSubmittedPromotionInvoices() {
@@ -80,13 +89,13 @@ export function FinanceSubmittedPromotionInvoices() {
         </div>
       </section>
       {notice?.key === filterKey ? <p role={notice.error ? "alert" : "status"}>{notice.text}</p> : null}
-      <section className="content-section" aria-label="门店提交的推广费发票">
+      <SectionCard ariaLabel="门店提交的推广费发票" className="content-section">
         <DataTable columns={columns} emptyText="当前筛选下没有门店提交的发票" errorText={error}
           rows={data?.list ?? []} state={busy || (!data && !error) ? "loading" : error ? "error" : "ready"}
           tableClassName="finance-fee-table" />
         {data ? <TablePagination loading={busy} onPageChange={setPage} page={data.page} pageSize={PAGE_SIZE}
           rowsOnPage={data.list.length} total={data.total} totalPages={Math.max(1, Math.ceil(data.total / PAGE_SIZE))} /> : null}
-      </section>
+      </SectionCard>
     </>
   );
 }
