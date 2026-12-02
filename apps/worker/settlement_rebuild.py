@@ -5,7 +5,7 @@ import json
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread
 from uuid import uuid4
@@ -566,8 +566,14 @@ def _verify_month_calculation_input(session: Session, business_month: str, job: 
     from apps.worker.month_close import (
         CALCULATION_INPUT_PROTOCOL, MONTHLY_CLOSE_POLICY, _calculation_inputs_digest, published_days_revisions,
     )
+    from apps.worker.standalone_month_close import VERIFIED_AMOUNTS_APPROVAL_KEY, verify_amounts_close_approval
 
     metadata = (job.metadata_json or {}) if job else {}
+    if VERIFIED_AMOUNTS_APPROVAL_KEY in metadata:
+        if (metadata.get("calculation_input_protocol") != CALCULATION_INPUT_PROTOCOL
+                or metadata.get("monthly_close_policy") != MONTHLY_CLOSE_POLICY):
+            raise SettlementSourceNotReady("approved verified amounts require a versioned monthly close")
+        verify_amounts_close_approval(session, business_month, job)
     if "calculation_input_protocol" not in metadata:
         return
     revisions = published_days_revisions(session, business_month)
@@ -615,7 +621,7 @@ def refresh_active_settlement_lineage(
     # Keep the historical unscoped call signature exact: only a month-scoped
     # run passes ``months``, so existing callers and fakes are unaffected.
     if monthly_scope is not None:
-        if monthly_scope.unscoped_issue_count:
+        if not monthly_scope.can_publish:
             raise SettlementSourceNotReady("monthly close has an unbounded store impact")
         plan = _lineage_refresh_plan(factory, job_id=job_id, months=months, monthly_scope=monthly_scope)
         if plan is None:
@@ -657,6 +663,8 @@ def refresh_active_settlement_lineage(
         )))
         if monthly_scope is not None:
             billing_slots = [slot for slot in billing_slots if slot.store_id not in monthly_scope.blocked_store_ids]
+            if monthly_scope.verified_amounts_approval_id and monthly_scope.unscoped_issue_count:
+                billing_slots = []
             billing_slots.extend((store_id, monthly_scope.month) for store_id in carryforward_stores)
         _validate_publication_scope(session, plan.affected_months, monthly_scope)
         frozen_sources = _collect_publication_sources(session, plan, billing_slots, monthly_scope)
@@ -731,6 +739,12 @@ def refresh_active_settlement_lineage(
         if monthly_scope is not None:
             from apps.worker.monthly_close_scope import record_month_close
             record_month_close(session, monthly_scope, job_id=job_id, input_sha256=metadata["calculation_input_sha256"])
+            if monthly_scope.verified_amounts_approval_id:
+                metadata["monthly_close_outcome"] = {
+                    **metadata["monthly_close_outcome"],
+                    "verified_amounts_published": billing["created"] > 0,
+                    "verified_amounts_statement_count": billing["created"],
+                }
         metadata["billing_generation"] = billing
         metadata["settlement_projection"] = {
             "status": "published",
@@ -1595,7 +1609,7 @@ def _run_certified_month_close(
     from apps.worker.month_close import previous_business_month
     from apps.worker.monthly_close_scope import inspect_month_close_scope, record_month_close
     from apps.worker.settlement import select_coupon_ids_for_monthly_cancellations, select_coupon_ids_for_monthly_refunds
-    from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
+    from apps.worker.standalone_month_close import APPROVAL_KEY, VERIFIED_AMOUNTS_APPROVAL_KEY, standalone_close_month
 
     if business_month > previous_business_month():
         raise SettlementSourceNotReady("unfinished business month cannot be billed")
@@ -1629,9 +1643,11 @@ def _run_certified_month_close(
                     session, month=business_month, calculation_run_id=source_run_id, coupon_ids=primary_coupons,
                     qualification_version_id=qualification.version_id,
                 )
+                if approval_id := metadata.get(VERIFIED_AMOUNTS_APPROVAL_KEY):
+                    scope = replace(scope, verified_amounts_approval_id=approval_id)
                 scope, carryforward_stores = _certify_monthly_balance_inputs(session, scope)
                 _verify_month_calculation_input(session, business_month, job)
-                if scope.unscoped_issue_count:
+                if not scope.can_publish:
                     record_month_close(session, scope, job_id=job_id, input_sha256=metadata["calculation_input_sha256"])
                 metadata["monthly_close_outcome"] = {
                     "complete": scope.complete, "blocked_store_count": len(scope.blocked_store_ids),
@@ -1641,7 +1657,7 @@ def _run_certified_month_close(
                 job.metadata_json = metadata
                 _fence_settlement_rebuild_commit(session, job_id=job_id, claim_id=claim_id,
                                                   stage="business_month_committed")
-        if not already_certified and not scope.unscoped_issue_count:
+        if not already_certified and scope.can_publish:
             report_progress("publish_projection", 0, 1)
             refresh_active_settlement_lineage(
                 factory, job_id=job_id, claim_id=claim_id, months=(business_month,),
@@ -1661,7 +1677,6 @@ def _run_certified_month_close(
 
 
 def _certify_monthly_balance_inputs(session, scope):
-    from dataclasses import replace
     from apps.worker.account_qualification import FIRST_MONTH
     from apps.worker.monthly_close_scope import current_frozen_stores, preceding_period_has_no_statement
     from apps.worker.monthly_statement_balances import (

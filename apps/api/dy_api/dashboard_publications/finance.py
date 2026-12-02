@@ -903,6 +903,10 @@ def _calculated_promotion_conditions(publication_id, scope_store_ids):
 def read_calculated_store_ranking(session: Session, publication_id: str, filters: dict[str, Any]) -> dict | None:
     """Rank known promotion fees from the same publication while formal bills are pending."""
     month = filters["period_key"]
+    snapshot = _period_snapshot(session, publication_id)
+    close = period_readiness.monthly_close_entry(snapshot, month)
+    if close and close["published_store_ids"]:
+        return None
     marker = session.scalar(select(dimensions.c.value).where(
         dimensions.c.publication_id == publication_id, dimensions.c.kind == "fee_trial",
         dimensions.c.key == month))
@@ -945,8 +949,7 @@ def read_calculated_store_ranking(session: Session, publication_id: str, filters
     return {
         "period_type": "MONTHLY", "period_key": month,
         "ranking_basis": "PROMOTION_FEE_MONTH", "fee_source": "CALCULATED",
-        "period_availability": period_readiness.availability(
-            _period_snapshot(session, publication_id), month, scope_store_ids=scope),
+        "period_availability": period_readiness.availability(snapshot, month, scope_store_ids=scope),
         "product_scope": "all", "product_type": product_type,
         "formal_period_start_month": FORMAL_START, "scope_mode": "AUTHORIZED",
         "totals": known_promotion(amount),

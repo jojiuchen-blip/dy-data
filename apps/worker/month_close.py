@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from apps.api.dy_api.db import session_scope
 from apps.api.dy_api.rule_utils import normalize_owner_account_name
 from apps.api.dy_api.models import (
-    DataQualityIssue,
+    DataQualityIssue, FinanceOperationAudit,
     InvoiceRecord, JobImpact, JobRun, ManagementCarryforwardApplication, PromotionInvoice, PromotionInvoiceAllocation,
     SettlementCarryforwardSource, SettlementFeeAdjustment,
     SettlementFeeResult,
@@ -61,6 +61,10 @@ from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerpri
 from apps.worker.settlement_rebuild import (
     SETTLEMENT_REBUILD_JOB_NAME,
     settlement_month_scope_metadata,
+)
+from apps.worker.standalone_month_close import (
+    APPROVED_MONTH, VERIFIED_AMOUNTS_APPROVAL_KEY, VERIFIED_AMOUNTS_AUDIT_PREFIX, VERIFIED_AMOUNTS_OPERATION,
+    standalone_close_month, verified_amounts_close_receipt,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -846,6 +850,7 @@ def _certified_month_inputs(
 
 def _queue_certified_month(
     session: Session, month: str, *, now: datetime | None, phase: _DiscoveryPhase = "synchronous",
+    verified_amounts: dict[str, str] | None = None,
 ) -> tuple[str, bool] | None:
     inputs = _certified_month_inputs(session, month, now=now, phase=phase)
     if inputs is None:
@@ -855,10 +860,29 @@ def _queue_certified_month(
     session.info["monthly_store_evidence_version_id"] = inputs.evidence_version_id
     _sync_readiness_issue(session, month, CALCULATION_READY)
     watermark = _calculation_inputs_digest(session, month, inputs.revisions, monthly=True)
-    job_id = month_close_job_id(month, watermark[:32])
+    if verified_amounts is not None:
+        if standalone_close_month(session, inputs.qualification_version_id) != month:
+            raise AccountQualificationError("verified_amounts_requires_approved_standalone_month")
+        if (inputs.qualification_version_id != verified_amounts["qualification_version_id"]
+                or inputs.evidence_version_id != verified_amounts["store_evidence_version_id"]):
+            raise AccountQualificationError("verified_amounts_month_close_evidence_changed")
+        audit_id = VERIFIED_AMOUNTS_AUDIT_PREFIX + month
+        dispatch_key = hashlib.sha256(f"{audit_id}:{watermark}".encode()).hexdigest()[:32]
+    else:
+        audit_id = None
+        dispatch_key = watermark[:32]
+        if month == APPROVED_MONTH:
+            prior = session.get(SettlementMonthClose, month)
+            if prior is not None and prior.source_input_sha256 == watermark:
+                published_job = session.get(JobRun, prior.source_job_id)
+                if published_job is not None and (published_job.metadata_json or {}).get(VERIFIED_AMOUNTS_APPROVAL_KEY):
+                    return published_job.job_id, False
+    job_id = month_close_job_id(month, dispatch_key)
     existing = session.get(JobRun, job_id)
     if existing is not None:
         _matching_close_job(existing, watermark=watermark)
+        if audit_id is not None:
+            raise AccountQualificationError("verified_amounts_month_close_job_conflict")
         return job_id, False
     if _active_rebuild_exists(session):
         return None
@@ -874,8 +898,57 @@ def _queue_certified_month(
         "calculation_input_sha256": watermark,
         "month_close_phase": "calculate",
         "monthly_close_policy": MONTHLY_CLOSE_POLICY,
+        **({VERIFIED_AMOUNTS_APPROVAL_KEY: audit_id} if audit_id is not None else {}),
     })
+    if audit_id is not None:
+        from apps.worker.account_qualification import digest
+
+        if not created:
+            raise AccountQualificationError("verified_amounts_month_close_job_conflict")
+        receipt = {**verified_amounts, "business_month": month, "job_id": job_id,
+                   "calculation_input_sha256": watermark}
+        session.add(FinanceOperationAudit(
+            audit_id=audit_id, operation_type=VERIFIED_AMOUNTS_OPERATION, target_type="SETTLEMENT_MONTH_CLOSE",
+            target_id=month, operator_id="settlement-worker", operator_role=1, result_status=1, request_id=audit_id,
+            request_payload_sha256=digest(receipt), after_snapshot=receipt,
+        ))
+        session.flush()
     return job_id, created
+
+
+def queue_verified_amounts_month_close(
+    session: Session, *, month: str, source_job_id: str, approval_reference: str, now: datetime | None = None,
+) -> tuple[str, bool] | None:
+    """Queue the single reviewed November posting with an auditable input and source close."""
+    from src.dy_data.settlement_schedule import monthly_settlement_enabled
+
+    if month != APPROVED_MONTH or not monthly_settlement_enabled():
+        raise AccountQualificationError("verified_amounts_requires_approved_standalone_month")
+    if not approval_reference.strip() or len(approval_reference) > 500:
+        raise AccountQualificationError("approval_reference_required")
+    if not _try_discovery_lock(session):
+        return None
+    receipt = verified_amounts_close_receipt(session, month)
+    request = {"source_job_id": source_job_id, "approval_reference": approval_reference}
+    if receipt is not None:
+        proof = receipt.after_snapshot
+        if any(proof[key] != value for key, value in request.items()):
+            raise AccountQualificationError("verified_amounts_month_close_request_conflict")
+        job = session.get(JobRun, proof["job_id"])
+        if job is None or (job.metadata_json or {}).get(VERIFIED_AMOUNTS_APPROVAL_KEY) != receipt.audit_id:
+            raise AccountQualificationError("verified_amounts_month_close_job_conflict")
+        return job.job_id, False
+    prior = session.get(SettlementMonthClose, month, populate_existing=True)
+    source_job = session.get(JobRun, source_job_id)
+    source_metadata = (source_job.metadata_json or {}) if source_job is not None else {}
+    if (prior is None or prior.is_complete or prior.source_job_id != source_job_id
+            or source_job is None or source_job.status != "success"
+            or prior.source_input_sha256 != source_metadata.get("calculation_input_sha256")
+            or standalone_close_month(session, prior.qualification_version_id) != month):
+        raise AccountQualificationError("verified_amounts_month_close_source_changed")
+    request.update(qualification_version_id=prior.qualification_version_id,
+                   store_evidence_version_id=source_metadata.get("store_evidence_version_id", ""))
+    return _queue_certified_month(session, month, now=now, verified_amounts=request)
 
 
 def _active_rebuild_exists(session: Session) -> bool:

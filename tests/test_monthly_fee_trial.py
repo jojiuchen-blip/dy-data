@@ -139,6 +139,22 @@ def test_calculated_ranking_is_opt_in_frozen_and_ranked_across_pages(trial_clien
     assert db_session.scalar(select(func.count()).select_from(SettlementStatement)) == 0
 
 
+def test_partial_formal_ranking_does_not_substitute_calculated_amounts_for_pending_stores(
+    trial_client, db_session, monkeypatch,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    client, identities = trial_client
+    identities[0] = replace(identities[0], role="admin", store_scope_mode="selected",
+                            store_ids=("B",), page_keys=("FIN01",))
+    db_session.execute(insert(finance.dimensions).values(publication_id="trial-a", kind="period_readiness", key="v1",
+        value={"schema_version": 1, "months": {"2026-10": {"ready": True, "monthly_close": {
+            "status": "partial", "scope_unresolved": True, "published_store_ids": ["A"], "blocked_store_ids": ["B"],
+        }}}}))
+    db_session.commit()
+    response = client.get("/api/v1/dashboard/store-ranking", params=RANKING_PARAMS)
+    assert response.status_code == 503
+
+
 def test_calculated_ranking_respects_scope_and_preserves_unknown_amounts(trial_client):
     client, identities = trial_client
     endpoint = "/api/v1/dashboard/store-ranking"
