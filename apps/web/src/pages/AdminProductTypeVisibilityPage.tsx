@@ -14,7 +14,7 @@ import { DataTable, type Column } from "../components/DataTable";
 import { Dialog } from "../components/Dialog";
 import { FieldInput, SelectField, TextField } from "../components/FormControls";
 import { TablePagination } from "../components/TablePagination";
-import { FileDropzone } from "../components/layout";
+import { FileDropzone, PageHeader } from "../components/layout";
 import type {
   SkuProductConfigurationStatus,
   SkuProductImportUploadData,
@@ -213,26 +213,26 @@ export function AdminProductTypeVisibilityPage({ canManageGlobalSettings }: { ca
       key: "select",
       title: "选择",
       width: 64,
+      nowrap: true,
       render: (row) => <FieldInput aria-label={`选择 ${row.skuId}`} checked={selected.has(row.skuId)} onChange={() => toggleSelected(row.skuId)} type="checkbox" />,
     },
-    { key: "sku", title: "SKU 编码", minWidth: 150, render: (row) => <code>{row.skuId}</code> },
-    { key: "name", title: "商品名称", minWidth: 200, render: (row) => row.skuName || row.productName || "-" },
-    { key: "type", title: "商品类型", minWidth: 150, render: (row) => row.productType || "未设置" },
-    { key: "status", title: "配置状态", width: 110, render: (row) => <span className={`product-types-status is-${row.configurationStatus.toLowerCase()}`}>{statusLabels[row.configurationStatus]}</span> },
-    { key: "modified", title: "最后修改", minWidth: 170, render: (row) => row.manualModifiedAt ? <>{formatDateTime(row.manualModifiedAt)}<small>{row.manualModifiedBy || "-"}</small></> : "-" },
-    { key: "action", title: "操作", width: 100, render: (row) => <Button disabled={!canManageGlobalSettings} onClick={() => openEditor("single", row)} size="sm" variant="secondary">设置</Button> },
+    { key: "sku", title: "SKU 编码", minWidth: 150, align: "left", mono: true, nowrap: true, render: (row) => <code>{row.skuId}</code> },
+    { key: "name", title: "商品名称", minWidth: 200, align: "left", render: (row) => row.skuName || row.productName || "-" },
+    { key: "type", title: "商品类型", minWidth: 150, nowrap: true, render: (row) => row.productType || "未设置" },
+    { key: "status", title: "配置状态", width: 110, nowrap: true, render: (row) => <span className={`product-types-status is-${row.configurationStatus.toLowerCase()}`}>{statusLabels[row.configurationStatus]}</span> },
+    { key: "modified", title: "最后修改", minWidth: 170, nowrap: true, render: (row) => row.manualModifiedAt ? <>{formatDateTime(row.manualModifiedAt)}<small>{row.manualModifiedBy || "-"}</small></> : "-" },
+    { key: "action", title: "操作", width: 100, nowrap: true, render: (row) => <Button disabled={!canManageGlobalSettings} onClick={() => openEditor("single", row)} size="sm" variant="secondary">设置</Button> },
   ], [selected, canManageGlobalSettings]);
 
   return (
     <div className="admin-page product-types-workbench">
-      <section className="admin-header product-types-header">
-        <div>
-          <span className="source-pill">SKU 人工分类</span>
-          <h1>商品口径</h1>
-          <p className="admin-muted">商品类型用于线索中心、核销表现和订单分佣；历史账期保留生成时的分类。所有商品都可展示；订单分佣还要求商品存在有效分佣规则。</p>
-        </div>
-        <Button disabled={!canManageGlobalSettings} onClick={() => setImportOpen(true)} variant="secondary">批量导入</Button>
-      </section>
+      <PageHeader
+        actions={<Button disabled={!canManageGlobalSettings} onClick={() => setImportOpen(true)} variant="secondary">批量导入</Button>}
+        className="admin-header product-types-header"
+        description="商品类型用于线索中心、核销表现和订单分佣；历史账期保留生成时的分类。所有商品都可展示；订单分佣还要求商品存在有效分佣规则。"
+        eyebrow={<span className="source-pill">SKU 人工分类</span>}
+        title="商品口径"
+      />
 
       {!canManageGlobalSettings ? <p className="resource-notice" role="status">商品口径影响全部门店，仅全国范围管理员可以设置或导入；当前可查看商品列表。</p> : null}
       <nav aria-label="商品口径配置状态" className="product-types-tabs">

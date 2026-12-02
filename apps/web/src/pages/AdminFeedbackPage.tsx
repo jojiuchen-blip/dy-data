@@ -3,6 +3,7 @@ import { Button } from "../components/Button";
 import { RoleBadge, StatusChip } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput, SelectField } from "../components/FormControls";
+import { PageHeader, SectionCard } from "../components/layout";
 import { SummaryFilter } from "../components/SelectionControls";
 import { fetchFeedback, updateFeedbackStatus } from "../api/client";
 import type {
@@ -138,18 +139,21 @@ export function AdminFeedbackPage() {
     {
       key: "created_at",
       minWidth: 150,
+      nowrap: true,
       title: "提交时间",
       render: (row) => formatDateTime(row.created_at),
     },
     {
       key: "category",
       minWidth: 96,
+      nowrap: true,
       title: "类型",
       render: (row) => <RoleBadge>{categoryLabels[row.category]}</RoleBadge>,
     },
     {
       key: "status",
       minWidth: 86,
+      nowrap: true,
       title: "状态",
       render: (row) => (
         <StatusChip tone={feedbackStatusTones[row.status]}>
@@ -188,6 +192,8 @@ export function AdminFeedbackPage() {
     {
       key: "page_path",
       minWidth: 120,
+      mono: true,
+      nowrap: true,
       title: "页面",
       align: "left",
       render: (row) => <span className="mono-cell">{row.page_path || "-"}</span>,
@@ -196,6 +202,7 @@ export function AdminFeedbackPage() {
       align: "center",
       key: "actions",
       minWidth: 220,
+      nowrap: true,
       title: "处理",
       render: (row) => (
         <div className="table-action-row">
@@ -216,18 +223,19 @@ export function AdminFeedbackPage() {
 
   return (
     <div className="admin-page">
-      <section className="admin-header">
-        <div>
-          <h1>用户建议</h1>
-          <p className="admin-muted">查看用户提交的体验反馈、数据问题和功能建议。</p>
-        </div>
-        <div className="admin-header-actions">
-          {loading ? <span className="source-pill">加载中</span> : null}
-          <Button onClick={loadFeedback} type="button">
-            刷新
-          </Button>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div className="admin-header-actions">
+            {loading ? <span className="source-pill">加载中</span> : null}
+            <Button onClick={loadFeedback} type="button">
+              刷新
+            </Button>
+          </div>
+        }
+        className="admin-header"
+        description="查看用户提交的体验反馈、数据问题和功能建议。"
+        title="用户建议"
+      />
 
       <SummaryFilter
         ariaLabel="建议处理状态"
@@ -285,16 +293,12 @@ export function AdminFeedbackPage() {
         </div>
       ) : null}
 
-      <section className="content-section">
-        <div className="section-title">
-          <div>
-            <h2>建议列表</h2>
-            <p>
-              当前筛选 {total} 条，默认优先处理未处理建议。
-            </p>
-          </div>
-          {query ? <span className="source-pill">关键词：{query}</span> : null}
-        </div>
+      <SectionCard
+        actions={query ? <span className="source-pill">关键词：{query}</span> : undefined}
+        className="content-section"
+        description={`当前筛选 ${total} 条，默认优先处理未处理建议。`}
+        title="建议列表"
+      >
         <DataTable
           columns={columns}
           emptyText={loading ? "正在加载用户建议..." : "当前筛选下暂无用户建议"}
@@ -322,7 +326,7 @@ export function AdminFeedbackPage() {
             </Button>
           </div>
         </div>
-      </section>
+      </SectionCard>
     </div>
   );
 }

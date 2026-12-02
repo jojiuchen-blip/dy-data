@@ -691,3 +691,19 @@ def test_filter_bar_supports_governed_actions_and_hint_slots() -> None:
     assert "ui-filter-bar__hint" in filters_source
     assert ".ui-filter-bar__actions" in layout_css
     assert ".ui-filter-bar__hint" in layout_css
+
+
+def test_workspace_pages_use_page_header_instead_of_raw_page_heading() -> None:
+    offenders: list[str] = []
+    raw_heading_pattern = re.compile(
+        r'<section\s+[^>]*className=["\'][^"\']*\b(?:page-heading|admin-header)\b'
+    )
+
+    for path in (WEB_SRC_DIR / "pages").rglob("*.tsx"):
+        if raw_heading_pattern.search(read_text(path)):
+            offenders.append(path.relative_to(REPO_ROOT).as_posix())
+
+    assert offenders == [], (
+        "业务页面禁止手写 <section className=\"page-heading\"> 或 <section className=\"admin-header\">，"
+        f"请统一使用 PageHeader 组件。违规文件: {offenders}"
+    )

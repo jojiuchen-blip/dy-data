@@ -15,6 +15,7 @@ import { StatusChip } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput, SelectField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
+import { PageHeader } from "../components/layout";
 import type {
   JobRun,
   ManualSyncTarget,
@@ -616,14 +617,11 @@ export function AdminSyncPage({ canManageGlobalSettings }: AdminSyncPageProps) {
 
   return (
     <div className="admin-page">
-      <section className="admin-header">
-        <div>
-          <h1>数据同步管理</h1>
-          <p className="admin-muted">
-            配置后台采集节奏，查看任务执行情况，并按需手动补拉数据。
-          </p>
-        </div>
-      </section>
+      <PageHeader
+        className="admin-header"
+        description="配置后台采集节奏，查看任务执行情况，并按需手动补拉数据。"
+        title="数据同步管理"
+      />
 
       {statusText ? (
         <div

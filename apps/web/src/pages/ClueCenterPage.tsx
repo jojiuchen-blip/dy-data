@@ -33,6 +33,7 @@ import { GuidedTour } from "../components/GuidedTour";
 import { FilterBar, FilterField } from "../components/Filters";
 import { CheckboxField, FieldInput, FieldTextarea, SelectField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
+import { MetricStrip, PageHeader } from "../components/layout";
 import {
   ResourceNotice,
   ResourcePanel,
@@ -1275,26 +1276,26 @@ export function ClueCenterPage({
             : "clue-page-content"
         }
       >
-      <section className="page-heading">
-        <div>
-          <h1>{pageHeadingTitle}</h1>
-          {!isDetailsView && <p>与指标看板使用相同口径。跟进和核销率按接收日期取样，自店核销量按该店首次有效核销日期取样；时间均为北京时间。</p>}
-        </div>
-        <div className="clue-onboarding-heading-actions" ref={(element) => {
-          onboarding.replayRef.current = element?.querySelector("button") ?? null;
-        }}>
-          {onboarding.allowed ? (
-            <Button disabled={onboarding.disabled} onClick={onboarding.start} size="touch">
-              新手引导
-            </Button>
-          ) : null}
-          <span className="source-pill">
-          {isDetailsView
-            ? resourceSourceLabel(roundsResource.data, roundsResource.loading)
-            : resourceSourceLabel(overviewResource.data, overviewResource.loading)}
-          </span>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div className="clue-onboarding-heading-actions" ref={(element) => {
+            onboarding.replayRef.current = element?.querySelector("button") ?? null;
+          }}>
+            {onboarding.allowed ? (
+              <Button disabled={onboarding.disabled} onClick={onboarding.start} size="touch">
+                新手引导
+              </Button>
+            ) : null}
+            <span className="source-pill">
+              {isDetailsView
+                ? resourceSourceLabel(roundsResource.data, roundsResource.loading)
+                : resourceSourceLabel(overviewResource.data, overviewResource.loading)}
+            </span>
+          </div>
+        }
+        description={!isDetailsView ? "与指标看板使用相同口径。跟进和核销率按接收日期取样，自店核销量按该店首次有效核销日期取样；时间均为北京时间。" : undefined}
+        title={pageHeadingTitle}
+      />
 
       {onboarding.showInvitation ? (
         <section aria-label="线索中心新手引导邀请" className="clue-onboarding-invitation">
@@ -1505,7 +1506,7 @@ export function ClueCenterPage({
       ) : !isDetailsView && !overview ? (
         <ResourcePanel tone="error">线索指标暂不可用。</ResourcePanel>
       ) : !isDetailsView && overview ? (
-        <section className="metric-grid clue-metric-grid">
+        <MetricStrip className="clue-metric-grid">
           <MetricCard
             label="线索总数"
             meta="当前筛选范围"
@@ -1544,7 +1545,7 @@ export function ClueCenterPage({
             description={SELF_STORE_VERIFICATION_DESCRIPTION}
             interactiveTooltip
           />
-        </section>
+        </MetricStrip>
       ) : null}
 
       {isDetailsView ? (
