@@ -1,3 +1,4 @@
+from datetime import timedelta
 from hashlib import sha256
 
 import pytest
@@ -5,8 +6,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import (
-    DataQualityIssue, FinanceOperationAudit, RawDouyinOrder, RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult,
-    SettlementMonthClose, SettlementStatement,
+    AccountQualificationObservation, DataQualityIssue, FinanceOperationAudit, JobRun, RawAwemeBinding, RawDouyinOrder,
+    RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult, SettlementMonthClose, SettlementStatement,
 )
 from apps.worker import monthly_personal_exclusions as exclusions, settlement
 from apps.worker.monthly_store_evidence import freeze_store_evidence
@@ -54,6 +55,107 @@ def _register(factory, manifest, *, first_approval=True):
         return exclusions.register_personal_coupon_exclusions(
             session, manifest, reviewed_by="reviewer", expected_preview_sha256=preview["preview_sha256"],
         )
+
+
+def _craftsman_binding(session, *, uid="craftsman-uid", short="craftsman-short", poi="poi-sale"):
+    observation = session.scalar(select(AccountQualificationObservation))
+    session.add(RawAwemeBinding(
+        binding_key=f"{uid}:{short}:{poi or '-'}", account_id=uid,
+        douyin_id=short, poi_id=poi, binding_status="2", updated_at=observation.ended_at,
+        source_run_id="craftsman-source", raw_payload={
+            "craftsman_uid": uid, "aweme_short_id": short, "poi_id": poi, "bind_status": 2,
+            "cooperation_mode": 2,
+        },
+    ))
+
+
+def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None, another_unmatched=False):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    records = [binding()]
+    if conflict == "certified":
+        records.append(binding("another-merchant", douyin="craftsman-short", nickname="Updated Name"))
+    factory = _seed(bootstrap_session, records=records)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as session:
+        _unmatched_sale(session, "order-middle", "craftsman-uid")
+        if another_unmatched:
+            _unmatched_sale(session, "order-coupon-dual", "unknown-merchant")
+        order = session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.owner_douyin_uid = "craftsman-short"
+        order.raw_payload = {**order.raw_payload, "order_sale_info": {
+            "transfer_uid": "craftsman-uid", "transfer_douyin_uid": "craftsman-short", "sale_role": "职人",
+        }}
+        session.add(JobRun(job_id="craftsman-source", job_name="douyin_collection", status="success"))
+        _craftsman_binding(session)
+        if conflict == "uid":
+            _craftsman_binding(session, short="competing-short")
+        if conflict == "handle":
+            _craftsman_binding(session, uid="competing-uid")
+        if conflict == "handle-without-poi":
+            _craftsman_binding(session, uid="competing-uid", poi=None)
+    initial = _close(factory)
+    manifest = {
+        "business_month": MONTH, "source_job_id": initial, "approval_reference": "reviewed account eligibility",
+        "owner_account_sha256": sha256(b"craftsman-uid").hexdigest(),
+        "non_subaccount_handle_sha256": sha256(b"craftsman-short").hexdigest(),
+        "coupons": [{"coupon_id": "middle", "order_id": "order-middle"}],
+    }
+    return factory, initial, manifest
+
+
+@pytest.mark.parametrize("conflict", [None, "certified", "uid", "handle", "handle-without-poi"])
+def test_monthly_merchant_craftsman_outside_child_account_roster(bootstrap_session, monkeypatch, conflict):
+    factory, initial, manifest = _review_merchant_craftsman(bootstrap_session, monkeypatch, conflict=conflict)
+    if conflict:
+        with pytest.raises(exclusions.PersonalCouponExclusionError, match="monthly_non_subaccount_not_proven"):
+            _register(factory, manifest)
+        return
+    with factory() as session:
+        stale = exclusions.preview_personal_coupon_exclusions(session, manifest, reviewed_by="reviewer")
+    with factory.begin() as session:
+        session.add(JobRun(job_id="craftsman-reobserved", job_name="douyin_collection", status="success"))
+        binding_row = session.get(RawAwemeBinding, "craftsman-uid:craftsman-short:poi-sale")
+        binding_row.source_run_id = "craftsman-reobserved"
+        binding_row.updated_at -= timedelta(minutes=1)
+    with pytest.raises(exclusions.PersonalCouponExclusionError, match="monthly_personal_exclusion_preview_changed"):
+        with factory.begin() as session:
+            exclusions.register_personal_coupon_exclusions(
+                session, manifest, reviewed_by="reviewer", expected_preview_sha256=stale["preview_sha256"],
+            )
+    _register(factory, manifest)
+    rerun = _close(factory)
+    assert rerun != initial
+    with factory() as session:
+        assert session.get(SettlementMonthClose, MONTH).unscoped_issue_count == 0
+        assert not exclusions.load_personal_coupon_exclusions(session, MONTH)
+        rows = list(session.scalars(select(DataQualityIssue).where(
+            DataQualityIssue.source_run_id == rerun, DataQualityIssue.issue_type == exclusions.NON_SUBACCOUNT_ISSUE_TYPE,
+        )))
+        assert {(row.coupon_id, row.raw_context_json["fee_direction"]) for row in rows} == {("middle", 1), ("middle", 2)}
+        assert session.scalar(select(SettlementFeeResult.id).where(SettlementFeeResult.coupon_id == "middle")) is None
+
+
+def test_monthly_non_subaccount_can_be_reviewed_after_handle_correction(bootstrap_session, monkeypatch):
+    factory, _, manifest = _review_merchant_craftsman(bootstrap_session, monkeypatch, another_unmatched=True)
+    first = _register(factory, manifest)
+    with factory.begin() as session:
+        order = session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.owner_douyin_uid = "corrected-short"
+        order.raw_payload = {**order.raw_payload, "order_sale_info": {
+            **order.raw_payload["order_sale_info"], "transfer_douyin_uid": "corrected-short",
+        }}
+        prior = session.get(RawAwemeBinding, "craftsman-uid:craftsman-short:poi-sale")
+        prior.binding_status = "5"
+        _craftsman_binding(session, short="corrected-short")
+    drift_job = _close(factory)
+    corrected_manifest = {
+        **manifest, "source_job_id": drift_job, "non_subaccount_handle_sha256": sha256(b"corrected-short").hexdigest(),
+    }
+    new = _register(factory, corrected_manifest, first_approval=False)
+    assert new["audit_id"] != first["audit_id"]
+    with factory() as session:
+        approved = exclusions.load_reviewed_coupon_exclusions(session, MONTH)["middle"]
+        assert approved.audit_id == new["audit_id"]
 
 
 def _assert_exact_exclusion(bootstrap_session, monkeypatch, another_unmatched):

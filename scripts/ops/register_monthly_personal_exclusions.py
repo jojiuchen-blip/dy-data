@@ -1,4 +1,4 @@
-"""Preview or register private, exact personal-seller exclusions for one month."""
+"""Preview or register private, reviewed coupon exclusions for one month."""
 from __future__ import annotations
 
 import argparse
