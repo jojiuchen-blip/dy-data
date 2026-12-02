@@ -16,7 +16,7 @@ import { Dialog } from "../components/Dialog";
 import { CheckboxField, FieldInput, FieldTextarea, SelectField } from "../components/FormControls";
 import { SegmentedControl } from "../components/SelectionControls";
 import { TablePagination } from "../components/TablePagination";
-import { FileDropzone } from "../components/layout";
+import { FileDropzone, PageHeader } from "../components/layout";
 import { clueRoutingBodyForResults, parseClueRoutingProductLists, parseClueRoutingStoreIds } from "../utils/clueRoutingDraft";
 import { formatDateTime } from "../utils/format";
 import "./AdminClueRoutingProductsPage.css";
@@ -268,14 +268,18 @@ export function AdminClueRoutingProductsPage() {
   const successCount = review?.results.filter((row) => row.status === "success").length ?? 0;
 
   return <div className="admin-page clue-routing-page">
-    <section className="admin-header">
-      <div><h1>商品线索流转</h1><p className="admin-muted">按商品发布门店名单、规则并手动启停。只展示当前账号有权管理的商品。</p></div>
-      <div className="admin-header-actions">
-        {canManageSharedRule ? <Button onClick={() => setSharedOpen(true)}>精诚养车共享基座</Button> : null}
-        {data.can_manage_grants ? <Button onClick={() => setSharedGrantsOpen(true)}>共享基座维护人</Button> : null}
-        <Button disabled={loading} icon="sync" loading={loading} onClick={() => void load()}>刷新</Button>
-      </div>
-    </section>
+    <PageHeader
+      actions={
+        <div className="admin-header-actions">
+          {canManageSharedRule ? <Button onClick={() => setSharedOpen(true)}>精诚养车共享基座</Button> : null}
+          {data.can_manage_grants ? <Button onClick={() => setSharedGrantsOpen(true)}>共享基座维护人</Button> : null}
+          <Button disabled={loading} icon="sync" loading={loading} onClick={() => void load()}>刷新</Button>
+        </div>
+      }
+      className="admin-header"
+      description="按商品发布门店名单、规则并手动启停。只展示当前账号有权管理的商品。"
+      title="商品线索流转"
+    />
     <p className="resource-notice">名单和规则发布后，流转开关保持原状态。精诚养车试点须由业务负责人确认已发布的有效名单并明确授权后，手动正式开启。启停和规则发布只影响之后首次入库的线索；已入库、未分配及在途线索继续按原绑定处理。</p>
     {notice ? <p className="resource-notice" role="status">{notice}</p> : null}
     <section className="content-section">

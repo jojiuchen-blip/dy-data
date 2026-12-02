@@ -8,6 +8,7 @@ import { FilterBar, FilterField } from "../components/Filters";
 import { FieldInput, SelectField } from "../components/FormControls";
 import { TooltipLabel } from "../components/TooltipLabel";
 import { MetricCard } from "../components/MetricCard";
+import { MetricStrip, PageHeader, SectionCard } from "../components/layout";
 import { TablePagination } from "../components/TablePagination";
 import { ResourceNotice, ResourcePanel, resourceSourceLabel } from "../components/ResourceState";
 import { usePublishedResource } from "../hooks/usePublishedResource";
@@ -147,72 +148,74 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
   const averageDescription = "订单量 ÷ 适用门店数（含零销量门店）。名单和组织归属按统计开始日固定。";
   const metricTitle = (label: string, description: string) => <TooltipLabel label={label} description={description} interactive hideIcon />;
   const columns: Column<DouyinRankingRow>[] = [
-    { key: "rank", title: "排名", align: "center", render: (row) => <span className="rank-badge">{row.rank ?? "—"}</span> },
+    { key: "rank", title: "排名", align: "center", nowrap: true, render: (row) => <span className="rank-badge">{row.rank ?? "—"}</span> },
     {
       key: "name",
       title: LEVEL_OPTIONS.find((item) => item.value === level)?.label ?? "组织",
+      align: "left",
       minWidth: 180,
       render: (row) => {
         const href = drilldownHref(row, level, periodStart, periodEnd, groupName, serviceCenterName, districtName, areaName, sortBy, productScope);
         return href ? <a href={href}>{row.name}</a> : row.name;
       },
     },
-    { key: "storeCount", title: metricTitle("适用门店数", averageDescription), align: "right", render: (row) => formatInteger(row.storeCount) },
-    { key: "orderCount", title: metricTitle("抖音订单量", orderDescription), align: "right", render: (row) => formatInteger(row.orderCount) },
-    { key: "orderAverage", title: metricTitle("店均订单量", averageDescription), align: "right", render: (row) => displayAverage(row.orderAverage) },
-    { key: "follow24hRate", title: metricTitle("24小时跟进率", FOLLOW_24H_DESCRIPTION), align: "right", render: (row) => <><span className="ranking-follow-main">{displayRate(metricsWarming ? undefined : row.follow24hRate)}（{displayCount(metricsWarming ? undefined : row.followNumerator)}/{displayCount(metricsWarming ? undefined : row.followDenominator)}）</span><AuxiliaryFollowRates metrics={metricsWarming ? undefined : row} /></> },
-    { key: "verificationRate", title: metricTitle("核销率", VERIFICATION_RATE_DESCRIPTION), align: "right", render: (row) => `${displayRate(metricsWarming ? undefined : row.verificationRate)}（${displayCount(metricsWarming ? undefined : row.verificationNumerator)}/${displayCount(metricsWarming ? undefined : row.verificationDenominator)}）` },
-    { key: "selfStoreVerificationCount", title: metricTitle("自店核销量", SELF_STORE_VERIFICATION_DESCRIPTION), align: "right", render: (row) => metricsWarming || row.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(row.selfStoreVerificationCount) },
+    { key: "storeCount", title: metricTitle("适用门店数", averageDescription), align: "right", numeric: true, render: (row) => formatInteger(row.storeCount) },
+    { key: "orderCount", title: metricTitle("抖音订单量", orderDescription), align: "right", numeric: true, render: (row) => formatInteger(row.orderCount) },
+    { key: "orderAverage", title: metricTitle("店均订单量", averageDescription), align: "right", numeric: true, render: (row) => displayAverage(row.orderAverage) },
+    { key: "follow24hRate", title: metricTitle("24小时跟进率", FOLLOW_24H_DESCRIPTION), align: "right", numeric: true, render: (row) => <><span className="ranking-follow-main">{displayRate(metricsWarming ? undefined : row.follow24hRate)}（{displayCount(metricsWarming ? undefined : row.followNumerator)}/{displayCount(metricsWarming ? undefined : row.followDenominator)}）</span><AuxiliaryFollowRates metrics={metricsWarming ? undefined : row} /></> },
+    { key: "verificationRate", title: metricTitle("核销率", VERIFICATION_RATE_DESCRIPTION), align: "right", numeric: true, render: (row) => `${displayRate(metricsWarming ? undefined : row.verificationRate)}（${displayCount(metricsWarming ? undefined : row.verificationNumerator)}/${displayCount(metricsWarming ? undefined : row.verificationDenominator)}）` },
+    { key: "selfStoreVerificationCount", title: metricTitle("自店核销量", SELF_STORE_VERIFICATION_DESCRIPTION), align: "right", numeric: true, render: (row) => metricsWarming || row.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(row.selfStoreVerificationCount) },
   ];
 
   return (
     <div className="page-stack">
-      <section className="page-heading">
-        <div>
-        <p className="eyebrow">指标看板 · 抖音打榜</p>
-          <h1>抖音经营打榜看板</h1>
-          <p>按集团、服务中心、大区、区域和门店查看抖音订单、线索跟进与核销表现。</p>
-        </div>
-      </section>
+      <PageHeader
+        description="按集团、服务中心、大区、区域和门店查看抖音订单、线索跟进与核销表现。"
+        eyebrow="指标看板 · 抖音打榜"
+        title="抖音经营打榜看板"
+      />
       {exportOpen && <DouyinRankingExportDialog publicationId={rankingResource.data?.meta.publication?.id} periodStart={periodStart} periodEnd={periodEnd} today={initialRange.today} level={level}
         productScope={productScope} filters={{ groupName, serviceCenterName, districtName, areaName }} onClose={() => setExportOpen(false)} />}
       <ResourceNotice analysis loading={rankingResource.loading} error={error} fallbackReason={rankingResource.data?.fallbackReason} />
       {ranking?.dataMode === "synthetic" && <ResourcePanel>{ranking.previewNote} 快照：{ranking.snapshotId}</ResourcePanel>}
       {ranking?.dataMode === "business" && hasQualityIssues && <ResourcePanel>部分数据的门店归属或历史绑定资料尚待核验，当前排名仅供参考；未能唯一归属的数据暂未计入。</ResourcePanel>}
-      <FilterBar>
+      <FilterBar
+        actions={
+          <>
+            <Button disabled={!rankingResource.data} onClick={() => setExportOpen(true)} variant="secondary">导出排行</Button>
+            <Button type="button" disabled={rankingResource.loading || rankingResource.refreshing} onClick={rankingResource.reload} variant="secondary">刷新数据</Button>
+          </>
+        }
+      >
         <SelectField label="商品范围" value={productScope} onChange={(value) => { setProductScope(value); setPage(1); }} options={CLUE_PRODUCT_SCOPE_OPTIONS} />
         <FilterField label="开始日期"><FieldInput type="date" min={RANKING_EARLIEST_DATE} max={initialRange.today} value={periodStart} onChange={(event) => { const next = updateRankingPeriodStart(event.target.value, periodEnd, initialRange.today); setPeriodStart(next.periodStart); setPeriodEnd(next.periodEnd); setPage(1); }} /></FilterField>
         <FilterField label="结束日期"><FieldInput type="date" min={periodStart} max={initialRange.today} value={periodEnd} onChange={(event) => { setPeriodEnd(updateRankingPeriodEnd(event.target.value, periodStart, initialRange.today)); setPage(1); }} /></FilterField>
         <SelectField label="查看层级" value={level} onChange={(value) => { setLevel(value as DouyinRankingLevel); setPage(1); }} options={LEVEL_OPTIONS} />
         <SelectField label="排名依据" value={sortBy} onChange={(value) => { setSortBy(value as RankingMetric); setPage(1); }} options={RANKING_METRIC_OPTIONS} />
-        <Button disabled={!rankingResource.data} onClick={() => setExportOpen(true)}>导出排行</Button>
         <FilterField label="集团"><FieldInput value={groupName} placeholder="按名称筛选" onChange={(event) => { setGroupName(event.target.value); setPage(1); }} /></FilterField>
         <FilterField label="服务中心"><FieldInput value={serviceCenterName} placeholder="按名称筛选" onChange={(event) => { setServiceCenterName(event.target.value); setPage(1); }} /></FilterField>
         <FilterField label="大区"><FieldInput value={districtName} placeholder="按名称筛选" onChange={(event) => { setDistrictName(event.target.value); setPage(1); }} /></FilterField>
         <FilterField label="区域"><FieldInput value={areaName} placeholder="按名称筛选" onChange={(event) => { setAreaName(event.target.value); setPage(1); }} /></FilterField>
-        <Button type="button" disabled={rankingResource.loading || rankingResource.refreshing} onClick={rankingResource.reload}>刷新数据</Button>
       </FilterBar>
       {!ranking && rankingResource.loading ? <ResourcePanel>正在加载打榜指标…</ResourcePanel> : !ranking ? <ResourcePanel tone="error">打榜看板暂不可用。</ResourcePanel> : (
         <>
-          <section className="metric-grid metric-grid--four">
+          <MetricStrip columns={4}>
             <MetricCard interactiveTooltip hideTooltipIcon label="抖音订单量" value={formatInteger(totals?.orderCount ?? 0)} meta={<><TooltipLabel label="店均订单量" description={averageDescription} interactive hideIcon /> {displayAverage(totals?.orderAverage)} · {sourceLabel}</>} description={orderDescription} />
             <MetricCard interactiveTooltip hideTooltipIcon label="24小时跟进率" value={displayRate(metricsWarming ? undefined : totals?.follow24hRate)} meta={<><div>有效 {displayCount(metricsWarming ? undefined : totals?.followNumerator)} / 接收 {displayCount(metricsWarming ? undefined : totals?.followDenominator)}</div><AuxiliaryFollowRates metrics={metricsWarming ? undefined : totals} /></>} description={`${productLabel}对应的正式分配任务。${FOLLOW_24H_DESCRIPTION}`} />
             <MetricCard interactiveTooltip hideTooltipIcon label="核销率" value={displayRate(metricsWarming ? undefined : totals?.verificationRate)} meta={`核销 ${displayCount(metricsWarming ? undefined : totals?.verificationNumerator)} / 接收 ${displayCount(metricsWarming ? undefined : totals?.verificationDenominator)}`} description={VERIFICATION_RATE_DESCRIPTION} />
             <MetricCard interactiveTooltip hideTooltipIcon label="自店核销量" value={metricsWarming || totals?.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(totals.selfStoreVerificationCount)} meta="按该店首次有效核销日期计单" description={SELF_STORE_VERIFICATION_DESCRIPTION} />
-          </section>
-          <section className="content-section">
-            <div className="section-title">
-              <div>
-                <h2>{LEVEL_OPTIONS.find((item) => item.value === level)?.label ?? "组织"}排名 · {RANKING_METRIC_OPTIONS.find((item) => item.value === sortBy)?.label}</h2>
-                <p>共 {ranking.total} 个结果 · 统计 {ranking.periodStart.slice(0, 10)} 至 {ranking.periodEnd.slice(0, 10)} · 数据源：{sourceLabel}</p>
-              </div>
-            </div>
+          </MetricStrip>
+          <SectionCard
+            className="content-section"
+            description={`共 ${ranking.total} 个结果 · 统计 ${ranking.periodStart.slice(0, 10)} 至 ${ranking.periodEnd.slice(0, 10)} · 数据源：${sourceLabel}`}
+            title={`${LEVEL_OPTIONS.find((item) => item.value === level)?.label ?? "组织"}排名 · ${RANKING_METRIC_OPTIONS.find((item) => item.value === sortBy)?.label}`}
+          >
             {rows.length ? <DataTable columns={columns} rows={rows} /> : <ResourcePanel>当前统计范围没有可展示数据，请检查筛选范围及快照更新状态。</ResourcePanel>}
             <TablePagination page={page} pageSize={PAGE_SIZE} total={ranking.total}
               totalPages={Math.max(1, Math.ceil(ranking.total / PAGE_SIZE))}
               rowsOnPage={rows.length} loading={rankingResource.loading || rankingResource.refreshing}
               onPageChange={setPage} />
-          </section>
+          </SectionCard>
         </>
       )}
     </div>

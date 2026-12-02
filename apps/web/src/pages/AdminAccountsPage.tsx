@@ -22,6 +22,7 @@ import { StatusChip } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { Dialog } from "../components/Dialog";
 import { FieldInput, MultiSelectField, SelectField } from "../components/FormControls";
+import { PageHeader } from "../components/layout";
 import { SegmentedControl } from "../components/SelectionControls";
 import type {
   AccountRow,
@@ -615,27 +616,26 @@ export function AdminAccountsPage({ currentUser }: AdminAccountsPageProps) {
 
   return (
     <div className="admin-page">
-      <section className="admin-header">
-        <div>
-          <h1>账号管理</h1>
-          <p className="admin-muted">
-            管理登录账号、角色状态和门店数据范围。
-          </p>
-        </div>
-        <div className="admin-header-actions">
-          <Button
-            onClick={() => {
-              setAuditOpen((current) => !current);
-            }}
-            type="button"
-          >
-            变更记录
-          </Button>
-          <Button onClick={startCreate} type="button" variant="primary">
-            新建账号
-          </Button>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div className="admin-header-actions">
+            <Button
+              onClick={() => {
+                setAuditOpen((current) => !current);
+              }}
+              type="button"
+            >
+              变更记录
+            </Button>
+            <Button onClick={startCreate} type="button" variant="primary">
+              新建账号
+            </Button>
+          </div>
+        }
+        className="admin-header"
+        description="管理登录账号、角色状态和门店数据范围。"
+        title="账号管理"
+      />
 
       <SegmentedControl
         ariaLabel="账号权限管理视图"

@@ -5,6 +5,7 @@ import { DefinitionList } from "../components/DefinitionList";
 import { FilterBar, FilterField } from "../components/Filters";
 import { SelectField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
+import { MetricStrip, PageHeader } from "../components/layout";
 import {
   ResourceNotice,
   ResourcePanel,
@@ -219,14 +220,14 @@ export function SalesDashboardPage({
 
   return (
     <div className="page-stack">
-      <section className="page-heading">
-        <div>
-          <h1>核销表现</h1>
-        </div>
-        <span className="source-pill">
-          {resourceSourceLabel(salesResource.data, salesResource.loading)}
-        </span>
-      </section>
+      <PageHeader
+        actions={
+          <span className="source-pill">
+            {resourceSourceLabel(salesResource.data, salesResource.loading)}
+          </span>
+        }
+        title="核销表现"
+      />
 
       <ResourceNotice analysis
         fallbackReason={
@@ -273,7 +274,7 @@ export function SalesDashboardPage({
         <ResourcePanel tone="error">核销表现数据暂不可用。</ResourcePanel>
       ) : (
         <>
-          <section className="metric-grid metric-grid--sales">
+          <MetricStrip className="metric-grid--sales">
             <MetricCard
               description={definitionFor("total_sales_order_count")}
               label="总销售订单量"
@@ -310,7 +311,7 @@ export function SalesDashboardPage({
               meta="从销售时间到核销时间"
               value={formatDays(metrics.avg_verify_cycle_days)}
             />
-          </section>
+          </MetricStrip>
 
           <div className="sales-chart-gallery">
             <section className="content-section chart-figure-runtime">

@@ -11,7 +11,7 @@
    - **表格与表头锁定**：唯一入口 `DataTable`（`apps/web/src/components/DataTable.tsx`），自动保留表头锁定（`position: sticky; top: 0`）与冻结首列（`sticky: true`）；明细长表必须使用 `SectionCard workspace` + `stickyHeader="container"` + `TablePagination`，外层视口不纵向滚动。
    - **图表**：唯一入口 `EChartsFigure`（`apps/web/src/components/charts/`）且必须来自 `index.html#chart-gallery`。
    - **品牌署名**：仅用 `BrandAttribution`，禁止 UI 字体替排或改色。
-   - **控件**：业务页与共享组件禁止裸写 `type="file"`（文件上传唯一入口为 `FileDropzone`）；业务页禁止原生 `<input>` / `<textarea>` / `<button>` / `<select>` / `<table>` / `<div onClick>`；筛选栏次要操作与口径说明统一走 `FilterBar` 的 `actions` / `hint` 槽位。
+   - **控件与页眉**：业务页禁止手写 `<section className="page-heading">` / `<section className="admin-header">`（页眉唯一入口为 `PageHeader`）；业务页与共享组件禁止裸写 `type="file"`（文件上传唯一入口为 `FileDropzone`）；业务页禁止原生 `<input>` / `<textarea>` / `<button>` / `<select>` / `<table>` / `<div onClick>`；筛选栏次要操作与口径说明统一走 `FilterBar` 的 `actions` / `hint` 槽位。
 4. **温润现代克制原则**：同一主视图（弹窗外）最多 **1 个** `variant="primary"` 品牌橙主按钮；提示条用 `CalloutBanner` 柔和浅底，不堆砌粗橙边框。
 5. **财务级表格语义对齐**：
    - 文本/名称：`align: "left"`

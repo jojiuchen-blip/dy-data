@@ -145,12 +145,16 @@ export function FinanceFeePage({ currentUser, feeDirection, searchParams }: Fina
   }
   return (
     <div className="page-stack finance-page">
-      <section className="page-heading finance-heading">
-        <div><h1>推广服务费</h1></div>
-        <div className="finance-heading__actions">
-          <Button onClick={() => changeView("billing", true)} variant="primary">导入推广服务费厂家信息</Button>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div className="finance-heading__actions">
+            <Button onClick={() => changeView("billing", true)} variant="primary">导入推广服务费厂家信息</Button>
+          </div>
+        }
+        className="finance-heading"
+        eyebrow="财务中心"
+        title="推广服务费"
+      />
       {viewSwitcher}
       <FinanceSubmittedPromotionInvoices />
     </div>

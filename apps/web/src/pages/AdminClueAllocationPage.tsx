@@ -30,6 +30,7 @@ import { FieldInput, SelectField } from "../components/FormControls";
 import { SolarIcon } from "../components/SolarIcon";
 import { TablePagination } from "../components/TablePagination";
 import { TertiaryNav } from "../components/TertiaryNav";
+import { PageHeader } from "../components/layout";
 import type {
   ClueAllocationAuditLog,
   ClueAllocationCycle,
@@ -1467,23 +1468,24 @@ export function AdminClueAllocationPage({
 
   return (
     <div className="admin-page clue-allocation-admin-page">
-      <section className="admin-header">
-        <div>
-          <h1>线索分配</h1>
-          <p className="admin-muted">统一管理规则版本、试运行、分配记录和总部池。</p>
-        </div>
-        <div className="admin-header-actions">
-          <a href="/admin/clue-routing/products">商品线索流转配置</a>
-          <Button
-            icon="sync"
-            disabled={loading || action !== null}
-            onClick={() => void load()}
-            type="button"
-          >
-            刷新
-          </Button>
-        </div>
-      </section>
+      <PageHeader
+        actions={
+          <div className="admin-header-actions">
+            <a href="/admin/clue-routing/products">商品线索流转配置</a>
+            <Button
+              icon="sync"
+              disabled={loading || action !== null}
+              onClick={() => void load()}
+              type="button"
+            >
+              刷新
+            </Button>
+          </div>
+        }
+        className="admin-header"
+        description="统一管理规则版本、试运行、分配记录和总部池。"
+        title="线索分配"
+      />
 
       {!canManageGlobalSettings ? (
         <div aria-live="polite" className="resource-notice" role="status">

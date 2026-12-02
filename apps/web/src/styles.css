@@ -5954,10 +5954,11 @@ a.metric-card:hover,
 }
 
 .table-pagination {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 14px;
+  justify-content: space-between;
+  gap: 8px 14px;
   min-width: 0;
   border-top: 1px solid var(--line);
   padding-top: 10px;
@@ -5969,6 +5970,7 @@ a.metric-card:hover,
 
 .table-pagination__info {
   display: grid;
+  flex: 1 1 180px;
   gap: 2px;
   color: var(--muted);
   font-size: var(--font-size-caption);

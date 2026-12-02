@@ -5,6 +5,7 @@ import {
 } from "../api/client";
 import { Button } from "../components/Button";
 import { FieldInput } from "../components/FormControls";
+import { PageHeader } from "../components/layout";
 import type { AdminUser } from "../types/dashboard";
 
 interface AdminModule {
@@ -148,12 +149,11 @@ export function AdminHomePage() {
 
   return (
     <div className="admin-page">
-      <section className="admin-header">
-        <div>
-          <h1>抖音经营中枢后台</h1>
-          <p className="admin-muted">选择需要管理的配置模块。</p>
-        </div>
-      </section>
+      <PageHeader
+        className="admin-header"
+        description="选择需要管理的配置模块。"
+        title="抖音经营中枢后台"
+      />
 
       <section className="admin-module-grid">
         {adminModules
