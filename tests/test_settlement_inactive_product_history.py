@@ -150,7 +150,12 @@ def test_delisting_does_not_bypass_effective_fee_rule(
         db_session.scalar(select(SkuFeeRule).where(SkuFeeRule.rule_version == "historical-rule")).rule_status = 2
     _run_without_catalog_writes(db_session)
     _assert_no_fee_results(db_session)
-    _assert_issue(db_session, "dual_fee_missing_fee_rule")
+    issues = list(db_session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.issue_type == "dual_fee_missing_fee_rule",
+    )))
+    assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+    assert all(issue.severity == "info" for issue in issues)
+    assert {issue.raw_context_json["sku_id"] for issue in issues} == {"sku-dual"}
 
 
 @pytest.mark.parametrize(

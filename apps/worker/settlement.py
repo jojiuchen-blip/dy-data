@@ -116,6 +116,8 @@ FORMAL_SETTLEMENT_START = date(2026, 8, 1)
 PROMOTION_FEE = 1
 MANAGEMENT_FEE = 2
 ACTIVE_FEE_RULE = 1
+MISSING_SKU_FEE_RULE_ISSUE = "dual_fee_missing_fee_rule"
+SKU_HAS_NO_EFFECTIVE_FEE_RULE = "sku_has_no_effective_fee_rule"
 ACTIVE_FEE_RESULT = 1
 SUPERSEDED_FEE_RESULT = 2
 SUCCESSFUL_REFUND = 2
@@ -3514,9 +3516,37 @@ def _materialize_dual_fee_direction(
                 },
             )
             return False
-    # A successful platform observation of delisting must not erase historical
-    # paid/redemption eligibility. It only opens the remaining identity, scope,
-    # effective-rule and receipt checks; it never changes the platform status.
+    business_date = _business_date(verify.verify_time if verify is not None else None)
+    fee_rule = None
+    if (
+        order.sku_id and order.sku_id.strip() and verify is not None
+        and business_date is not None and business_date >= FORMAL_SETTLEMENT_START
+    ):
+        fee_rule = _match_fee_rule(session, order.sku_id, business_date)
+        verify_sku_id = verify.sku_id
+        # A different, eligible redemption SKU makes the exclusion uncertain.
+        if fee_rule is None and (
+            not verify_sku_id or verify_sku_id == order.sku_id
+            or _match_fee_rule(session, verify_sku_id, business_date) is None
+        ):
+            reject_or_block(
+                session, calculation_run_id, coupon, order, MISSING_SKU_FEE_RULE_ISSUE,
+                "该 SKU 在有效核销日无启用且生效的费率，券不参与分账。",
+                directions=(direction,),
+                severity="info",
+                context={
+                    "direction": direction_name,
+                    "reason_code": SKU_HAS_NO_EFFECTIVE_FEE_RULE,
+                    "sku_id": order.sku_id,
+                    "verify_id": verify.verify_id,
+                    "verify_sku_id": verify_sku_id,
+                    "rule_match_date": business_date.isoformat(),
+                },
+            )
+            return True
+
+    # A proven platform delisting preserves eligibility under the historical
+    # fee rule. The remaining identity, scope and receipt checks still apply.
     if product is None or not (
         product.is_active_product
         or (
@@ -3742,7 +3772,6 @@ def _materialize_dual_fee_direction(
         verify_store_id = poi_mapping.store_id
         responsible_store_id = verify_store_id
 
-    business_date = _business_date(business_time)
     if business_date is None or business_date < FORMAL_SETTLEMENT_START:
         if business_date is None:
             reject_or_block(
@@ -3789,14 +3818,13 @@ def _materialize_dual_fee_direction(
         )
         return False
 
-    fee_rule = _match_fee_rule(session, product.sku_id, business_date)
     if fee_rule is None:
         reject_or_block(
             session,
             calculation_run_id,
             coupon,
             order,
-            "dual_fee_missing_fee_rule",
+            MISSING_SKU_FEE_RULE_ISSUE,
             "业务日未命中有效 SKU 双费率版本，费用方向已阻断。",
             directions=(direction,),
             context={"direction": direction_name, "rule_match_date": str(business_date)},
@@ -5052,6 +5080,7 @@ def _block_dual_fee(
     *,
     directions: tuple[int, ...],
     context: dict[str, Any] | None = None,
+    severity: str = "error",
 ) -> int:
     for direction in directions:
         if issue_type in {
@@ -5066,7 +5095,7 @@ def _block_dual_fee(
             "dual_fee_missing_business_time",
             "dual_fee_missing_verify_store",
             "dual_fee_missing_scope_rule",
-            "dual_fee_missing_fee_rule",
+            MISSING_SKU_FEE_RULE_ISSUE,
             "dual_fee_missing_coupon_amount",
         }:
             current = _current_fee_result(session, coupon.coupon_id, direction)
@@ -5081,7 +5110,7 @@ def _block_dual_fee(
             order_id=order.order_id if order else coupon.order_id,
             coupon_id=coupon.coupon_id,
             source_run_id=calculation_run_id,
-            severity="error",
+            severity=severity,
             raw_context={"fee_direction": direction, **(context or {})},
             identity_suffix=f"fee_direction:{direction}",
         )

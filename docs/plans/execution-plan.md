@@ -1,3 +1,9 @@
+# 当前执行 DYDATA-128 SKU 分账资格修复（2026-12-04）
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-128.md)、[任务看板](delivery-plans/task-kanban-dydata-128.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-128-T1.1-sku-exclusion.md)。
+
+S4 / T1.1 进行中。验证按核销日排除无生效费率的券并保留同店符合条件的费用。需求和业务验收见 [DYDATA-128](https://linear.app/keith-lim/issue/DYDATA-128/未启用或无生效费率的-sku-跳过分账并解除门店暂缓)。
+
 # 当前执行 DYDATA-104 十一月单月出账（2026-12-01）
 
 S4 / T3.1。11 月 30 天日采已齐。用户确认使用 12 月 1 日完整来客名单，推广和管理服务费均从 0 元期初按单月计算。证据、待出账门店和发布核验回填 104。[本轮确认](https://linear.app/keith-lim/issue/DYDATA-104#comment-39f58b02-bddd-492a-bf21-9c9e092c37c7)
