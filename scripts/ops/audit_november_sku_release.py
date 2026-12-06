@@ -18,7 +18,8 @@ from sqlalchemy.orm import load_only
 
 from apps.api.dy_api.access_control import effective_page_keys, required_page_keys_for_api_path
 from apps.api.dy_api.auth import user_store_ids
-from apps.api.dy_api.dashboard_publications.finance import monthly
+from apps.api.dy_api.dashboard_publications.finance import _period_snapshot, monthly
+from apps.api.dy_api.dashboard_publications.period_readiness import availability
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
@@ -28,6 +29,7 @@ from apps.api.dy_api.models import (
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
     SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
 )
+from apps.api.dy_api.routes.dashboard import _statement_confirmable_amounts, _visible_billing_statement_condition
 from apps.worker import monthly_close_scope as scope_module, settlement
 from apps.worker.account_qualification import frozen_version
 from apps.worker.collectors.normalizers import source_datetime
@@ -270,6 +272,16 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         stores_with_active_account.update(covered)
         if set(pages).intersection(effective_page_keys(session, user)):
             stores_with_eligible_accounts.update(covered)
+    readable_statement_ids = set(session.scalars(select(SettlementStatement.statement_id).where(
+        SettlementStatement.statement_id.in_(visible), _visible_billing_statement_condition(),
+    )))
+    ready_on_page = set()
+    period = _period_snapshot(session, settlement_head)
+    for bill in bills:
+        if (bill.store_id in stores_with_eligible_accounts and bill.statement_id in readable_statement_ids
+                and availability(period, month, store_id=bill.store_id)["monthly_ready"]):
+            if set(_statement_confirmable_amounts(session, bill)) == {"PROMOTION", "MANAGEMENT"}:
+                ready_on_page.add(bill.store_id)
     source = settlement._sparse_authority_source((month,))
     priced = {
         store_id
@@ -495,6 +507,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_statements_with_visibility_receipt": len(visibility_receipts),
         "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
         "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
+        "visible_pending_stores_ready_to_confirm_on_the_page": len(ready_on_page),
         "visible_pending_stores_without_a_scoped_store_account": len(pending_store_ids - stores_with_account),
         "visible_pending_stores_without_a_login_ready_store_account": len(stores_with_account - stores_with_active_account),
         "visible_pending_stores_without_confirmation_page_permission": len(stores_with_active_account - stores_with_eligible_accounts),
