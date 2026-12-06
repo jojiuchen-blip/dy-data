@@ -283,7 +283,6 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     mapping_evidence = Counter()
     unmapped_identities = Counter()
     unmatched_identity = Counter()
-    unmatched_order_ids = set()
     candidates = load_candidate()
     reader = candidates.get("apps.worker.account_qualification")
     candidate_digest = {}
@@ -300,7 +299,12 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 verify_id = context.get("verify_id")
                 current_verify = session.get(RawDouyinVerifyRecord, verify_id) if verify_id else None
                 method = getattr(cancellation_reader, "_unbooked_same_month_cancellation", None)
-                proven = current_verify is not None and method is not None and method(session, current_verify, month)
+                selected_verify, unproven = (None, None)
+                if "dual_fee_cancelled_verify_event_unproven" in reasons:
+                    selected_verify, unproven = settlement._monthly_verify_for_close(session, coupon_id, month)
+                proven = current_verify is not None and method is not None and method(
+                    session, current_verify, month, retained_verify=selected_verify,
+                )
                 candidate_voids["confirmed_unbooked_void" if proven else "still_unproven"] += 1
                 if not proven and current_verify is not None:
                     alternate = session.scalar(select(RawDouyinVerifyRecord.verify_id).where(
@@ -317,7 +321,6 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     remaining_cancellation["alternate_verification_exists"] += bool(alternate)
                     remaining_cancellation["any_fee_history_exists"] += bool(history)
                     remaining_cancellation["any_adjustment_exists"] += bool(adjustment)
-                    selected_verify, unproven = settlement._monthly_verify_for_close(session, coupon_id, month)
                     if selected_verify is not None and selected_verify.verify_id != current_verify.verify_id:
                         timing = ("later" if settlement._as_utc(selected_verify.verify_time)
                                   > settlement._as_utc(current_verify.cancel_time) else "earlier")
@@ -345,7 +348,6 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             except reader.AccountQualificationError as error:
                 candidate_reasons[str(error)] += 1
                 if str(error) == "qualification_sale_name_unmatched":
-                    unmatched_order_ids.add(order.order_id)
                     if order.owner_douyin_uid:
                         unmatched_identity["source_has_handle"] += 1
                     if order.owner_account_id:
@@ -470,7 +472,6 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "candidate_same_month_cancellation": dict(candidate_voids),
         "candidate_cancellation_remaining_evidence": dict(remaining_cancellation),
         "candidate_unmapped_store_evidence": dict(mapping_evidence),
-        "candidate_unmatched_order_ids_for_private_review": sorted(unmatched_order_ids),
         "candidate_unmatched_identity_evidence": dict(unmatched_identity),
         "candidate_regions_for_local_authority_comparison": [
             {"account_id": account, "douyin_id": handle, "poi_id": poi, "direction_count": count}
@@ -507,39 +508,6 @@ def runtime_state(session, month: str) -> dict:
     }
 
 
-def verify_residual_orders_with_platform(order_ids: list[str]) -> dict:
-    """Read a bounded list of exact orders through the normal quota-managed OpenAPI client."""
-    from apps.worker.pipeline import build_douyin_client_from_env
-    from apps.worker.collectors.orders import order_douyin_id_source, order_owner_account_source
-    from src.dy_data.douyin_client import ORDER_QUERY_URL
-
-    if len(order_ids) > 20:
-        return {"status": "scope_limit", "requested_orders": len(order_ids)}
-    findings = Counter()
-    try:
-        client = build_douyin_client_from_env()
-    except Exception as error:
-        return {"status": type(error).__name__, "requested_orders": len(order_ids)}
-    for order_id in order_ids:
-        try:
-            payload = client._get_json(ORDER_QUERY_URL, {"account_id": client.credentials.account_id, "order_id": order_id})
-        except Exception as error:
-            # A provider or quota exception ends this optional probe.
-            return {"status": type(error).__name__, "requested_orders": len(order_ids), **dict(findings)}
-        data = payload.get("data") or {}
-        orders = data.get("orders") or data.get("list") or ()
-        matched = [order for order in orders if isinstance(order, dict) and str(order.get("order_id")) == order_id]
-        if len(matched) != 1:
-            findings["order_missing_or_ambiguous"] += 1
-            continue
-        findings["exact_order_returned"] += 1
-        source = matched[0]
-        field, handle = order_douyin_id_source(source)
-        findings["official_seller_handle_returned"] += bool(field and field.startswith(("sale_info.", "order_sale_info.")) and handle)
-        findings["owner_uid_returned"] += bool(order_owner_account_source(source)[1])
-    return {"status": "complete", "requested_orders": len(order_ids), **dict(findings)}
-
-
 if __name__ == "__main__":
     signal.alarm(260)
     factory = get_session_factory()
@@ -557,6 +525,4 @@ if __name__ == "__main__":
         except Exception as error:
             report["runtime"] = {"error_type": type(error).__name__}
         session.rollback()
-    if order_ids := report.pop("candidate_unmatched_order_ids_for_private_review", ()):
-        report["residual_platform_order_lookup"] = verify_residual_orders_with_platform(order_ids)
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))
