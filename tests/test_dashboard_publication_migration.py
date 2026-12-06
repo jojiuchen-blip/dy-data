@@ -25,6 +25,7 @@ from apps.api.dy_api.ranking_schema_v1 import metadata as ranking_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_PATH = ROOT / "alembic/versions/20261019_0063_dashboard_publications.py"
+COMMISSION_MIGRATION_PATH = ROOT / "alembic/versions/20261206_0077_monthly_commission_ranking.py"
 
 
 def migration():
@@ -87,6 +88,13 @@ def test_frozen_migration_has_no_runtime_import_and_matches_final_schema(monkeyp
     monkeypatch.setattr(trial, "op", operations)
     trial.upgrade()
     assert set(frozen.tables) - before_trial == {"dashboard_publication_fee_trial"}
+    commission_source = COMMISSION_MIGRATION_PATH.read_text(encoding="utf-8")
+    assert "from apps." not in commission_source and "import apps." not in commission_source
+    spec = importlib.util.spec_from_file_location("publication_migration_0077", COMMISSION_MIGRATION_PATH)
+    commission = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(commission)
+    monkeypatch.setattr(commission, "op", operations)
+    commission.upgrade()
     assert set(frozen.tables) == set(metadata.tables)
     # Later additive migrations own these counters; the 0063 DDL stays frozen.
     later_sources = {
