@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import Column, ForeignKey, Integer, MetaData, String, Table, create_engine, event, func, select, text, update
@@ -419,6 +420,46 @@ def test_read_only_ready_gate_and_busy_first_build_exit_codes(factory, monkeypat
     publish_module(factory, "sales", build)
     assert worker.main(["--once", "--require-ready", "--module", "sales"]) == 0
     assert worker.main(["--check-ready", "--module", "sales"]) == 0
+
+
+@pytest.mark.parametrize("transient", ["unchanged_or_busy", "PUBLICATION_SOURCE_BUSY"])
+def test_deploy_warmup_retries_until_the_new_head_is_ready(factory, monkeypatch, transient):
+    from apps.worker import dashboard_publications as worker
+
+    monkeypatch.setattr(worker, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(worker, "load_builder", lambda _: build)
+    sleeps = []
+    monkeypatch.setattr(worker.time, "sleep", sleeps.append)
+    attempts = []
+
+    def tick(*args, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return {"sales": transient}
+        publish_module(factory, "sales", build)
+        return {"sales": "published"}
+
+    monkeypatch.setattr(worker, "run_tick", tick)
+    assert worker.main(["--once", "--require-ready", "--module", "sales", "--ready-wait-seconds", "20"]) == 0
+    assert attempts == [{"snapshot": True, "yield_to_sync": False}] * 2
+    assert sleeps == [5]
+
+
+@pytest.mark.parametrize(("outcome", "elapsed"), [("unchanged_or_busy", 11), ("PUBLICATION_BUILD_FAILED", 1)])
+def test_deploy_warmup_stops_after_the_budget_or_a_hard_failure(factory, monkeypatch, outcome, elapsed):
+    from apps.worker import dashboard_publications as worker
+
+    monkeypatch.setattr(worker, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(worker, "load_builder", lambda _: build)
+    timestamps = iter((0, elapsed))
+    monkeypatch.setattr(worker, "time", SimpleNamespace(
+        monotonic=lambda: next(timestamps),
+        sleep=lambda _: pytest.fail("warmup unexpectedly retried"),
+    ))
+    attempts = []
+    monkeypatch.setattr(worker, "run_tick", lambda *args, **kwargs: attempts.append(outcome) or {"sales": outcome})
+    assert worker.main(["--once", "--require-ready", "--module", "sales", "--ready-wait-seconds", "10"]) == 1
+    assert attempts == [outcome]
 
 
 def test_failed_same_input_is_retried_instead_of_becoming_permanent(factory):

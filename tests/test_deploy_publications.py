@@ -55,7 +55,7 @@ def test_warm_five_modules_then_read_only_gate_all_under_wall_timeout(tmp_path):
     result, calls = _run(tmp_path, "warm_dashboard_publications")
     assert result.returncode == 0, result.stderr
     for module in ("douyin-ranking", "sales", "clue-overview", "settlement", "finance"):
-        assert f"--once --require-ready --module {module}" in calls
+        assert f"--once --require-ready --module {module} --ready-wait-seconds 600" in calls
     assert calls.count("timeout --signal=TERM --kill-after=15s 600") == 6
     assert calls.count("--check-ready") == 1
     assert "--force" not in calls
