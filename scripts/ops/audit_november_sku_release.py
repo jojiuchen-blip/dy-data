@@ -5,6 +5,7 @@ from functools import lru_cache
 import json
 import signal
 import sys
+from time import monotonic
 from types import ModuleType
 from unittest.mock import patch
 
@@ -46,7 +47,7 @@ PRIMARY_FEE_ERRORS = {
 
 def load_candidate():
     """Load exact candidate identity readers in this isolated, read-only process."""
-    module = None
+    modules = {}
     for path, contents in globals().get("candidate_sources", {}).items():
         name = path.replace("/", ".")
         module = ModuleType(name)
@@ -54,7 +55,8 @@ def load_candidate():
         module.__package__ = name.rsplit(".", 1)[0]
         sys.modules[name] = module
         exec(compile(contents, module.__file__, "exec"), module.__dict__)
-    return module
+        modules[name] = module
+    return modules
 
 
 def audit(session, month: str, *, compare_digest: bool = True) -> dict:
@@ -260,8 +262,13 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             digest_error = type(error).__name__
 
     candidate_reasons = Counter()
-    reader = load_candidate()
+    candidates = load_candidate()
+    reader = candidates.get("apps.worker.account_qualification")
+    candidate_digest = {}
     if reader is not None:
+        # The deployed reader filled its own roster index first. A fresh
+        # candidate process has an empty Session cache.
+        session.info.pop("account_qualification_name_indexes", None)
         authorized_channels = {"live", "short_video"}
         explicit_exclusions = {"affiliate", "分销", "product_card", "商品卡"}
         for (coupon_id, _direction), reasons in remaining.items():
@@ -287,6 +294,21 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 candidate_reasons[str(error)] += 1
             else:
                 candidate_reasons["candidate_store_resolved:" + match.source_field] += 1
+        if (candidate_month := candidates.get("apps.worker.month_close")) is not None:
+            started = monotonic()
+            try:
+                with session.begin_nested():
+                    session.execute(text("SET LOCAL statement_timeout = '150s'"))
+                    revisions = candidate_month.published_days_revisions(session, month)
+                    result = (candidate_month._calculation_inputs_digest(session, month, revisions, monthly=True)
+                              if revisions else None)
+                    candidate_digest["ready"] = result is not None and len(result) == 64
+                    candidate_digest["published_days"] = len(revisions or ())
+            except Exception as error:
+                candidate_digest["ready"] = False
+                candidate_digest["error_type"] = type(error).__name__
+                candidate_digest["sqlstate"] = getattr(getattr(error, "orig", None), "sqlstate", None)
+            candidate_digest["seconds"] = round(monotonic() - started, 2)
 
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -326,6 +348,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "unlocated_account_reasons": dict(account_findings),
         "unlocated_cancellation_evidence": dict(cancellation_findings),
         "candidate_sale_qualification": dict(candidate_reasons),
+        "candidate_input_digest": candidate_digest,
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
         "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))
                               if session.get_bind().dialect.name == "postgresql" else None),
@@ -337,7 +360,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
 
 if __name__ == "__main__":
-    signal.alarm(220)
+    signal.alarm(260)
     factory = get_session_factory()
     if factory is None:
         raise SystemExit("production database unavailable")
