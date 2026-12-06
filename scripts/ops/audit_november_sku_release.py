@@ -24,10 +24,10 @@ from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     AccountQualificationObservation, ComponentHeartbeat, DataQualityIssue, DimStore, DimStorePoiMapping, JobRun, RawDouyinClue,
-    RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeAdjustment, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
-    SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
+    SettlementStatementConfirmation, SettlementStatementEntry, SettlementStatementVisibility, User, UserStoreScope,
 )
 from apps.api.dy_api.routes.dashboard import _statement_confirmable_amounts, _visible_billing_statement_condition
 from apps.worker import monthly_close_scope as scope_module, settlement
@@ -313,6 +313,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     candidate_reasons = Counter()
     candidate_voids = Counter()
     prior_void_receipts = Counter()
+    candidate_channel_history = {}
     remaining_cancellation = Counter()
     mapping_evidence = Counter()
     unmapped_identities = Counter()
@@ -342,7 +343,27 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     ))
                 prior_void_receipts["verified" if tested[key] else "requires_review"] += 1
         authorized_channels = {"live", "short_video"}
-        explicit_exclusions = {"affiliate", "分销", "product_card", "商品卡"}
+        channel_rules = cancellation_reader or settlement
+        explicit_exclusions = channel_rules.KNOWN_NONCOMMISSION_CHANNELS
+        new_channels = explicit_exclusions - settlement.KNOWN_NONCOMMISSION_CHANNELS
+        if new_channels:
+            exact_channel_coupons = [
+                coupon_id for coupon_id, order in session.execute(
+                    select(RawDouyinOrderCoupon.coupon_id, RawDouyinOrder)
+                    .join(RawDouyinOrder, RawDouyinOrderCoupon.raw_order_id == RawDouyinOrder.id)
+                    .where(
+                        RawDouyinOrderCoupon.coupon_id.in_(cohort),
+                        RawDouyinOrderCoupon.order_id == RawDouyinOrder.order_id,
+                        func.trim(RawDouyinOrder.sale_channel).in_(new_channels),
+                    ),
+                )
+                if channel_rules._dual_sale_channel(order) not in authorized_channels
+            ]
+            candidate_channel_history["coupon_count"] = len(exact_channel_coupons)
+            for model in (SettlementFeeResult, SettlementFeeAdjustment, SettlementStatementEntry):
+                candidate_channel_history[model.__tablename__] = session.scalar(
+                    select(func.count()).select_from(model).where(model.coupon_id.in_(exact_channel_coupons)),
+                )
         for (coupon_id, _direction), reasons in remaining.items():
             if cancellation_reader is not None and any(item.startswith("dual_fee_cancelled_verify_") for item in reasons):
                 context = remaining_evidence[coupon_id, _direction]
@@ -455,6 +476,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     result = (candidate_month._calculation_inputs_digest(session, month, revisions, monthly=True)
                               if revisions else None)
                     candidate_digest["ready"] = result is not None and len(result) == 64
+                    candidate_digest["differs_from_committed"] = result is not None and result != source_close.source_input_sha256
                     candidate_digest["published_days"] = len(revisions or ())
             except Exception as error:
                 candidate_digest["ready"] = False
@@ -481,13 +503,17 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             candidate_digest["seconds"] = round(monotonic() - started, 2)
 
     exclusions = Counter()
+    confirmed_channel_directions = Counter()
     for issue in session.scalars(select(DataQualityIssue).where(
         DataQualityIssue.source_run_id == source_close.source_job_id,
         DataQualityIssue.severity == "info",
     )):
         if scope_module._is_confirmed_exclusion(issue):
-            reason = (issue.raw_context_json or {}).get("reason_code") or issue.issue_type
+            detail = issue.raw_context_json or {}
+            reason = detail.get("reason_code") or issue.issue_type
             exclusions[reason] += 1
+            if reason == "noncommission_channel" and detail.get("sale_channel") in settlement.KNOWN_NONCOMMISSION_CHANNELS:
+                confirmed_channel_directions[detail["sale_channel"]] += 1
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
         "month": month,
@@ -529,12 +555,14 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_pending_stores_without_a_login_ready_store_account": len(stores_with_account - stores_with_active_account),
         "visible_pending_stores_without_confirmation_page_permission": len(stores_with_active_account - stores_with_eligible_accounts),
         "confirmed_exclusion_issue_rows": dict(exclusions),
+        "confirmed_excluded_channel_directions": dict(confirmed_channel_directions),
         "unlocated_reasons": dict(unlocated_reasons),
         "unlocated_account_reasons": dict(account_findings),
         "unlocated_cancellation_evidence": dict(cancellation_findings),
         "cancellation_workbook_keys": sorted(cancellation_workbook_keys),
         "candidate_sale_qualification": dict(candidate_reasons),
         "candidate_same_month_cancellation": dict(candidate_voids),
+        "candidate_confirmed_channel_financial_history": candidate_channel_history,
         "candidate_prior_void_receipts": dict(prior_void_receipts),
         "candidate_cancellation_remaining_evidence": dict(remaining_cancellation),
         "candidate_unmapped_store_evidence": dict(mapping_evidence),
