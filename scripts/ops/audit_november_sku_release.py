@@ -688,12 +688,13 @@ def runtime_state(session, month: str) -> dict:
     lock_holders = {}
     for name, key in (("heavy", HEAVY_SYNC_CLAIM_LOCK_KEY), ("settlement", SETTLEMENT_REBUILD_CLAIM_LOCK_KEY)):
         holder_rows = session.execute(text("""
-            SELECT l.pid, a.state, a.wait_event_type, a.wait_event,
+            SELECT l.pid, l.mode AS lock_mode, a.state, a.wait_event_type, a.wait_event,
                    extract(epoch from clock_timestamp() - a.xact_start)::int AS transaction_seconds,
                    extract(epoch from clock_timestamp() - a.state_change)::int AS state_seconds,
                    cardinality(pg_blocking_pids(l.pid)) AS blockers,
                    CASE
                      WHEN a.query ILIKE '%pg_try_advisory_xact_lock%' THEN 'claim_lock'
+                     WHEN a.query ILIKE '%dashboard_publication%' THEN 'dashboard_publication'
                      WHEN a.query ILIKE '%settlement_rebuild%' THEN 'settlement_rebuild'
                      WHEN a.query ILIKE '%job_runs%' THEN 'job_runs'
                      WHEN a.query ILIKE '%settlement%' THEN 'settlement'
