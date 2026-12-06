@@ -8,7 +8,7 @@ from apps.api.dy_api.models import (
     AccountQualificationObservation, RawDouyinClue, RawDouyinOrder, RawDouyinVerifyRecord, SettlementFeeResult,
 )
 from apps.worker import account_qualification as qualification, sale_identity, settlement
-from apps.worker.browser_exports import backend_aweme
+from apps.worker.browser_exports import active_marker, backend_aweme
 from apps.worker.monthly_close_scope import monthly_fee_evidence_condition
 from account_qualification_fixtures import binding, seed_month_qualification
 from test_data_settlement import _add_scope_rule, _load_dual_fee_fixture
@@ -163,7 +163,9 @@ def test_craftsman_cannot_be_attributed_to_a_different_sales_handle(db_session, 
         qualification.qualified_sale_match(db_session, version=version, order=order)
 
 
-def test_daily_roster_retains_sale_name_and_uses_later_month_end_store(db_session, monkeypatch):
+def test_daily_roster_retains_sale_name_and_uses_later_month_end_store(db_session, monkeypatch, tmp_path):
+    monkeypatch.setattr(active_marker, "FIXED_BROWSER_EXPORT_ACTIVE_FILE", tmp_path / "browser-export.active")
+    monkeypatch.delenv("BROWSER_EXPORT_ACTIVE_FILE", raising=False)
     stores(db_session)
     month = "2026-11"
     # Capture on the last day, outside the final two hours.
