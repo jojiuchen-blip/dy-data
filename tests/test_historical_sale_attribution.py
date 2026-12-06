@@ -328,7 +328,8 @@ def test_exact_decision_keeps_remaining_qualification_gates(db_session, gate):
 def test_decision_does_not_apply_to_another_coupon_or_bypass_downstream_fee_rule(db_session):
     manifest = reviewed_manifest(db_session)
     history.import_decisions(db_session, manifest, apply=True)
-    db_session.scalar(select(RawDouyinOrder)).sale_channel_normalized = "other"
+    order = db_session.scalar(select(RawDouyinOrder))
+    order.raw_payload = {**order.raw_payload, "sale_channel": "search"}
     db_session.flush()
     settlement.rebuild_dual_fee_results(db_session, calculation_run_id="still-invalid-channel")
     assert list(db_session.scalars(select(SettlementFeeResult))) == []
