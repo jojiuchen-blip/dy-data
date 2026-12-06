@@ -727,6 +727,8 @@ if __name__ == "__main__":
         report = {} if globals().get("runtime_only") else audit(session, "2026-11", compare_digest=False)
         if "roster_channel_source" in globals():
             report["channel_check"] = audit_roster_channels(session, roster_channel_source)
+        if globals().get("read_commission_monthly"):
+            report["monthly_commission"] = audit_active_commission_ranking(session)
         report["verified_worker_source_modules"] = sorted(worker_hashes)
         try:
             with session.begin_nested():
