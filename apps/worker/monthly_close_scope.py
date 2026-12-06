@@ -17,12 +17,13 @@ from apps.worker.monthly_personal_exclusions import (
     DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE,
 )
 from apps.worker.account_qualification import (
-    FIRST_MONTH, SALE_ACCOUNT_MATCH_POLICY, SALE_NAME_PATHS,
+    FIRST_MONTH,
     AccountQualificationError, frozen_sale_candidate_stores, frozen_version,
-    _store_evidence,
+    _store_evidence, sale_identity_evidence_condition,
 )
 from apps.worker.settlement import (
     MANAGEMENT_FEE, MISSING_SKU_FEE_RULE_ISSUE, PROMOTION_FEE, SKU_HAS_NO_EFFECTIVE_FEE_RULE,
+    SALE_BEFORE_START_ISSUE, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
     _exact_monthly_sale_match, _diagnose_dual_fee_sale_account,
     _find_poi_mapping, _monthly_verify_for_close, _raw_order_for_coupon, _select_valid_verify_record,
 )
@@ -69,7 +70,7 @@ def monthly_fee_evidence_condition(
     version: AccountQualificationVersion | str, *, store_evidence_version_id: str | None = None,
     preserve_frozen_store_evidence: bool = False,
 ) -> ColumnElement[bool]:
-    """Accept fees only with the exact frozen name policy and attribution proof."""
+    """Accept fees with the frozen source and a supported sales attribution proof."""
     from apps.worker.monthly_store_evidence import store_evidence_condition
 
     evidence = SettlementFeeResult.sale_account_match_json
@@ -84,13 +85,12 @@ def monthly_fee_evidence_condition(
         store_condition = or_(~unfrozen_monthly_fee_condition(), store_condition)
     return and_(
         func.coalesce(SettlementFeeResult.account_qualification_version_id, "") == version_id,
-        func.coalesce(evidence["policy"].as_string(), "") == SALE_ACCOUNT_MATCH_POLICY,
+        func.coalesce(sale_identity_evidence_condition(evidence), False),
         func.coalesce(evidence["qualification_version_id"].as_string(), "") == version_id,
         func.coalesce(evidence["content_sha256"].as_string(), "") == content_sha256,
         func.coalesce(evidence["account_name"].as_string(), "") != "",
         func.coalesce(evidence["account_id"].as_string(), "") != "",
         func.coalesce(evidence["douyin_id"].as_string(), "") != "",
-        func.coalesce(evidence["source_field"].as_string(), "").in_(SALE_NAME_PATHS),
         SettlementFeeResult.sale_store_id.is_not(None),
         func.coalesce(evidence["store_id"].as_string(), "") == SettlementFeeResult.sale_store_id,
         store_condition,
@@ -117,6 +117,9 @@ def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
         issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE}
         or (issue.issue_type == MISSING_SKU_FEE_RULE_ISSUE
             and context.get("reason_code") == SKU_HAS_NO_EFFECTIVE_FEE_RULE)
+        or (issue.issue_type == SALE_BEFORE_START_ISSUE and context.get("reason_code") == "payment_before_start")
+        or (issue.issue_type == UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE
+            and context.get("reason_code") == "noncommission_channel")
         or (issue.issue_type == "dual_fee_missing_scope_rule" and context.get("scope_state") == "disabled")
         or (issue.issue_type == "dual_fee_monthend_account_qualification"
             and context.get("reason_code") == "account_not_qualified_in_frozen_month")
@@ -169,7 +172,9 @@ def inspect_month_close_scope(
         DataQualityIssue.source_run_id == calculation_run_id,
         or_(
             DataQualityIssue.severity == "error",
-            and_(DataQualityIssue.issue_type == MISSING_SKU_FEE_RULE_ISSUE, DataQualityIssue.severity == "info"),
+            and_(DataQualityIssue.severity == "info", DataQualityIssue.issue_type.in_((
+                MISSING_SKU_FEE_RULE_ISSUE, SALE_BEFORE_START_ISSUE, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
+            ))),
         ),
     )))
     candidate_ids = set(coupon_ids)

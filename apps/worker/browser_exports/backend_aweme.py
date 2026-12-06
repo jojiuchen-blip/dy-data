@@ -70,6 +70,7 @@ def run_backend_aweme_export(
     from apps.worker.account_qualification import (
         begin_automatic_observation, in_automatic_capture_window, complete_observation, fail_observation,
     )
+    from apps.worker.sale_identity import capture_daily_roster
 
     # A tiny separate transaction survives the stage's rollback or process kill.
     # Only running is committed here; successful evidence and raw ingestion are
@@ -101,12 +102,15 @@ def run_backend_aweme_export(
     # Do not open another transaction after business writes begin: on any DB
     # error the caller rolls back, leaving the durable attempt running/blocked.
     stats = upsert_backend_aweme_records(session, records, source_run_id=source_run_id)
+    ended_at = datetime.now(UTC)
+    daily_roster = capture_daily_roster(session, records=records, source_run_id=source_run_id, captured_at=ended_at)
     if observation_id is not None:
-        complete_observation(session, observation_id, records, ended_at=datetime.now(UTC))
+        complete_observation(session, observation_id, records, ended_at=ended_at)
     else:
         logging.getLogger(__name__).info("backend_aweme_source_proof %s", json.dumps({
             "source_run_id": source_run_id, "started_at": started_at.isoformat(),
-            "ended_at": datetime.now(UTC).isoformat(), "permanent_qualification_capture": False,
+            "ended_at": ended_at.isoformat(), "permanent_qualification_capture": False,
+            "daily_sale_identity_observation_id": daily_roster,
             "proof": getattr(records, "proof", {}),
         }, ensure_ascii=False, sort_keys=True))
     return stats

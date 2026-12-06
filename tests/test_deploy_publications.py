@@ -22,6 +22,7 @@ APT_MIRROR="https://example.invalid"
 DY_WEB_BASE_URL="https://app.example.invalid"
 ENV_FILE="test.env"
 COMPOSE_FILE="compose.yaml"
+eval "$(sed -n '/^PUBLICATION_WARM_TIMEOUT_SECONDS=/p' "$WORK/deploy.sh")"
 log() { printf '%s\n' "$*"; }
 timeout() {
   printf 'timeout %s\n' "$*" >> "$WORK/calls"
@@ -55,7 +56,7 @@ def test_warm_five_modules_then_read_only_gate_all_under_wall_timeout(tmp_path):
     assert result.returncode == 0, result.stderr
     for module in ("douyin-ranking", "sales", "clue-overview", "settlement", "finance"):
         assert f"--once --require-ready --module {module}" in calls
-    assert calls.count("timeout --signal=TERM --kill-after=15s 240") == 6
+    assert calls.count("timeout --signal=TERM --kill-after=15s 600") == 6
     assert calls.count("--check-ready") == 1
     assert "--force" not in calls
     assert "up -d" not in calls and "stop worker" not in calls

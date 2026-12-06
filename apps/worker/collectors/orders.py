@@ -10,6 +10,18 @@ from apps.worker.collectors.types import CollectionWindow, PhaseStats
 from apps.worker.order_status import normalize_coupon_status, normalize_order_status
 from apps.worker.repositories import payload_fingerprint, upsert_order_coupon, upsert_raw_order
 
+ORDER_DOUYIN_ID_PATHS = (
+    "owner_douyin_uid", "sale_info.transfer_douyin_uid", "order_sale_info.transfer_douyin_uid",
+)
+
+
+def order_douyin_id_source(order: dict) -> tuple[str | None, str | None]:
+    for field in ORDER_DOUYIN_ID_PATHS:
+        value = get_path(order, field)
+        if value not in (None, ""):
+            return field, text(value)
+    return None, None
+
 
 def order_owner_account_source(order: dict) -> tuple[str | None, Any]:
     for field in ("owner_account_id", "sale_info.transfer_uid", "sale_info.account_id", "order_sale_info.transfer_uid"):
@@ -71,7 +83,7 @@ def collect_orders(
             paid_amount_cent=paid_amount,
             order_paid_amount_cent=paid_amount or 0,
             owner_account_id=text(order_owner_account_source(order)[1]),
-            owner_douyin_uid=text(first(order, "owner_douyin_uid", "sale_info.transfer_douyin_uid", "order_sale_info.transfer_douyin_uid")),
+            owner_douyin_uid=order_douyin_id_source(order)[1],
             owner_account_name=owner_account_name,
             sale_role=text(first(order, "sale_role", "sale_info.role", "order_sale_info.sale_role")),
             sale_channel=sale_channel_raw,

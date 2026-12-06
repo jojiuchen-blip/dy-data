@@ -118,6 +118,9 @@ MANAGEMENT_FEE = 2
 ACTIVE_FEE_RULE = 1
 MISSING_SKU_FEE_RULE_ISSUE = "dual_fee_missing_fee_rule"
 SKU_HAS_NO_EFFECTIVE_FEE_RULE = "sku_has_no_effective_fee_rule"
+SALE_BEFORE_START_ISSUE = "dual_fee_sale_before_formal_start"
+UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE = "dual_fee_unknown_or_out_of_scope_channel"
+KNOWN_NONCOMMISSION_CHANNELS = {"affiliate", "分销", "product_card", "商品卡"}
 ACTIVE_FEE_RESULT = 1
 SUPERSEDED_FEE_RESULT = 2
 SUCCESSFUL_REFUND = 2
@@ -3442,14 +3445,6 @@ def _materialize_dual_fee_direction(
         return _block_dual_fee(*args, **kwargs)
 
     direction_name = "promotion" if direction == PROMOTION_FEE else "management"
-    product = (
-        session.scalar(
-            select(DimSkuProductRule).where(DimSkuProductRule.sku_id == order.sku_id)
-        )
-        if order.sku_id
-        else None
-    )
-    product_owner_account_id = _first_text(product.owner_account_id) if product is not None else None
     if quote_only and accounting_month is not None:
         monthly_verify, unproven_verify = _monthly_verify_for_close(session, coupon.coupon_id, accounting_month)
         if unproven_verify is not None:
@@ -3489,6 +3484,40 @@ def _materialize_dual_fee_direction(
                     directions=(direction,), context=context,
                 )
                 return False
+
+    sale_business_date = _business_date(_first_datetime(order.pay_time, order.sale_time))
+    if sale_business_date is not None and sale_business_date < FORMAL_SETTLEMENT_START:
+        if quote_only:
+            raise NewFeeQuoteError("sale before formal settlement window")
+        reject_or_block(
+            session, calculation_run_id, coupon, order, SALE_BEFORE_START_ISSUE,
+            "订单在正式起算日前支付，两项费用均不参与分账。",
+            directions=(direction,), severity="info", context={
+                "direction": direction_name,
+                "reason_code": "payment_before_start",
+                "sale_business_date": sale_business_date.isoformat(),
+            },
+        )
+        return True
+    channel = _dual_sale_channel(order)
+    raw_channel = _normalized(order.sale_channel).replace("-", "_")
+    if channel not in {"live", "short_video"} and raw_channel in KNOWN_NONCOMMISSION_CHANNELS:
+        reject_or_block(
+            session, calculation_run_id, coupon, order, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
+            "已确认成交渠道不参与分账。",
+            directions=(direction,), severity="info", context={
+                "direction": direction_name,
+                "reason_code": "noncommission_channel",
+                "sale_channel": raw_channel,
+            },
+        )
+        return True
+
+    product = (
+        session.scalar(select(DimSkuProductRule).where(DimSkuProductRule.sku_id == order.sku_id))
+        if order.sku_id else None
+    )
+    product_owner_account_id = _first_text(product.owner_account_id) if product is not None else None
     non_commission_owner = _is_non_commission_owner_account(session, order.owner_account_name)
     if verify_month is not None and verify_month >= "2026-10":
         if non_commission_owner:
@@ -3503,7 +3532,7 @@ def _materialize_dual_fee_direction(
             return False
         explicit_scope = (resolve_settlement_scope_rule(
             session, business_month=verify_month,
-            owner_account_id=product_owner_account_id, channel=_dual_sale_channel(order),
+            owner_account_id=product_owner_account_id, channel=channel,
         ) if product_owner_account_id else None)
         if explicit_scope is not None and not explicit_scope.is_active:
             reject_or_block(
@@ -3512,7 +3541,7 @@ def _materialize_dual_fee_direction(
                 directions=(direction,), context={
                     "direction": direction_name, "business_month": verify_month,
                     "scope_state": "disabled", "owner_account_id": product_owner_account_id,
-                    "sale_channel": _dual_sale_channel(order),
+                    "sale_channel": channel,
                 },
             )
             return False
@@ -3617,7 +3646,7 @@ def _materialize_dual_fee_direction(
         return False
     sale_diagnostic = None
     qualification_version_id = None
-    monthend_rows = None
+    frozen_sale = None
     sale_account_match_json = None
     if quote_only and accounting_month is not None and verify_month != accounting_month:
         raise NewFeeQuoteError("correction quote does not match reviewed verification month")
@@ -3625,17 +3654,16 @@ def _materialize_dual_fee_direction(
         raise NewFeeQuoteError("quote does not freeze October-or-later account qualification")
     if verify_month is not None and verify_month >= "2026-10":
         from apps.worker.account_qualification import (
-            frozen_version, qualified_version, qualified_records, qualified_sale_match,
+            frozen_version, qualification_version, qualified_sale_match,
             AccountQualificationError,
         )
         try:
-            qualification = frozen_version(session, verify_month) if quote_only else qualified_version(
-                session, month=verify_month, order=order,
+            qualification = frozen_version(session, verify_month) if quote_only else qualification_version(
+                session, month=verify_month,
                 pinned_version_id=(current.account_qualification_version_id
                                    if current is not None and current.original_business_month == verify_month else None),
             )
             qualification_version_id = qualification.version_id
-            monthend_rows = qualified_records(session, version=qualification, order=order)
             frozen_sale = qualified_sale_match(
                 session, version=qualification, order=order,
                 pinned_context=(current.sale_account_match_json if current is not None else None),
@@ -3658,10 +3686,10 @@ def _materialize_dual_fee_direction(
                 },
             )
             return False
-    if monthend_rows is not None:
+    if frozen_sale is not None:
         sale_account = OwnerAccountMatch(
             account_id=frozen_sale.account_id, store_id=frozen_sale.store_id,
-            match_source="frozen_monthend_sales_name",
+            match_source="frozen_monthend_sales_id" if frozen_sale.verified_seller else "frozen_monthend_sales_name",
         )
         attribution_decision = None
     elif attribution_decision is not None:
@@ -3671,9 +3699,7 @@ def _materialize_dual_fee_direction(
             match_source="historical_sale_attribution",
         )
     else:
-        sale_diagnostic = _diagnose_dual_fee_sale_account(
-            session, order, ignore_proven_personal_aliases=monthend_rows is not None,
-        )
+        sale_diagnostic = _diagnose_dual_fee_sale_account(session, order)
         sale_account = (_exact_monthly_sale_match(session, order, sale_diagnostic)
                         if accounting_month is not None else sale_diagnostic.match)
     if sale_account is None:
@@ -3696,22 +3722,19 @@ def _materialize_dual_fee_direction(
         )
         return False
 
-    channel = _dual_sale_channel(order)
     if channel not in {"live", "short_video"}:
         reject_or_block(
             session,
             calculation_run_id,
             coupon,
             order,
-            "dual_fee_unknown_or_out_of_scope_channel",
+            UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
             "销售渠道不是已确认的直播或短视频，费用方向已阻断。",
             directions=(direction,),
             context={"direction": direction_name, "sale_channel": channel},
         )
         return False
 
-    sale_time = _first_datetime(order.sale_time, order.pay_time)
-    sale_business_date = _business_date(sale_time)
     if sale_business_date is None:
         reject_or_block(
             session,
@@ -3724,13 +3747,6 @@ def _materialize_dual_fee_direction(
             context={"direction": direction_name},
         )
         return False
-    if sale_business_date < FORMAL_SETTLEMENT_START:
-        if quote_only:
-            raise NewFeeQuoteError("sale before formal settlement window")
-        # Management also requires the corresponding sale to be in the formal window.
-        if current is not None:
-            _retire_unqualified_fee_result(session, current)
-        return True
     if verify is None or verify.verify_time is None:
         if current is not None:
             cancelled = _matching_verify_cancellation(session, current)
@@ -5091,7 +5107,8 @@ def _block_dual_fee(
             "dual_fee_non_commission_owner",
             "dual_fee_monthend_account_qualification",
             "dual_fee_missing_sale_store",
-            "dual_fee_unknown_or_out_of_scope_channel",
+            UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
+            SALE_BEFORE_START_ISSUE,
             "dual_fee_missing_business_time",
             "dual_fee_missing_verify_store",
             "dual_fee_missing_scope_rule",
