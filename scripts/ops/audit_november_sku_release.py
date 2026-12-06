@@ -589,7 +589,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
 
 def runtime_state(session, month: str) -> dict:
-    from apps.api.dy_api.models import ClueMaterializationWorkItem, JobAttempt, JobStageRun
+    from apps.api.dy_api.models import ClueMaterializationWorkItem, JobAttempt, JobImpactWatermark, JobStageRun
     from apps.worker.priority_scheduler import (
         _day_state, _live_heavy_job, _priority_rows_for_day, _resolve_daily_target_date,
         is_priority_cutoff_open, local_shanghai_now, priority_business_date,
@@ -665,18 +665,24 @@ def runtime_state(session, month: str) -> dict:
         )
         scopes = {}
         latest_completed_at = None
+        frozen_bound = None
         if incremental:
             work = ClueMaterializationWorkItem
             scope = config.get("clue_materialization_scope") or "clue_materialization"
-            for state, count, latest in session.execute(select(
+            watermark = session.get(JobImpactWatermark, scope)
+            query = select(
                 work.state, func.count(), func.max(work.completed_at),
-            ).where(work.scope == scope).group_by(work.state)):
+            ).where(work.scope == scope).group_by(work.state)
+            if watermark is not None:
+                frozen_bound = watermark.frozen_upper_bound_id
+                query = query.where(work.impact_id <= frozen_bound)
+            for state, count, latest in session.execute(query):
                 scopes[state] = count
                 if latest is not None:
                     latest_completed_at = latest.isoformat()
         active_materialization.append({
             "job_id": active.job_id, "incremental": incremental, "work_item_states": scopes,
-            "latest_completed_at": latest_completed_at,
+            "latest_completed_at": latest_completed_at, "frozen_upper_bound": frozen_bound,
         })
     lock_counts = {}
     lock_holders = {}
