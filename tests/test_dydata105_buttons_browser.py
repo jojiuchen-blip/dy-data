@@ -673,10 +673,20 @@ def test_dydata105_ranking_filters_drill_and_order_fee_direction_downloads(
         (f"B105-RANK-{index:03d}", f"合成排行店{index:03d}", 10000, 100)
         for index in range(60)
     ]
+    ranking_fixture = [*stores, ("store-1", "深圳临港认证服务店", 1606405, 128641)]
 
     def build_ranking(session, publication_id, cutoff):
         stats = finance.build_settlement(session, publication_id, cutoff)
-        session.execute(commission_monthly.rows.insert(), [
+        projection = commission_monthly.rows
+        # Earlier finance cases can protect store-1's August bill. This
+        # fixture controls the same month, stores and product for ranking.
+        removed = session.execute(projection.delete().where(
+            projection.c.publication_id == publication_id,
+            projection.c.month == "2026-08",
+            projection.c.product_type == "养车服务",
+            projection.c.store_id.in_([store_id for store_id, *_ in ranking_fixture]),
+        )).rowcount
+        session.execute(projection.insert(), [
             {
                 "publication_id": publication_id,
                 "month": "2026-08",
@@ -688,10 +698,10 @@ def test_dydata105_ranking_filters_drill_and_order_fee_direction_downloads(
                 "verified_commission_base_cent": base_amount,
                 "promotion_month_fee_cent": fee,
             }
-            for store_id, store_name, base_amount, fee in [
-                *stores, ("store-1", "深圳临港认证服务店", 1606405, 128641),
-            ]
+            for store_id, store_name, base_amount, fee in ranking_fixture
         ])
+        stats["monthly_commission_rows"] += len(ranking_fixture) - removed
+        stats["row_count"] += len(ranking_fixture) - removed
         return stats
 
     with factory() as session:
