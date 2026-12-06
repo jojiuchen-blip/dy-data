@@ -5,17 +5,17 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, runtime, candidate, same-month-precheck, account-export-status, release-tested-runtime]
+        options: [live, runtime, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: ${{ inputs.receipt == 'deployment-progress' && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt != 'release-tested-runtime'
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt != 'release-tested-runtime' && inputs.receipt != 'deployment-progress'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -385,3 +385,81 @@ jobs:
           -o ServerAliveCountMax=20 \
           "$TENCENT_SSH_USER@$TENCENT_HOST" \
           "sudo -n bash -s -- '$GITHUB_SHA' '$archive' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER' '$archive_hash'" < /tmp/tencent-deploy-bootstrap.sh
+
+  observe-release:
+    name: Read production deployment progress
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'deployment-progress'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    steps:
+    - name: Check current service cutover and publication warmup
+      run: |
+        set -euo pipefail
+        umask 077
+        install -m 700 -d ~/.ssh
+        printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
+        printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
+        unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+        clear="$(mktemp)"
+        recipient="$(mktemp)"
+        trap 'rm -f -- "$clear" "$recipient"' EXIT
+        cat > "$recipient" <<'CERTIFICATE'
+        -----BEGIN CERTIFICATE-----
+        MIID0DCCAjigAwIBAgIUKEjJVWBSdvd1EUu3fdtStWHy92gwDQYJKoZIhvcNAQEL
+        BQAwIjEgMB4GA1UEAwwXRFlEQVRBIHJlbGVhc2UgZXZpZGVuY2UwHhcNMjYxMjA2
+        MDU0NTUzWhcNMjYxMjA4MDU1MDUzWjAiMSAwHgYDVQQDDBdEWURBVEEgcmVsZWFz
+        ZSBldmlkZW5jZTCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAI+500lj
+        W+7raWrXnYRSas2vBp3nEGmQUyJCTg4dfPy2JISYEs0IWab7rLiWMK8u6fxQD3VY
+        5LZLGESZDoMkwKlSjm0XtYOxm4jdWpHTUNAaCJLPo7SGoo1jl6zw1WNxiDretrQf
+        lAcM2OWVigjJllweb3KmD0cYnliyTbjdfchT4AOWFHS27ZMeG5wSVeLAVnC4a/Vq
+        MjN0NG2mzOWG9k5ZY9HahEJwvV79HnOmPiuEaHRFbosL/gZsCk4lzh9zZXpdMQ+o
+        cwt2t9kU9bM6XjEJG9d8uuaNQhy/PUXquTCzp5Cmf1V1T2NAA04OEess7wMMbsSV
+        XRXLOm2zb0lBICw4TAeIy1dI4og2PfjZSCXGJbnzhoR7R0ockpXMZoBBCWZniyl/
+        PsEj30gqFdyORfxOH00NfpIIKzA1BhZY3lcEZUEgUssh0kfAMZNhH/LuXiICzkWu
+        ZfEAOcnUIHRoYFXRJS0Q8Y2Q8uoCXCnDFR+gCq9DGnHrhWaa+lTPksCwFQIDAQAB
+        MA0GCSqGSIb3DQEBCwUAA4IBgQBQwJqPbe8/LiCJrJTIfh3MvdjZ24gJiftdX3Vh
+        KFm7V60eYdfT4cRuav/G4G9X2NnT1Sp2QkMoMIMcXNbOI/OagXUiLrlfdqpzdHWP
+        S5I5dwUTgjYr+d3ZKzIP0WKtUdyMeW3wqlMMjRV5tjAJwnoXQh/mXeLawlmHRpnC
+        uafEIfhETXLf1phpfBsRXseWypxOyIYEn1d9oS2fVemWVBYhmuKBsRZa7BwZOQ9q
+        w4jNfTh3jZDCv/x1dOn+wegaEQLGsrL5DeH/hxiLTrjOPy2xb2agqqyjxprJnWyW
+        TAtreq8EddviWXcjwK3S8xxQvH4VW3ggkBxJGyKiuRmCrwUHjWuTY3ty/VxZDROs
+        4PCopEJChKjsdesTlBwll40LnCLZzkAFhnZInwe2P41HG2eNtQDSkSXexJAxSBry
+        9IslosEqkMha38pTqRuxpxqHBzarXT2X9TtNdzfHUGBIHJZriR9s/H1qSoy4BgKJ
+        JBBdAgjz10IBKHCB/Ui8SYZg0Po=
+        -----END CERTIFICATE-----
+        CERTIFICATE
+        observe_exit=0
+        ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -s' > "$clear" 2>&1 <<'REMOTE' || observe_exit=$?
+        set -euo pipefail
+        python3 - <<'PY'
+        import json
+        from pathlib import Path
+        data = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
+        print(json.dumps({"last_deployed_sha": data["sha"], "last_deployed_at": data["ts"]}))
+        PY
+        docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
+          --format '{{.Names}} {{.Label "com.docker.compose.service"}} {{.Status}}'
+        for task in $(docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
+                       --filter 'label=com.docker.compose.service=publication-worker' \
+                       --filter 'label=com.docker.compose.oneoff=True' --format '{{.ID}}'); do
+          docker logs --tail 15 "$task"
+        done
+        REMOTE
+        openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$clear" \
+          -out "$RUNNER_TEMP/november-receipt.der" "$recipient"
+        test "$observe_exit" = 0
+    - name: Upload encrypted receipt only
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dydata128-november-receipt
+        path: ${{ runner.temp }}/november-receipt.der
+        if-no-files-found: error
+        retention-days: 1
