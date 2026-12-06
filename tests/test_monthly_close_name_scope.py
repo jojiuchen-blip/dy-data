@@ -6,10 +6,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinVerifyRecord,
+    DataQualityIssue, DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
 )
 from apps.worker import account_qualification as qualification, month_close, settlement, settlement_rebuild
+from apps.worker.missing_fee_repair import NewFeeQuoteError
 from apps.worker.monthly_close_scope import (
     _exact_issue_stores, inspect_month_close_scope, monthly_fee_evidence_condition,
 )
@@ -91,6 +92,169 @@ def test_postgres_sku_exclusion_does_not_hold_the_store(postgres_engine, monkeyp
         test_sku_eligibility_keeps_other_coupons_in_both_store_bills(session, monkeypatch, "suspended")
 
 
+def test_postgres_renamed_sales_account_retains_verified_id_basis(postgres_engine):
+    from test_monthly_sale_identity import test_verified_order_id_recovers_renamed_seller_through_formal_fee_path
+
+    with Session(postgres_engine, autoflush=False) as session:
+        test_verified_order_id_recovers_renamed_seller_through_formal_fee_path(session)
+
+
+@pytest.mark.parametrize(("verify_status", "source_matches"), (("2", True), ("2", False), ("verified", True)))
+def test_cancellation_of_unbooked_coupon_requires_exact_same_month_source(
+    bootstrap_session, monkeypatch, verify_status, source_matches,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        verify = writer.get(RawDouyinVerifyRecord, "verify-middle")
+        verify.verify_status = verify_status
+        verify.verify_time = datetime(2026, 10, 22, 8, tzinfo=timezone.utc)
+        verify.cancel_time = datetime(2026, 10, 22, 9, tzinfo=timezone.utc)
+        verify.source_run_id = "official-verify-history"
+        verify.raw_payload = {
+            "coupon_id": verify.coupon_id, "verify_id": verify.verify_id,
+            "verify_time": int(verify.verify_time.timestamp()), "poi_id": verify.poi_id,
+            "cancel_time": int(verify.cancel_time.timestamp()) if source_matches else None,
+        }
+    if verify_status == "verified":
+        with factory(autoflush=False) as reader:
+            coupon = reader.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == "middle"))
+            order = reader.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+            with pytest.raises(NewFeeQuoteError, match="unbooked same-month cancellation"):
+                settlement._materialize_dual_fee_direction(
+                    reader, order=order, coupon=coupon, direction=settlement.PROMOTION_FEE,
+                    calculation_run_id="preview-void", current=None, quote_only=True, accounting_month=MONTH,
+                )
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        if source_matches:
+            assert scope.is_complete
+            assert {store: values[2:] for store, values in _bills(reader).items()} == {
+                "store-sale": (3000, 0), "store-verify": (0, 2000),
+            }
+            assert {issue.issue_type for issue in issues} == {"dual_fee_unbooked_same_month_cancellation"}
+            assert {issue.severity for issue in issues} == {"info"}
+        else:
+            assert not scope.is_complete
+            assert {issue.issue_type for issue in issues} == {"dual_fee_cancelled_verify_basis_unproven"}
+
+
+def _record_earlier_cancellation(db_session):
+    verified_at = datetime(2026, 10, 1, 8, tzinfo=timezone.utc)
+    cancelled_at = datetime(2026, 10, 2, 8, tzinfo=timezone.utc)
+    upsert_verify_record(
+        db_session, "earlier-cancellation", coupon_id="middle", verify_status="2",
+        verify_time=verified_at, cancel_time=cancelled_at, sku_id="sku-dual", poi_id="poi-verify",
+        source_run_id="official-verify-history",
+        raw_payload={"verify_id": "earlier-cancellation", "coupon_id": "middle",
+                     "verify_time": int(verified_at.timestamp()), "cancel_time": int(cancelled_at.timestamp())},
+    )
+    db_session.flush()
+
+
+def test_unbooked_cancellation_before_a_new_valid_verification_does_not_hold_the_new_event(db_session):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+    order.owner_account_name = "Seller Still Unmatched"
+    order.raw_payload = {"owner_account_name": order.owner_account_name, "receipt_amount": 10001}
+    _record_earlier_cancellation(db_session)
+
+    settlement.rebuild_dual_fee_results(db_session, calculation_run_id="after-reverification",
+                                        coupon_ids=("middle",), accounting_month=MONTH)
+
+    issues = list(db_session.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+    assert {issue.issue_type for issue in issues} == {
+        "dual_fee_monthend_account_qualification", "dual_fee_unbooked_same_month_cancellation",
+    }
+    assert all(issue.severity == "info" for issue in issues
+               if issue.issue_type == "dual_fee_unbooked_same_month_cancellation")
+    assert {issue.raw_context_json["retained_verify_id"] for issue in issues
+            if issue.issue_type == "dual_fee_unbooked_same_month_cancellation"} == {"verify-middle"}
+    assert db_session.scalar(select(SettlementFeeResult.fee_result_id).where(SettlementFeeResult.coupon_id == "middle")) is None
+
+
+def test_earlier_unbooked_cancellation_preserves_fees_anchored_to_reverification(db_session):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+    coupon = db_session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == "middle"))
+    retained = db_session.get(RawDouyinVerifyRecord, "verify-middle")
+    _record_earlier_cancellation(db_session)
+    assert settlement._materialize_dual_fee_direction(
+        db_session, order=order, coupon=coupon, direction=settlement.MANAGEMENT_FEE,
+        calculation_run_id="management-later-verify", current=None, accounting_month=MONTH, monthly_verify=retained,
+    )
+
+    assert settlement._materialize_direction_verify_cancellation(
+        db_session, coupon=coupon, calculation_run_id="check-old-void", direction=settlement.PROMOTION_FEE,
+        accounting_month=MONTH,
+    ) == 0
+    issue = db_session.scalar(select(DataQualityIssue).where(DataQualityIssue.source_run_id == "check-old-void"))
+    assert issue.issue_type == settlement.SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE
+    assert issue.raw_context_json["retained_verify_id"] == retained.verify_id
+    fee = db_session.scalar(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle"))
+    assert settlement._same_qualifying_verification(fee, retained)
+
+
+@pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))
+def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
+    bootstrap_session, monkeypatch, exclusion,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.owner_account_name = None
+        order.raw_payload = {"receipt_amount": 10001}
+        if exclusion == "payment_before_start":
+            order.pay_time = datetime(2026, 7, 31, 15, 59, 59, tzinfo=timezone.utc)
+            order.sale_time = datetime(2026, 7, 31, 16, tzinfo=timezone.utc)
+        else:
+            order.sale_channel = "AFFILIATE"
+            order.sale_channel_normalized = "other"
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        assert (scope.is_complete, scope.blocked_store_ids, scope.unscoped_issue_count) == (True, [], 0)
+        assert {store: values[2:] for store, values in _bills(reader).items()} == {
+            "store-sale": (3000, 0), "store-verify": (0, 2000),
+        }
+        assert reader.scalar(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle")) is None
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        assert {issue.severity for issue in issues} == {"info"}
+        assert {issue.raw_context_json["reason_code"] for issue in issues} == {exclusion}
+
+
+@pytest.mark.parametrize("unverified_channel", (None, "unrecognized_source_value"))
+def test_unproven_sale_channel_still_holds_the_affected_store_fees(
+    bootstrap_session, monkeypatch, unverified_channel,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.sale_channel = unverified_channel
+        order.sale_channel_normalized = "other" if unverified_channel else "unknown"
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        assert (scope.is_complete, scope.blocked_store_ids, scope.unscoped_issue_count) == (
+            False, ["store-sale", "store-verify"], 0,
+        )
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        assert {issue.severity for issue in issues} == {"error"}
+        assert {issue.issue_type for issue in issues} == {"dual_fee_unknown_or_out_of_scope_channel"}
+
+
 def test_ambiguous_accounts_with_proven_store_impact_do_not_block_other_stores(bootstrap_session, monkeypatch):
     monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
     records = [binding(), binding(account="other-account", douyin="other-dy", poi="other-poi", nickname="Other Sales"),
@@ -170,6 +334,30 @@ def test_relevant_raw_sale_name_change_invalidates_queued_input(db_session):
     first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
     order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
     order.raw_payload = {**order.raw_payload, "owner_account_name": "Changed original sales name"}
+    db_session.flush()
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
+
+
+def test_only_related_order_pairs_change_the_monthly_input(db_session):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    revisions = month_close.published_days_revisions(db_session, MONTH)
+    first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
+    unrelated = RawDouyinOrder(
+        order_id="standalone-pair-proof", owner_account_id="unrelated-uid",
+        owner_douyin_uid="observed-handle", pay_time=datetime(2026, 10, 9, tzinfo=timezone.utc),
+        source_run_id="paired-proof",
+        raw_payload={"order_sale_info": {"transfer_uid": "unrelated-uid", "transfer_douyin_uid": "observed-handle"}},
+    )
+    db_session.add(unrelated)
+    db_session.flush()
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) == first
+
+    owner = db_session.scalar(select(RawDouyinOrder.owner_account_id).where(RawDouyinOrder.order_id == "order-middle"))
+    unrelated.owner_account_id = owner
+    unrelated.raw_payload = {
+        "order_sale_info": {"transfer_uid": owner, "transfer_douyin_uid": "observed-handle"},
+    }
     db_session.flush()
     assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
 

@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -27,10 +27,16 @@ from apps.api.dy_api.models import (
     DimStorePoiMapping,
 )
 from apps.worker.collectors.normalizers import get_path, text as source_text
+from apps.worker.sale_identity import (
+    DAILY_ROSTER_SOURCE, VERIFIED_ID_PATHS, SaleIdentityError, VerifiedSeller,
+    daily_roster_seller, order_seller, paired_order_seller, same_order_clue_seller, uses_reviewed_craftsman_identity,
+)
 
 POLICY_VERSION = "settlement-monthend-cn-v2"
 FIRST_MONTH = "2026-10"
 SALE_ACCOUNT_MATCH_POLICY = "settlement-monthend-sale-name-v1"
+SALE_IDENTITY_MATCH_POLICY = "settlement-monthend-sale-id-v1"
+SELLER_ABSENT_FROM_FROZEN_MONTH = "account_id_absent_from_frozen_month"
 SALE_NAME_PATHS = (
     "owner_account_name", "sale_info.transfer_nickName", "sale_info.transfer_nickname",
     "order_sale_info.transfer_nickName", "order_sale_info.transfer_nickname",
@@ -46,9 +52,13 @@ ELIGIBLE_TYPES = {"子机构门店号", "子机构区域号"}
 class AccountQualificationError(RuntimeError):
     """Missing, partial or unprovable month-end evidence."""
 
-    def __init__(self, reason: str, *, candidate_store_ids: frozenset[str] | None = None):
+    def __init__(
+        self, reason: str, *, candidate_store_ids: frozenset[str] | None = None,
+        verified_seller: VerifiedSeller | None = None,
+    ):
         super().__init__(reason)
         self.candidate_store_ids = candidate_store_ids
+        self.verified_seller = verified_seller
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,7 @@ class FrozenSaleMatch:
     store_evidence: dict | None = None
     name_match_source: str | None = None
     matched_roster_names: tuple[str, ...] = ()
+    verified_seller: VerifiedSeller | None = None
 
     def as_context(self) -> dict:
         context = {
@@ -82,7 +93,24 @@ class FrozenSaleMatch:
         if self.name_match_source is not None:
             context["name_match_source"] = self.name_match_source
             context["matched_roster_names"] = list(self.matched_roster_names)
+        if self.verified_seller is not None:
+            context["policy"] = SALE_IDENTITY_MATCH_POLICY
+            context["seller_source_ids"] = list(self.verified_seller.source_ids)
+            context["seller_source_sha256"] = digest((
+                self.verified_seller.douyin_id, self.verified_seller.source_field, self.verified_seller.source_ids,
+            ))
         return context
+
+
+def sale_identity_evidence_condition(evidence):
+    """Recognize both preserved name proofs and independently verified IDs."""
+    policy = evidence["policy"].as_string()
+    source_field = evidence["source_field"].as_string()
+    return or_(
+        and_(policy == SALE_ACCOUNT_MATCH_POLICY, source_field.in_(SALE_NAME_PATHS)),
+        and_(policy == SALE_IDENTITY_MATCH_POLICY, source_field.in_(VERIFIED_ID_PATHS),
+             func.length(evidence["seller_source_sha256"].as_string()) == 64),
+    )
 
 
 @dataclass(frozen=True)
@@ -287,6 +315,7 @@ def freeze_month(session: Session, month: str, *, now: datetime | None = None) -
         return existing
     observations = list(session.scalars(select(Observation).where(
         Observation.started_at >= day_start, Observation.started_at < cutoff,
+        Observation.source_type != DAILY_ROSTER_SOURCE,
     ).order_by(Observation.started_at.desc(), Observation.observation_id.desc())))
     if not observations:
         raise AccountQualificationError("monthend_observation_missing")
@@ -327,14 +356,19 @@ def frozen_version(session: Session, month: str) -> Version:
     return version
 
 
-def qualified_version(session: Session, *, month: str, order, pinned_version_id: str | None = None) -> Version:
+def qualification_version(session: Session, *, month: str, pinned_version_id: str | None = None) -> Version:
     try:
         version = frozen_version(session, month)
     except AccountQualificationError:
         version = freeze_month(session, month)
     if pinned_version_id is not None and version.version_id != pinned_version_id:
         raise AccountQualificationError("qualification_version_conflict")
-    qualified_records(session, version=version, order=order)
+    return version
+
+
+def qualified_version(session: Session, *, month: str, order, pinned_version_id: str | None = None) -> Version:
+    version = qualification_version(session, month=month, pinned_version_id=pinned_version_id)
+    _qualified_sale_source(session, version=version, order=order)
     return version
 
 
@@ -364,11 +398,7 @@ def _roster_names(row: dict) -> set[str]:
     return values
 
 
-def _frozen_name_candidates(
-    session: Session, *, version: Version, order, allow_conflicting_names: bool = False,
-) -> list[dict]:
-    """Read exact-name candidates without granting eligibility or attribution."""
-    _, name = order_sale_name(order)
+def _frozen_roster_index(session: Session, version: Version):
     cache = session.info.setdefault("account_qualification_name_indexes", {})
     if version.content_sha256 not in cache:
         snapshot = session.get(Snapshot, version.content_sha256)
@@ -376,9 +406,12 @@ def _frozen_name_candidates(
             raise AccountQualificationError("qualification_source_digest_mismatch")
         names = {}
         identities = {}
+        handles = {}
         conflicting_names = set()
         for row in snapshot.records_json:
             identities.setdefault((row.get("account_id"), row.get("douyin_id")), {})[digest(row)] = row
+            if row.get("douyin_id"):
+                handles.setdefault(row["douyin_id"], []).append(row)
             source_names = _roster_names(row)
             if len(source_names) > 1:
                 conflicting_names.update(source_names)
@@ -387,8 +420,17 @@ def _frozen_name_candidates(
         cache[version.content_sha256] = (
             {key: list(rows.values()) for key, rows in names.items()}, conflicting_names,
             {key: list(rows.values()) for key, rows in identities.items()},
+            handles,
         )
-    names, conflicting_names, identities = cache[version.content_sha256]
+    return cache[version.content_sha256]
+
+
+def _frozen_name_candidates(
+    session: Session, *, version: Version, order, allow_conflicting_names: bool = False,
+) -> list[dict]:
+    """Read exact-name candidates without granting eligibility or attribution."""
+    _, name = order_sale_name(order)
+    names, conflicting_names, identities, _ = _frozen_roster_index(session, version)
     if name in conflicting_names and not allow_conflicting_names:
         raise AccountQualificationError("qualification_roster_name_source_conflict")
     candidate_rows = {digest(row): row for row in names.get(name, [])}
@@ -420,6 +462,93 @@ def qualified_records(session: Session, *, version: Version, order) -> list[dict
     if len(accounts) != 1:
         raise AccountQualificationError("qualification_name_multiple_accounts")
     return _qualified_merchant_records(candidates)
+
+
+def _qualified_sale_source(
+    session: Session, *, version: Version, order,
+) -> tuple[list[dict], str, str, VerifiedSeller | None]:
+    craftsman_handle = None
+    try:
+        cutoff = getattr(version, "cutoff_at", None)
+        # A declared craftsman uses the existing independent binding review.
+        # The order fields alone do not serve as that review's two sources.
+        raw_seller = order_seller(order)
+        is_craftsman = uses_reviewed_craftsman_identity(order)
+        craftsman_handle = raw_seller.douyin_id if is_craftsman and raw_seller else None
+        seller = None if is_craftsman else raw_seller
+        if not is_craftsman and seller is None and cutoff is not None:
+            seller = paired_order_seller(session, order, cutoff_at=cutoff)
+        if seller is None:
+            source_field, name = order_sale_name(order)
+            if cutoff is not None and not is_craftsman:
+                try:
+                    seller = daily_roster_seller(session, order, sale_name=name, cutoff_at=utc(cutoff))
+                except SaleIdentityError as exc:
+                    if str(exc) != "qualification_identity_ambiguous":
+                        raise
+                    try:
+                        seller = same_order_clue_seller(session, order, sale_name=name, cutoff_at=cutoff)
+                    except SaleIdentityError as clue_error:
+                        ids = (exc.douyin_ids | clue_error.douyin_ids
+                               if exc.douyin_ids and clue_error.douyin_ids else ())
+                        raise SaleIdentityError(str(clue_error), douyin_ids=ids) from clue_error
+                    if seller is None:
+                        raise
+            if seller is None:
+                try:
+                    rows = qualified_records(session, version=version, order=order)
+                except AccountQualificationError as exc:
+                    if cutoff is None or str(exc) not in {
+                        "qualification_sale_name_unmatched", "qualification_name_multiple_accounts",
+                    }:
+                        raise
+                    seller = same_order_clue_seller(session, order, sale_name=name, cutoff_at=cutoff)
+                    if seller is None:
+                        raise
+                else:
+                    if craftsman_handle and craftsman_handle != rows[0]["douyin_id"]:
+                        raise SaleIdentityError("qualification_identity_source_conflict",
+                                                douyin_ids=(craftsman_handle, rows[0]["douyin_id"]))
+                    return rows, source_field, name, None
+        if craftsman_handle and craftsman_handle != seller.douyin_id:
+            raise SaleIdentityError("qualification_identity_source_conflict",
+                                    douyin_ids=(craftsman_handle, seller.douyin_id))
+    except SaleIdentityError as exc:
+        raise _sale_identity_scope_error(session, version=version, error=exc,
+                                         additional_id=craftsman_handle) from exc
+
+    handles = _frozen_roster_index(session, version)[3]
+    candidates = handles.get(seller.douyin_id, ())
+    if not candidates:
+        try:
+            qualified_records(session, version=version, order=order)
+        except AccountQualificationError as exc:
+            if str(exc) in {
+                "qualification_sale_name_unmatched", "qualification_sale_name_source_missing",
+                "account_not_qualified_in_frozen_month",
+            }:
+                raise AccountQualificationError(
+                    SELLER_ABSENT_FROM_FROZEN_MONTH, verified_seller=seller,
+                ) from exc
+            raise AccountQualificationError("qualification_identity_source_conflict") from exc
+        raise AccountQualificationError("qualification_identity_source_conflict")
+    accounts = {row["account_id"] for row in candidates if row.get("account_id")
+                and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"}
+    if len(accounts) > 1:
+        raise _sale_identity_scope_error(session, version=version, error=SaleIdentityError(
+            "qualification_identity_ambiguous", douyin_ids=(seller.douyin_id,),
+        ))
+    if not accounts:
+        raise AccountQualificationError("account_not_qualified_in_frozen_month")
+    try:
+        rows = _qualified_merchant_records([row for row in candidates if row["account_id"] in accounts])
+    except AccountQualificationError as exc:
+        raise AccountQualificationError("qualification_identity_source_conflict") from exc
+    try:
+        _, name = order_sale_name(order)
+    except AccountQualificationError:
+        name = rows[0].get("douyin_nickname") or seller.douyin_id
+    return rows, seller.source_field, name, seller
 
 
 def _qualified_merchant_records(candidates: list[dict]) -> list[dict]:
@@ -489,10 +618,41 @@ def _candidate_store_ids(session: Session, candidates: list[dict], *, evidence=N
     return frozenset(stores)
 
 
+def _sale_identity_scope_error(
+    session: Session, *, version: Version, error: SaleIdentityError, additional_id: str | None = None,
+) -> AccountQualificationError:
+    """Keep an identity conflict local only when every possible store is proven."""
+    if not error.douyin_ids or None in error.douyin_ids:
+        return AccountQualificationError(str(error))
+    handles = _frozen_roster_index(session, version)[3]
+    candidates = []
+    douyin_ids = error.douyin_ids | ({additional_id} if additional_id else set())
+    for handle in douyin_ids:
+        eligible = [row for row in handles.get(handle, ()) if row.get("account_id")
+                    and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"]
+        if not eligible:
+            return AccountQualificationError(str(error))
+        candidates.extend(eligible)
+    try:
+        stores = _candidate_store_ids(session, candidates, evidence=_store_evidence(session, version))
+    except AccountQualificationError as exc:
+        stores = exc.candidate_store_ids
+    return AccountQualificationError(str(error), candidate_store_ids=stores)
+
+
 def frozen_sale_candidate_stores(session: Session, *, version: Version, order) -> frozenset[str] | None:
     """Bound exception impact to all proven candidate stores without granting fees."""
     try:
-        candidates = _frozen_name_candidates(session, version=version, order=order, allow_conflicting_names=True)
+        try:
+            candidates, _, _, _ = _qualified_sale_source(session, version=version, order=order)
+        except AccountQualificationError as exc:
+            if str(exc) not in {
+                "qualification_name_multiple_accounts", "qualification_name_account_missing",
+                "qualification_roster_name_source_conflict", "qualification_name_record_conflict",
+                "qualification_alias_sale_time_missing",
+            }:
+                raise
+            candidates = _frozen_name_candidates(session, version=version, order=order, allow_conflicting_names=True)
         return _candidate_store_ids(session, candidates, evidence=_store_evidence(session, version))
     except AccountQualificationError as exc:
         return exc.candidate_store_ids
@@ -502,14 +662,14 @@ def qualified_sale_match(
     session: Session, *, version: Version, order, pinned_context: dict | None = None,
 ) -> FrozenSaleMatch:
     """Resolve the frozen account's explicit store/POI without live nickname lookup."""
-    source_field, name = order_sale_name(order)
-    candidates = qualified_records(session, version=version, order=order)
+    candidates, source_field, name, seller = _qualified_sale_source(session, version=version, order=order)
     evidence = _store_evidence(session, version)
     evidence_context = evidence.as_context() if evidence is not None else None
     roster_names = tuple(sorted({roster_name for row in candidates for roster_name in _roster_names(row)}))
-    name_match_source = "frozen_historical_alias" if name not in roster_names else None
+    name_match_source = "frozen_historical_alias" if seller is None and name not in roster_names else None
     poi_ids = tuple(sorted({source_text(row.get("poi_id")) for row in candidates if row.get("poi_id")}))
     if (pinned_context
+            and seller is None
             and evidence is None
             and pinned_context.get("policy") == SALE_ACCOUNT_MATCH_POLICY
             and pinned_context.get("qualification_version_id") == version.version_id
@@ -535,4 +695,5 @@ def qualified_sale_match(
         qualification_version_id=version.version_id, content_sha256=version.content_sha256,
         store_evidence=evidence_context, name_match_source=name_match_source,
         matched_roster_names=roster_names if name_match_source is not None else (),
+        verified_seller=seller,
     )

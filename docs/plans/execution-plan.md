@@ -1,8 +1,14 @@
+# 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-06）
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-125.md)、[任务看板](delivery-plans/task-kanban-dydata-125.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-125-T1.2-sale-identity.md)。
+
+S4 / T1.2 进行中。SKU 排除已上线，成交起算线与已知渠道的前置排除通过定向回归。继续验证销售身份证据、冻结归属和发布。[DYDATA-125](https://linear.app/keith-lim/issue/DYDATA-125)
+
 # 当前执行 DYDATA-128 SKU 分账资格修复（2026-12-04）
 
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-128.md)、[任务看板](delivery-plans/task-kanban-dydata-128.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-128-T1.1-sku-exclusion.md)。
 
-S4 / T1.1 进行中。验证按核销日排除无生效费率的券并保留同店符合条件的费用。需求和业务验收见 [DYDATA-128](https://linear.app/keith-lim/issue/DYDATA-128/未启用或无生效费率的-sku-跳过分账并解除门店暂缓)。
+S4 / T1.1 已部署，业务验收中。核销日无生效费率的券退出分账，同店合格券继续核算。[生产补丁验证](../verification/20261206-dydata-128-sku-release.md) · [DYDATA-128](https://linear.app/keith-lim/issue/DYDATA-128)
 
 # 当前执行 DYDATA-104 十一月单月出账（2026-12-01）
 

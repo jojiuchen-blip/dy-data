@@ -29,8 +29,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select, text, union
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import Text, and_, any_, bindparam, func, or_, select, text, union
+from sqlalchemy.dialects.postgresql import ARRAY, insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -43,20 +43,25 @@ from apps.api.dy_api.models import (
     SettlementFeeResult,
     SettlementFeeResultCurrent,
     SettlementStatement, SettlementMonthClose,
-    AccountQualificationSnapshot, AccountQualificationVersion,
+    AccountQualificationObservation, AccountQualificationSnapshot, AccountQualificationVersion,
     DimAwemeAccount, DimNonCommissionOwnerAccount, DimSkuProductRule,
     DimStore, DimStorePoiMapping, DouyinRefundEvent, HistoricalSaleAttributionDecision,
-    RawAwemeBinding, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    RawAwemeBinding, RawDouyinClue, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementScopeRule, SkuFeeRule,
 )
 from apps.worker.historical_sale_attribution import month_decision_digest
 from apps.worker.account_qualification import (
-    FIRST_MONTH, ROSTER_NAME_FIELDS, SALE_ACCOUNT_MATCH_POLICY, SALE_NAME_PATHS,
+    FIRST_MONTH, ROSTER_NAME_FIELDS, SALE_IDENTITY_MATCH_POLICY, SALE_NAME_PATHS,
     AccountQualificationError, freeze_month, frozen_version,
     month_bounds, _store_evidence,
 )
+from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS, ORDER_SALE_ROLE_PATHS
 from apps.worker.priority_scheduler import _day_state, _priority_rows_for_day
 from apps.worker.repositories import upsert_data_quality_issue
+from apps.worker.sale_identity import (
+    DAILY_ROSTER_SOURCE, TRANSFER_UID_PATHS,
+    daily_roster_id, daily_roster_names, paired_order_scope, shanghai_day,
+)
 from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerprint_value
 from apps.worker.settlement_rebuild import (
     SETTLEMENT_REBUILD_JOB_NAME,
@@ -77,6 +82,7 @@ LOCKED_STATEMENT_STATUS = 4
 MONTH_CLOSE_ENABLED = True
 MONTH_CLOSE_DISCOVERY_SECONDS = 15 * 60
 MONTH_CLOSE_PREPARE_SECONDS = 60
+SELLER_PAIRING_OWNER_BATCH_SIZE = 64
 # Separate from qualification/evidence and daily writer admission locks.
 _MONTH_CLOSE_DISCOVERY_LOCK = 7462180073
 _DiscoveryPhase = Literal["synchronous", "prepare", "snapshot"]
@@ -328,6 +334,14 @@ def _calculation_inputs_digest(
     store_evidence = _store_evidence(session, version)
     _, end = month_bounds(business_month)
     start = datetime.fromisoformat(f"{business_month}-01").replace(tzinfo=SHANGHAI).astimezone(timezone.utc)
+    postgres = session.get_bind().dialect.name == "postgresql"
+
+    def in_ids(column, values):
+        keys = sorted(values)
+        if postgres:
+            return column == any_(bindparam(None, value=keys, type_=ARRAY(Text())))
+        return column.in_(keys)
+
     # Historical fee keys are source addresses only. Keep them after a current
     # pointer retires, so calculation output cannot shrink its own input scope.
     historical_coupons = select(SettlementFeeResult.coupon_id).where(
@@ -342,11 +356,14 @@ def _calculation_inputs_digest(
         )).subquery("month_close_candidates")
     else:
         candidates = union(historical_coupons, current_verifies).subquery("month_close_candidates")
-    month_coupons = select(candidates.c.coupon_id)
-    order_scope = union(select(RawDouyinOrderCoupon.order_id).where(RawDouyinOrderCoupon.coupon_id.in_(month_coupons)),
-                   select(SettlementFeeResult.order_id).where(
-                       SettlementFeeResult.original_business_month == business_month)).subquery("month_close_orders")
-    orders = select(order_scope.c.order_id)
+    # Read the addresses once in the calculation snapshot. Inlining the full
+    # cohort union into every cursor makes PostgreSQL repeatedly plan joins
+    # against all historical verification and impact rows.
+    month_coupons = set(session.scalars(select(candidates.c.coupon_id).where(candidates.c.coupon_id.is_not(None))))
+    order_sources = [
+        select(RawDouyinOrderCoupon.order_id).where(in_ids(RawDouyinOrderCoupon.coupon_id, month_coupons)),
+        select(SettlementFeeResult.order_id).where(SettlementFeeResult.original_business_month == business_month),
+    ]
     if monthly:
         from apps.worker.monthly_fee_corrections import approved_month_correction_condition
 
@@ -359,13 +376,67 @@ def _calculation_inputs_digest(
             DouyinRefundEvent.occurred_at < end,
             refund_start,
         )
-        orders = select(union(orders, refund_orders).subquery().c.order_id)
-    all_coupons = union(month_coupons, select(RawDouyinOrderCoupon.coupon_id).where(RawDouyinOrderCoupon.order_id.in_(orders)))
-    skus = union(select(RawDouyinOrder.sku_id).where(RawDouyinOrder.order_id.in_(orders)),
-                 select(RawDouyinVerifyRecord.sku_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons)))
-    owners = select(RawDouyinOrder.owner_account_id).where(RawDouyinOrder.order_id.in_(orders))
-    names = select(RawDouyinOrder.owner_account_name).where(RawDouyinOrder.order_id.in_(orders))
-    relevant_names = {name.strip() for name in session.scalars(names.distinct()) if name}
+        order_sources.append(refund_orders)
+    order_scope = union(*order_sources).subquery("month_close_orders")
+    orders = set(session.scalars(select(order_scope.c.order_id).where(order_scope.c.order_id.is_not(None))))
+    all_coupons = month_coupons.union(session.scalars(select(RawDouyinOrderCoupon.coupon_id).where(
+        in_ids(RawDouyinOrderCoupon.order_id, orders), RawDouyinOrderCoupon.coupon_id.is_not(None),
+    )))
+    order_scope_condition = in_ids(RawDouyinOrder.order_id, orders)
+    verify_scope_condition = in_ids(RawDouyinVerifyRecord.coupon_id, all_coupons)
+    skus, owners, names, relevant_handles, sale_dates = set(), set(), set(), set(), set()
+    for sku_id, owner, name, handle, paid_at in session.execute(select(
+        RawDouyinOrder.sku_id, RawDouyinOrder.owner_account_id, RawDouyinOrder.owner_account_name,
+        RawDouyinOrder.owner_douyin_uid, func.coalesce(RawDouyinOrder.pay_time, RawDouyinOrder.sale_time),
+    ).where(order_scope_condition).execution_options(yield_per=500)):
+        if sku_id is not None:
+            skus.add(sku_id)
+        if owner is not None:
+            owners.add(owner)
+        if name is not None:
+            names.add(name)
+        if handle:
+            relevant_handles.add(handle.strip())
+        if paid_at is not None:
+            sale_dates.add(shanghai_day(paid_at))
+    verify_ids, verify_pois = set(), set()
+    for verify_id, poi_id, sku_id in session.execute(select(
+        RawDouyinVerifyRecord.verify_id, RawDouyinVerifyRecord.poi_id, RawDouyinVerifyRecord.sku_id,
+    ).where(verify_scope_condition).execution_options(yield_per=500)):
+        verify_ids.add(verify_id)
+        if poi_id is not None:
+            verify_pois.add(poi_id)
+        if sku_id is not None:
+            skus.add(sku_id)
+    relevant_names = {name.strip() for name in names if name}
+    clue = RawDouyinClue
+    clue_handle = clue.raw_payload["author_douyin_id"].as_string()
+    clue_scope = and_(in_ids(clue.order_id, orders), in_ids(clue.author_nickname, names),
+                      clue.create_time_detail < end, clue.source_run_id.is_not(None),
+                      clue.source_file.is_(None), clue_handle.is_not(None))
+    relevant_handles.update(value.strip() for value in session.scalars(select(clue_handle).where(clue_scope).distinct())
+                            if isinstance(value, str) and value)
+    # Fetch the cohort's owners once. Small predicates let the pairing reads
+    # use the owner index, including when projecting the original JSON fields.
+    pairing_owner_ids = sorted(owner for owner in owners if owner)
+    pairing_scopes = [
+        and_(RawDouyinOrder.owner_account_id.in_(pairing_owner_ids[offset:offset + SELLER_PAIRING_OWNER_BATCH_SIZE]),
+             paired_order_scope(end))
+        for offset in range(0, len(pairing_owner_ids), SELLER_PAIRING_OWNER_BATCH_SIZE)
+    ]
+    for pairing_scope in pairing_scopes:
+        relevant_handles.update(session.scalars(select(RawDouyinOrder.owner_douyin_uid).where(pairing_scope).distinct()))
+    observation = AccountQualificationObservation
+    daily_rosters = list(session.scalars(select(observation).where(
+        observation.observation_id.in_(sorted(daily_roster_id(day) for day in sale_dates)),
+        observation.source_type == DAILY_ROSTER_SOURCE, observation.state == "success",
+        observation.complete.is_(True), observation.ended_at < end,
+        observation.content_sha256.is_not(None),
+    ).order_by(observation.observation_id)))
+    for roster in daily_rosters:
+        observed_names = daily_roster_names(session, roster.content_sha256)
+        relevant_handles.update(handle for name in relevant_names & observed_names.keys()
+                                for handle in observed_names[name] if handle)
     snapshot = session.get(AccountQualificationSnapshot, version.content_sha256)
     if snapshot is None:
         raise AccountQualificationError("qualification_snapshot_missing")
@@ -377,7 +448,8 @@ def _calculation_inputs_digest(
         record_names = {str(payload[key]).strip() for key in ROSTER_NAME_FIELDS if payload.get(key)}
         if record.get("douyin_nickname"):
             record_names.add(str(record["douyin_nickname"]).strip())
-        if record_names & relevant_names or (record.get("account_id"), record.get("douyin_id")) in alias_identities:
+        if (record_names & relevant_names or record.get("douyin_id") in relevant_handles
+                or (record.get("account_id"), record.get("douyin_id")) in alias_identities):
             if record.get("poi_id"):
                 frozen_pois.add(str(record["poi_id"]).strip())
             if store_evidence is not None:
@@ -385,31 +457,20 @@ def _calculation_inputs_digest(
                 frozen_stores.update(store_evidence.poi_store_ids(record.get("poi_id")))
             elif record.get("store_id"):
                 frozen_stores.add(str(record["store_id"]).strip())
-    bindings = or_(RawAwemeBinding.account_id.in_(owners), RawAwemeBinding.douyin_nickname.in_(names))
-    accounts = union(owners, select(RawAwemeBinding.account_id).where(bindings))
-    pois = union(select(RawDouyinVerifyRecord.poi_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons)),
-                 select(RawAwemeBinding.poi_id).where(bindings))
-    stores = union(select(DimAwemeAccount.store_id).where(DimAwemeAccount.account_id.in_(accounts)),
-                   select(RawAwemeBinding.account_id).where(bindings),
-                   select(DimStorePoiMapping.store_id).where(or_(
-                       DimStorePoiMapping.poi_id.in_(pois), DimStorePoiMapping.poi_id.in_(frozen_pois))),
-                   select(HistoricalSaleAttributionDecision.store_id).where(HistoricalSaleAttributionDecision.business_month == business_month))
     digest = hashlib.sha256(json.dumps({"protocol": MONTHLY_CLOSE_POLICY if monthly else CALCULATION_INPUT_PROTOCOL,
-        "sale_account_match_policy": SALE_ACCOUNT_MATCH_POLICY,
+        "sale_account_match_policy": SALE_IDENTITY_MATCH_POLICY,
         "month": business_month,
         "days": revisions, "qualification": [version.version_id, version.content_sha256],
         "decisions": month_decision_digest(session, business_month)}, sort_keys=True).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
+    if daily_rosters:
+        digest.update(json.dumps([(row.observation_id, row.content_sha256) for row in daily_rosters],
+                                 separators=(",", ":")).encode())
     exclusions = load_reviewed_coupon_exclusions(session, business_month)
     if exclusions:
         approval_digests = sorted({approval.approval_sha256 for approval in exclusions.values()})
         digest.update(json.dumps({"personal_coupon_exclusions": approval_digests}, separators=(",", ":")).encode())
-    approved_role_paths = (
-        (("order_sale_info", "sale_role"),)
-        if any(approval.non_subaccount_handle_sha256 for approval in exclusions.values()) else ()
-    )
-
     def feed(model, condition, fields, paths=(), extra=()):
         # JSON paths retain type/presence (missing != null != zero), while
         # excluding unrelated large payloads and collector processing times.
@@ -419,7 +480,7 @@ def _calculation_inputs_digest(
             expression = model.raw_payload
             for key in path:
                 expression = expression[key]
-            kind = (func.jsonb_typeof(expression) if session.get_bind().dialect.name == "postgresql"
+            kind = (func.jsonb_typeof(expression) if postgres
                     else func.json_type(model.raw_payload, "$." + ".".join(json.dumps(key, ensure_ascii=False) for key in path)))
             columns.extend((expression, kind))
         digest.update(model.__tablename__.encode())
@@ -433,45 +494,65 @@ def _calculation_inputs_digest(
         finally:
             rows.close()
 
-    feed(RawDouyinOrder, RawDouyinOrder.order_id.in_(orders),
+    feed(RawDouyinOrder, order_scope_condition,
          ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_normalized"),
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
-          *(tuple(path.split(".")) for path in SALE_NAME_PATHS), *approved_role_paths))
-    feed(RawDouyinOrderCoupon, RawDouyinOrderCoupon.order_id.in_(orders),
+          *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS))))
+    feed(RawDouyinOrderCoupon, in_ids(RawDouyinOrderCoupon.order_id, orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
-    feed(RawDouyinVerifyRecord, RawDouyinVerifyRecord.coupon_id.in_(all_coupons),
-         ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"))
-    feed(DouyinRefundEvent, DouyinRefundEvent.order_id.in_(orders),
+    feed(RawDouyinVerifyRecord, verify_scope_condition,
+         ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"),
+         tuple((key,) for key in ("verify_id", "id", "coupon_id", "certificate_id", "code", "verify_time", "cancel_time")),
+         extra=(func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",))
+    feed(clue, clue_scope, ("clue_row_key", "order_id", "author_nickname", "create_time_detail"),
+         (("order_id",), ("author_nickname",), ("author_douyin_id",)))
+    pairing_fields = tuple(tuple(path.split(".")) for path in ("owner_account_id", "sale_info.account_id",
+                                                                 *TRANSFER_UID_PATHS, *ORDER_DOUYIN_ID_PATHS))
+    for pairing_scope in pairing_scopes:
+        feed(RawDouyinOrder, pairing_scope, ("order_id", "owner_account_id", "owner_douyin_uid"), pairing_fields)
+    feed(DouyinRefundEvent, in_ids(DouyinRefundEvent.order_id, orders),
          ("refund_event_id", "order_id", "coupon_id", "refund_type", "refund_status", "refund_amount_cent", "occurred_at"),
          extra=(func.coalesce(DouyinRefundEvent.successful_observed_at, DouyinRefundEvent.created_at),))
-    feed(DimSkuProductRule, DimSkuProductRule.sku_id.in_(skus),
+    sku_scope = in_ids(DimSkuProductRule.sku_id, skus)
+    feed(DimSkuProductRule, sku_scope,
          ("sku_id", "product_scope", "product_type", "owner_account_id", "owner_account_name", "is_active_product", "product_status_normalized", "sync_status"))
-    feed(SkuFeeRule, SkuFeeRule.sku_id.in_(skus) & (SkuFeeRule.effective_date <= end.date()),
+    feed(SkuFeeRule, in_ids(SkuFeeRule.sku_id, skus) & (SkuFeeRule.effective_date <= end.date()),
          ("rule_version", "sku_id", "promotion_service_fee_rate", "management_service_fee_rate", "effective_date", "effective_at", "rule_status"))
-    feed(SettlementScopeRule, SettlementScopeRule.owner_account_id.in_(select(DimSkuProductRule.owner_account_id).where(DimSkuProductRule.sku_id.in_(skus))) & (SettlementScopeRule.effective_month <= business_month),
+    feed(SettlementScopeRule, SettlementScopeRule.owner_account_id.in_(
+         select(DimSkuProductRule.owner_account_id).where(sku_scope)) & (SettlementScopeRule.effective_month <= business_month),
          ("scope_rule_version", "effective_month", "owner_account_id", "sale_channel_normalized", "is_active"))
+    mapping_pois, effective_stores = set(verify_pois), set(frozen_stores)
     if store_evidence is None:
-        feed(DimAwemeAccount, DimAwemeAccount.account_id.in_(accounts),
+        bindings = or_(in_ids(RawAwemeBinding.account_id, owners), in_ids(RawAwemeBinding.douyin_nickname, names))
+        binding_owners, binding_pois = set(), set()
+        for account_id, poi_id in session.execute(select(RawAwemeBinding.account_id, RawAwemeBinding.poi_id)
+                                                  .where(bindings).distinct()):
+            if account_id is not None:
+                binding_owners.add(account_id)
+            if poi_id is not None:
+                binding_pois.add(poi_id)
+        account_scope = in_ids(DimAwemeAccount.account_id, owners | binding_owners)
+        feed(DimAwemeAccount, account_scope,
              ("account_id", "store_id", "binding_status", "valid_from", "valid_to"))
         feed(RawAwemeBinding, bindings,
              ("binding_key", "account_id", "douyin_id", "douyin_nickname", "poi_id", "binding_status"),
              tuple((key,) for key in ("账号类型", "account_type", "craftsman_uid", "account_id_for_settlement", "bind_status", "bind_start_time", "bind_end_time", "poi_id")))
-    effective_pois = (select(RawDouyinVerifyRecord.poi_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons))
-                      if store_evidence is not None else pois)
-    mapping_scope = DimStorePoiMapping.poi_id.in_(effective_pois)
-    if store_evidence is None:
-        mapping_scope = or_(mapping_scope, DimStorePoiMapping.poi_id.in_(frozen_pois))
+        mapping_pois.update(binding_pois | frozen_pois)
+        effective_stores.update(binding_owners)
+        effective_stores.update(store for store in session.scalars(select(DimAwemeAccount.store_id)
+                                                                  .where(account_scope).distinct()) if store is not None)
+        effective_stores.update(session.scalars(select(HistoricalSaleAttributionDecision.store_id).where(
+            HistoricalSaleAttributionDecision.business_month == business_month,
+        ).distinct()))
+    mapping_scope = in_ids(DimStorePoiMapping.poi_id, mapping_pois)
     feed(DimStorePoiMapping, mapping_scope, ("poi_id", "store_id"))
-    effective_stores = (select(DimStorePoiMapping.store_id).where(mapping_scope)
-                        if store_evidence is not None else stores)
-    feed(DimStore, or_(DimStore.store_id.in_(effective_stores), DimStore.store_id.in_(frozen_stores)),
-         ("store_id", "is_active"))
+    effective_stores.update(session.scalars(select(DimStorePoiMapping.store_id).where(mapping_scope).distinct()))
+    feed(DimStore, in_ids(DimStore.store_id, effective_stores), ("store_id", "is_active"))
     # The policy normalizes Unicode, whitespace and dash aliases. Evaluate
     # only distinct related names, then query their exact configuration keys.
-    normalized_names = sorted({normalize_owner_account_name(name) for name in session.scalars(
-        names.distinct().execution_options(yield_per=500)) if name})
+    normalized_names = sorted({normalize_owner_account_name(name) for name in names if name})
     for offset in range(0, len(normalized_names), 500):
         feed(DimNonCommissionOwnerAccount,
              DimNonCommissionOwnerAccount.normalized_owner_account_name.in_(normalized_names[offset:offset + 500]),
@@ -483,8 +564,7 @@ def _calculation_inputs_digest(
             if prior is not None:
                 digest.update(json.dumps([prior.source_input_sha256, prior.is_complete,
                     prior.blocked_store_ids, prior.unscoped_issue_count], separators=(",", ":")).encode())
-        feed(JobImpact, (JobImpact.entity_type == "verify") & JobImpact.entity_key.in_(
-            select(RawDouyinVerifyRecord.verify_id).where(RawDouyinVerifyRecord.coupon_id.in_(all_coupons))),
+        feed(JobImpact, (JobImpact.entity_type == "verify") & in_ids(JobImpact.entity_key, verify_ids),
             ("id", "entity_key", "old_values_json", "new_values_json"))
         feed(SettlementFeeAdjustment, (SettlementFeeAdjustment.adjustment_posting_month == business_month)
              & approved_month_correction_condition(SettlementFeeAdjustment.adjustment_id),
@@ -495,7 +575,7 @@ def _calculation_inputs_digest(
         # for the prior close. Include changes to that basis, but no new
         # November results or postings written by this calculation.
         prior_fees = and_(SettlementFeeResult.original_business_month < business_month,
-                          SettlementFeeResult.coupon_id.in_(all_coupons))
+                          in_ids(SettlementFeeResult.coupon_id, all_coupons))
         prior_fee_ids = select(SettlementFeeResult.fee_result_id).where(prior_fees)
         has_pointer = select(SettlementFeeResultCurrent.fee_result_id).where(
             SettlementFeeResultCurrent.fee_result_id == SettlementFeeResult.fee_result_id,
