@@ -678,13 +678,11 @@ def test_dydata105_ranking_filters_drill_and_order_fee_direction_downloads(
     def build_ranking(session, publication_id, cutoff):
         stats = finance.build_settlement(session, publication_id, cutoff)
         projection = commission_monthly.rows
-        # Earlier finance cases can protect store-1's August bill. This
-        # fixture controls the same month, stores and product for ranking.
+        # Earlier finance cases can protect August bills. The ranking test
+        # supplies the full August projection and retains the other months.
         removed = session.execute(projection.delete().where(
             projection.c.publication_id == publication_id,
             projection.c.month == "2026-08",
-            projection.c.product_type == "养车服务",
-            projection.c.store_id.in_([store_id for store_id, *_ in ranking_fixture]),
         )).rowcount
         session.execute(projection.insert(), [
             {

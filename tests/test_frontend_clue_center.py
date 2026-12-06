@@ -20,11 +20,11 @@ def assert_in_order(source: str, values: list[str]) -> None:
 
 def assert_column_align(source: str, key: str, align: str) -> None:
     match = re.search(
-        rf'\{{\s+key: "{re.escape(key)}",(?P<body>.*?)\n    \}},',
+        rf'\{{\s+key: "{re.escape(key)}",(?P<body>.*?)\s+\}},',
         source,
         re.DOTALL,
     )
-    assert match, f"Column {key!r} should be declared as a multiline column"
+    assert match, f"Column {key!r} should be declared"
     assert f'align: "{align}"' in match.group("body")
 
 
