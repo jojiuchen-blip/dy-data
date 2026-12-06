@@ -47,20 +47,19 @@ def _stored_trial_basis(qualification_version_id):
     name/qualification/store basis, with all pending diagnostics kept visible.
     """
     from ..models import AccountQualificationVersion, SettlementFeeResult
-    from apps.worker.account_qualification import SALE_ACCOUNT_MATCH_POLICY, SALE_NAME_PATHS
+    from apps.worker.account_qualification import sale_identity_evidence_condition
 
     evidence = SettlementFeeResult.sale_account_match_json
     version_sha = select(AccountQualificationVersion.content_sha256).where(
         AccountQualificationVersion.version_id == qualification_version_id).scalar_subquery()
     return and_(SettlementFeeResult.result_status.in_((1, 2)),
         SettlementFeeResult.account_qualification_version_id == qualification_version_id,
-        evidence["policy"].as_string() == SALE_ACCOUNT_MATCH_POLICY,
+        sale_identity_evidence_condition(evidence),
         evidence["qualification_version_id"].as_string() == qualification_version_id,
         evidence["content_sha256"].as_string() == version_sha,
         func.coalesce(evidence["account_name"].as_string(), "") != "",
         func.coalesce(evidence["account_id"].as_string(), "") != "",
         func.coalesce(evidence["douyin_id"].as_string(), "") != "",
-        evidence["source_field"].as_string().in_(SALE_NAME_PATHS),
         SettlementFeeResult.sale_store_id.is_not(None),
         evidence["store_id"].as_string() == SettlementFeeResult.sale_store_id)
 

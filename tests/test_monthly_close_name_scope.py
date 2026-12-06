@@ -91,6 +91,67 @@ def test_postgres_sku_exclusion_does_not_hold_the_store(postgres_engine, monkeyp
         test_sku_eligibility_keeps_other_coupons_in_both_store_bills(session, monkeypatch, "suspended")
 
 
+def test_postgres_renamed_sales_account_retains_verified_id_basis(postgres_engine):
+    from test_monthly_sale_identity import test_verified_order_id_recovers_renamed_seller_through_formal_fee_path
+
+    with Session(postgres_engine, autoflush=False) as session:
+        test_verified_order_id_recovers_renamed_seller_through_formal_fee_path(session)
+
+
+@pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))
+def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
+    bootstrap_session, monkeypatch, exclusion,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.owner_account_name = None
+        order.raw_payload = {"receipt_amount": 10001}
+        if exclusion == "payment_before_start":
+            order.pay_time = datetime(2026, 7, 31, 15, 59, 59, tzinfo=timezone.utc)
+            order.sale_time = datetime(2026, 7, 31, 16, tzinfo=timezone.utc)
+        else:
+            order.sale_channel = "AFFILIATE"
+            order.sale_channel_normalized = "other"
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        assert (scope.is_complete, scope.blocked_store_ids, scope.unscoped_issue_count) == (True, [], 0)
+        assert {store: values[2:] for store, values in _bills(reader).items()} == {
+            "store-sale": (3000, 0), "store-verify": (0, 2000),
+        }
+        assert reader.scalar(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle")) is None
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        assert {issue.severity for issue in issues} == {"info"}
+        assert {issue.raw_context_json["reason_code"] for issue in issues} == {exclusion}
+
+
+@pytest.mark.parametrize("unverified_channel", (None, "unrecognized_source_value"))
+def test_unproven_sale_channel_still_holds_the_affected_store_fees(
+    bootstrap_session, monkeypatch, unverified_channel,
+):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.sale_channel = unverified_channel
+        order.sale_channel_normalized = "other" if unverified_channel else "unknown"
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        assert (scope.is_complete, scope.blocked_store_ids, scope.unscoped_issue_count) == (
+            False, ["store-sale", "store-verify"], 0,
+        )
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        assert {issue.severity for issue in issues} == {"error"}
+        assert {issue.issue_type for issue in issues} == {"dual_fee_unknown_or_out_of_scope_channel"}
+
+
 def test_ambiguous_accounts_with_proven_store_impact_do_not_block_other_stores(bootstrap_session, monkeypatch):
     monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
     records = [binding(), binding(account="other-account", douyin="other-dy", poi="other-poi", nickname="Other Sales"),

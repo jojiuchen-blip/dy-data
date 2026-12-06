@@ -14,6 +14,7 @@ BACKUP_PG_RESTORE_BIN="${BACKUP_PG_RESTORE_BIN:-}"
 BACKUP_MIN_FREE_BYTES="${BACKUP_MIN_FREE_BYTES:-10737418240}"
 BACKUP_MIN_FREE_PERCENT="${BACKUP_MIN_FREE_PERCENT:-15}"
 BACKUP_SIZE_SAFETY_PERCENT="${BACKUP_SIZE_SAFETY_PERCENT:-150}"
+PUBLICATION_WARM_TIMEOUT_SECONDS="${PUBLICATION_WARM_TIMEOUT_SECONDS:-600}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 SKIP_GIT_SYNC="${SKIP_GIT_SYNC:-false}"
 DEPLOY_PRUNE_BUILD_CACHE_AFTER_BUILD="${DEPLOY_PRUNE_BUILD_CACHE_AFTER_BUILD-false}"
@@ -471,7 +472,7 @@ warm_dashboard_publications() {
   local module
   local container_name
   local warm_stamp
-  local warm_timeout="${PUBLICATION_WARM_TIMEOUT_SECONDS:-240}"
+  local warm_timeout="$PUBLICATION_WARM_TIMEOUT_SECONDS"
   case "$warm_timeout" in
     ''|*[!0-9]*) log "invalid publication warm timeout"; return 1 ;;
   esac
@@ -655,7 +656,7 @@ log "starting independent publication worker before API replacement"
 publication_worker_replaced=true
 compose up -d --no-deps --force-recreate publication-worker
 wait_for_healthy_service publication-worker
-if ! timeout --signal=TERM --kill-after=15s "${PUBLICATION_WARM_TIMEOUT_SECONDS:-240}" \
+if ! timeout --signal=TERM --kill-after=15s "$PUBLICATION_WARM_TIMEOUT_SECONDS" \
   sudo APT_MIRROR="$APT_MIRROR" DY_WEB_BASE_URL="$DY_WEB_BASE_URL" \
   docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" \
   exec -T publication-worker python -m apps.worker.dashboard_publications --check-ready; then
