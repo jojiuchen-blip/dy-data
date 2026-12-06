@@ -356,7 +356,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         ref: ${{ env.RELEASE_SHA }}
-        fetch-depth: 3
+        fetch-depth: 5
         persist-credentials: false
     - name: Verify completed CI for the exact release source
       env:
