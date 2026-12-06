@@ -2,6 +2,7 @@
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
+from hashlib import sha256
 import json
 import signal
 import sys
@@ -152,6 +153,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     )
     account_findings = Counter()
     cancellation_findings = Counter()
+    cancellation_workbook_keys = set()
     for (coupon_id, direction), reason in remaining.items():
         context = remaining_evidence[coupon_id, direction]
         if "dual_fee_monthend_account_qualification" in reason:
@@ -183,6 +185,15 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         cancellation_findings["no_fee_history_and_timely_same_month_cancellation"] += bool(
             same_month and not history and raw_cancel_time
             and settlement._as_utc(raw_cancel_time) == settlement._as_utc(verify.cancel_time))
+        if same_month and not history and verify.poi_id:
+            coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
+            order = settlement._raw_order_for_coupon(session, coupon) if coupon is not None else None
+            if order is not None:
+                at = settlement._as_utc(verify.verify_time).astimezone(settlement.SHANGHAI)
+                cancelled_at = settlement._as_utc(verify.cancel_time).astimezone(settlement.SHANGHAI)
+                key = (order.order_id, verify.poi_id, at.strftime("%Y-%m-%d %H:%M:%S"),
+                       cancelled_at.strftime("%Y-%m-%d %H:%M:%S"))
+                cancellation_workbook_keys.add(sha256("\x1f".join(key).encode()).hexdigest())
 
     bills = list(session.scalars(select(SettlementStatement).where(
         SettlementStatement.statement_month == month,
@@ -347,6 +358,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "unlocated_reasons": dict(unlocated_reasons),
         "unlocated_account_reasons": dict(account_findings),
         "unlocated_cancellation_evidence": dict(cancellation_findings),
+        "cancellation_workbook_keys": sorted(cancellation_workbook_keys),
         "candidate_sale_qualification": dict(candidate_reasons),
         "candidate_input_digest": candidate_digest,
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
