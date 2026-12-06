@@ -82,44 +82,32 @@ def install_store_finance_routes(page) -> None:
         ),
     )
     def fulfill_ranking(route) -> None:
-        assert parse_qs(urlparse(route.request.url).query)["publication_id"] == ["visual-settlement"]
-        is_cumulative = "periodType=CUMULATIVE" in route.request.url
+        query = parse_qs(urlparse(route.request.url).query)
+        assert query["publication_id"] == ["visual-settlement"]
+        assert "periodType" not in query
+        metrics = {
+            "salesCommissionBaseCent": 12800,
+            "verifiedCommissionBaseCent": 12400,
+            "promotionMonthFeeCent": 1024,
+        }
         route.fulfill(
             status=200,
             content_type="application/json",
             body=api_payload({
-                "periodType": "CUMULATIVE" if is_cumulative else "MONTHLY",
-                "periodKey": "2026-08",
-                "productScope": "all",
-                "productType": "all",
+                "periodKey": query["periodKey"][0],
+                "productType": query["productType"][0],
+                "rankingBasis": query["rankingBasis"][0],
+                "dataStatus": "READY",
                 "scopeMode": "AUTHORIZED",
-                "totals": {
-                    "salesOrderCount": 1,
-                    "salesAmountCent": 12800,
-                    "verifiedOrderCount": 1,
-                    "verifiedAmountCent": 12800,
-                    "promotionNetFeeCent": 4096 if is_cumulative else 1024,
-                    "managementNetFeeCent": 2048 if is_cumulative else 512,
-                    "netSettlementReferenceCent": 2048 if is_cumulative else 512,
-                    "salesOrderCountCumulative": 1,
-                    "salesAmountCumulativeCent": 12800,
-                    "verifiedOrderCountCumulative": 1,
-                    "verifiedAmountCumulativeCent": 12800,
-                    "promotionMonthFeeCent": 1024,
-                    "promotionCumulativeFeeCent": 4096,
-                    "managementMonthFeeCent": 512,
-                    "managementCumulativeFeeCent": 2048,
-                    "netSettlementReferenceMonthCent": 512,
-                    "netSettlementReferenceCumulativeCent": 2048,
-                },
-                "list": [],
-                "total": 0,
+                "totals": metrics,
+                "list": [{"rank": 1, "storeId": "store_001", "storeName": "上海浦东体验中心", **metrics}],
+                "total": 1,
                 "page": 1,
                 "pageSize": 20,
             }, publication_module="settlement"),
         )
 
-    page.route("**/api/v1/dashboard/store-ranking?*", fulfill_ranking)
+    page.route("**/api/v1/dashboard/store-ranking/commission?*", fulfill_ranking)
     page.route(
         "**/api/v1/dashboard/publications/settlement/filters*",
         lambda route: route.fulfill(
@@ -597,14 +585,17 @@ def test_store_summary_metrics_stay_compact_in_one_row(
         install_store_finance_routes(page)
         page.goto(f"{vite_real_api_base_url}{path}", wait_until="domcontentloaded")
         cards = page.locator(".store-summary-metrics .metric-card")
-        expected_card_count = 4 if name == "ranking-metrics" else 6
+        expected_card_count = 3 if name == "ranking-metrics" else 6
         expect(cards).to_have_count(expected_card_count, timeout=10000)
         expect(page.locator(".store-summary-metrics").get_by_text("当期推广服务费", exact=True)).to_have_count(1, timeout=10000)
-        expect(page.locator(".store-summary-metrics").get_by_text("累计推广服务费", exact=True)).to_have_count(1, timeout=10000)
         if name == "ranking-metrics":
+            expect(page.locator(".store-summary-metrics").get_by_text("累计推广服务费", exact=True)).to_have_count(0)
+            expect(page.locator(".store-summary-metrics").get_by_text("分佣销售基数", exact=True)).to_have_count(1)
+            expect(page.locator(".store-summary-metrics").get_by_text("分佣核销基数", exact=True)).to_have_count(1)
             expect(page.locator(".store-summary-metrics").get_by_text("当期管理服务费", exact=True)).to_have_count(0, timeout=10000)
             expect(page.locator(".store-summary-metrics").get_by_text("累计管理服务费", exact=True)).to_have_count(0, timeout=10000)
         else:
+            expect(page.locator(".store-summary-metrics").get_by_text("累计推广服务费", exact=True)).to_have_count(1)
             expect(page.locator(".store-summary-metrics").get_by_text("当期管理服务费", exact=True)).to_have_count(1, timeout=10000)
             expect(page.locator(".store-summary-metrics").get_by_text("累计管理服务费", exact=True)).to_have_count(1, timeout=10000)
         assert page.locator(".store-summary-metrics").get_by_text(

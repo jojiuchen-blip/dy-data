@@ -1,198 +1,220 @@
-import { initialStatementMonth } from "../utils/statementMonth";
-import { replaceBusinessFiltersInUrl } from "../utils/businessFilters";
 import { useEffect, useState } from "react";
-import {
-  fetchSettlementFilterMeta,
-  fetchSettlementStoreRanking,
-} from "../api/client";
+import { fetchCommissionRanking, fetchSettlementFilterMeta } from "../api/client";
 import { DataTable, type Column } from "../components/DataTable";
 import { FilterBar, FilterField } from "../components/Filters";
 import { FieldInput, SelectField } from "../components/FormControls";
 import { MetricCard } from "../components/MetricCard";
 import { ResourceNotice, ResourcePanel } from "../components/ResourceState";
 import { TablePagination } from "../components/TablePagination";
+import { MetricStrip, PageHeader, SectionCard } from "../components/layout";
 import { usePublishedView } from "../hooks/usePublishedView";
 import type {
-  SettlementStoreRankingRow,
-  RankingSortBy,
-  StoreFinanceRankingBasis,
+  CommissionRankingBasis,
+  CommissionRankingRow,
+  SettlementFilterMetaData,
 } from "../types/dashboard";
-import { formatCurrency, formatInteger } from "../utils/format";
-import { apiErrorText, isPublicationPeriodNotReady, PUBLICATION_PERIOD_NOT_READY_TEXT } from "../utils/apiErrors";
+import { apiErrorText, isPublicationPeriodNotReady } from "../utils/apiErrors";
+import { replaceBusinessFiltersInUrl } from "../utils/businessFilters";
+import { formatCurrency } from "../utils/format";
+import { initialStatementMonth } from "../utils/statementMonth";
 
 interface StoreRankingPageProps {
   searchParams: URLSearchParams;
 }
 
 const PAGE_SIZE = 20;
-const displayMetricCurrency = (value: number | null | undefined) =>
-  value === null ? "暂不可用" : value === undefined ? "暂无数据" : formatCurrency(value);
-const displayMetricCount = (value: number | null | undefined, unit: string) =>
-  value === null ? "暂不可用" : value === undefined ? "暂无数据" : `${formatInteger(value)} ${unit}`;
+const SEARCH_MAX_LENGTH = 255;
+const DEFAULT_RANKING_BASIS = "PROMOTION_FEE_MONTH";
+const PERIOD_UNAVAILABLE = "本账期分佣数据尚未准备完成，可切换账期查看。";
+const PARTIAL_RESULTS = "本账期数据尚未齐全，当前显示可用结果。";
+const METRICS = [
+  { key: "salesCommissionBaseCent", value: "SALES_BASE_MONTH", label: "分佣销售基数", period: "按支付月" },
+  { key: "verifiedCommissionBaseCent", value: "VERIFIED_BASE_MONTH", label: "分佣核销基数", period: "按核销月" },
+  { key: "promotionMonthFeeCent", value: "PROMOTION_FEE_MONTH", label: "当期推广服务费", period: "按核销账期" },
+] as const;
 
-const RANKING_BASIS_OPTIONS: Array<{ value: StoreFinanceRankingBasis; label: string }> = [
-  { value: "SALES_AMOUNT_CUMULATIVE", label: "销售金额（累计）" },
-  { value: "VERIFIED_AMOUNT_CUMULATIVE", label: "核销金额（累计）" },
-  { value: "PROMOTION_FEE_MONTH", label: "当期推广服务费" },
-  { value: "PROMOTION_FEE_CUMULATIVE", label: "累计推广服务费" },
+function displayAmount(value: number | undefined): string {
+  return value == null ? "—" : formatCurrency(value);
+}
+
+const columns: Column<CommissionRankingRow>[] = [
+  { key: "rank", title: "排名", align: "center", sticky: true, render: (row) => <span className="rank-badge">{row.rank}</span> },
+  { key: "store", title: "门店", align: "left", minWidth: 180, render: (row) => row.storeName },
+  ...METRICS.map<Column<CommissionRankingRow>>(({ key, label }) => ({
+    key,
+    title: label,
+    align: "right",
+    numeric: true,
+    minWidth: 130,
+    render: (row) => displayAmount(row[key]),
+  })),
 ];
 
-function rankingSortByForBasis(basis: StoreFinanceRankingBasis): RankingSortBy {
-  if (basis === "SALES_AMOUNT_CUMULATIVE") return "SALES_AMOUNT";
-  if (basis === "VERIFIED_AMOUNT_CUMULATIVE") return "VERIFIED_AMOUNT";
-  return "PROMOTION_FEE";
+function initialRankingBasis(searchParams: URLSearchParams): CommissionRankingBasis {
+  switch (searchParams.get("rankingBasis") ?? searchParams.get("sortBy")) {
+    case "SALES_BASE_MONTH":
+    case "SALES_AMOUNT_CUMULATIVE":
+    case "SALES_AMOUNT":
+    case "salesAmountCent":
+      return "SALES_BASE_MONTH";
+    case "VERIFIED_BASE_MONTH":
+    case "VERIFIED_AMOUNT_CUMULATIVE":
+    case "VERIFIED_AMOUNT":
+    case "verifiedAmountCent":
+      return "VERIFIED_BASE_MONTH";
+    default:
+      return DEFAULT_RANKING_BASIS;
+  }
+}
+
+function selectedProductType(productType: string, meta?: SettlementFilterMetaData): string {
+  const allowedTypes = meta?.commissionRankingProductTypes;
+  if (productType && (!meta || productType === "all" || allowedTypes?.includes(productType))) {
+    return productType;
+  }
+
+  const defaultType = meta?.defaultProductType;
+  return defaultType && allowedTypes?.includes(defaultType) ? defaultType : "all";
+}
+
+function productLabel(value: string): string {
+  return value === "all" ? "全部商品" : value;
 }
 
 export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
   const [periodKey, setPeriodKey] = useState(() => initialStatementMonth(searchParams));
   const [productType, setProductType] = useState(searchParams.get("productType") ?? searchParams.get("product_type") ?? "");
-  const [query, setQuery] = useState(searchParams.get("q") ?? "");
+  const [query, setQuery] = useState(() => Array.from(searchParams.get("q") ?? "").slice(0, SEARCH_MAX_LENGTH).join(""));
   const [page, setPage] = useState(1);
-  const [rankingBasis, setRankingBasis] = useState<StoreFinanceRankingBasis>(() => {
-    const requested = searchParams.get("rankingBasis");
-    // A legacy cumulative view must start from this month's default basis.
-    return searchParams.get("periodType") !== "CUMULATIVE" &&
-      RANKING_BASIS_OPTIONS.some((option) => option.value === requested)
-      ? requested as StoreFinanceRankingBasis : "PROMOTION_FEE_MONTH";
-  });
+  const [rankingBasis, setRankingBasis] = useState(() => initialRankingBasis(searchParams));
 
-  // Old bookmarks cannot restore cumulative request state. This page has no
-  // persisted filter cache; keep the URL canonical for copied links as well.
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    const legacyCumulative = url.searchParams.get("periodType") === "CUMULATIVE";
-    const fixed: Record<string, string> = { periodType: "MONTHLY" };
-    if (legacyCumulative) Object.assign(fixed, { rankingBasis: "PROMOTION_FEE_MONTH", sortBy: "PROMOTION_FEE", sortOrder: "DESC" });
-    let changed = false;
-    Object.entries(fixed).forEach(([key, value]) => {
-      if (url.searchParams.has(key) && url.searchParams.get(key) !== value) {
-        url.searchParams.set(key, value);
-        changed = true;
-      }
-    });
-    if (changed) window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-  }, [searchParams]);
+  const searchQuery = query.trim();
 
   const rankingResource = usePublishedView(
-    (id) => fetchSettlementFilterMeta("settlement", id, true),
-    async (filters, publication_id) => {
-      const readRanking = (basis: StoreFinanceRankingBasis) => fetchSettlementStoreRanking({
-        publication_id,
-        periodType: "MONTHLY",
-        periodKey,
-        productType: productType || filters.defaultProductType || "all",
-        q: query || undefined,
-        sortBy: rankingSortByForBasis(basis),
-        sortOrder: "DESC",
-        rankingBasis: basis,
-        includeCalculated: true,
-        page,
-        pageSize: PAGE_SIZE,
-      });
-      try {
-        return await readRanking(rankingBasis);
-      } catch (error) {
-        if (rankingBasis === "PROMOTION_FEE_MONTH" || !isPublicationPeriodNotReady(error)
-          || !filters.calculatedPromotionMonths?.includes(periodKey)) throw error;
-        const monthly = await readRanking("PROMOTION_FEE_MONTH");
-        if (monthly.data.feeSource !== "CALCULATED") throw error;
-        return monthly;
-      }
-    },
-    [periodKey, productType, query, rankingBasis, page],
+    (id) => fetchSettlementFilterMeta("settlement", id, { includeCommissionRanking: true }),
+    (filters, publication_id) => fetchCommissionRanking({
+      publication_id,
+      periodKey,
+      productType: selectedProductType(productType, filters),
+      q: searchQuery || undefined,
+      rankingBasis,
+      page,
+      pageSize: PAGE_SIZE,
+    }),
+    [periodKey, productType, searchQuery, rankingBasis, page],
   );
-  const metaResource = { ...rankingResource, data: rankingResource.filters };
-  const meta = metaResource.data?.data;
-  const activePeriodKey = periodKey;
-  const activeProductType = productType || meta?.defaultProductType || "all";
-  useEffect(() => replaceBusinessFiltersInUrl({ periodKey, month: undefined, productType: productType || undefined, product_type: undefined }), [periodKey, productType]);
-  const ranking = rankingResource.data?.data;
-  const metaError = metaResource.rawError ? apiErrorText(metaResource.rawError, "筛选条件暂不可用，请稍后重试。") : metaResource.error;
-  const rankingError = rankingResource.rawError ? apiErrorText(rankingResource.rawError, "榜单暂不可用，请稍后重试。", { 403: "当前账号没有查看该榜单的权限。", 422: "榜单筛选条件不合法，请重新选择。" }) : rankingResource.error;
-  const rows = ranking?.list ?? [];
-  const totals = ranking?.totals;
-  const availability = ranking?.periodAvailability;
-  const periodReadiness = meta?.periodReadiness?.months[activePeriodKey];
-  const monthlyClose = periodReadiness?.monthlyClose ?? availability?.monthlyClose;
-  const periodBlocked = isPublicationPeriodNotReady(rankingResource.rawError);
-  const showsCalculatedFees = ranking?.feeSource === "CALCULATED";
-  const unavailableAmount = ranking ? undefined : "—";
-  const unavailableNotice = rankingBasis === "PROMOTION_FEE_MONTH"
-    ? PUBLICATION_PERIOD_NOT_READY_TEXT
-    : "当前排行依据暂不可用，可切换为当期推广服务费。";
-  const cumulativeUnavailable = availability?.cumulativeReady === false;
-  const incompleteMonths = availability?.incompleteMonths.join("、");
-  const periodNotice = showsCalculatedFees ? "本账期账单尚未发布。"
-    : periodBlocked ? unavailableNotice
-    : ranking && monthlyClose?.status === "partial" ? "当前显示已出账的门店，累计金额暂不可用。"
-    : undefined;
+  const meta = rankingResource.filters?.data;
+  const activeProductType = selectedProductType(productType, meta);
 
-  const columns: Column<SettlementStoreRankingRow>[] = [
-    { key: "rank", title: "排名", align: "center", render: (row) => <span className="rank-badge">{row.rank}</span> },
-    {
-      key: "store",
-      title: "门店",
-      align: "left",
-      minWidth: 180,
-      render: (row) => row.storeName,
-    },
-    { key: "salesAmount", title: "销售金额（累计）", align: "right", render: (row) => displayMetricCurrency(row.salesAmountCumulativeCent) },
-    { key: "verifiedAmount", title: "核销金额（累计）", align: "right", render: (row) => displayMetricCurrency(row.verifiedAmountCumulativeCent) },
-    { key: "promotionMonth", title: "当期推广服务费", align: "right", minWidth: 150, render: (row) => displayMetricCurrency(row.promotionMonthFeeCent) },
-    { key: "promotionCumulative", title: "累计推广服务费", align: "right", minWidth: 150, render: (row) => displayMetricCurrency(row.promotionCumulativeFeeCent) },
-  ];
+  useEffect(() => replaceBusinessFiltersInUrl({
+    periodKey,
+    month: undefined,
+    productType: productType ? activeProductType : undefined,
+    product_type: undefined,
+    q: searchQuery || undefined,
+    rankingBasis,
+    periodType: undefined,
+    sortBy: undefined,
+    sortOrder: undefined,
+  }), [periodKey, productType, activeProductType, searchQuery, rankingBasis]);
+
+  const monthOptions = [...new Set([periodKey, ...(meta?.commissionRankingMonths ?? []), ...(meta?.statementMonths ?? [])])];
+  const productOptions = [...new Set(["all", ...(meta?.commissionRankingProductTypes ?? []), activeProductType])];
+  const ranking = rankingResource.data?.data;
+  const rows = ranking?.list ?? [];
+  const periodBlocked = isPublicationPeriodNotReady(rankingResource.rawError);
+  const partial = ranking?.dataStatus === "PARTIAL";
+  const totals = partial && !ranking?.total ? undefined : ranking?.totals;
+  const rankingError = rankingResource.rawError
+    ? apiErrorText(rankingResource.rawError, "榜单暂不可用，请稍后重试。", {
+        403: "当前账号没有查看该榜单的权限。",
+        422: "榜单筛选条件不合法，请重新选择。",
+      })
+    : rankingResource.error;
+
+  const productNotice = meta && productType && productType !== activeProductType
+    ? `原商品类型当前不可用，已切换为${productLabel(activeProductType)}。`
+    : undefined;
+  const statusNotice = periodBlocked ? PERIOD_UNAVAILABLE : partial ? PARTIAL_RESULTS : rankingResource.data?.fallbackReason;
+  const notice = [statusNotice, productNotice].filter(Boolean).join(" ");
 
   return (
     <div className="page-stack settlement-ranking-page">
-      <section className="page-heading">
-        <div>
-          <h1>全国门店月度榜单</h1>
-        </div>
-      </section>
+      <PageHeader title="全国门店月度榜单" description="仅统计直播和短视频渠道。" />
       <ResourceNotice analysis
         loading={rankingResource.loading || rankingResource.refreshing}
-        fallbackReason={periodNotice}
-        error={periodBlocked ? undefined : rankingError ?? metaError}
+        fallbackReason={notice}
+        error={periodBlocked ? undefined : rankingError}
       />
       <FilterBar>
-        <SelectField disabled={!meta} label="账期" value={activePeriodKey} onChange={(value) => { setPeriodKey(value); setPage(1); }} options={Array.from(new Set([activePeriodKey, ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))} />
-        <SelectField disabled={!meta} label="商品类型" value={activeProductType} onChange={(value) => { setProductType(value); setPage(1); }} options={Array.from(new Set(["all", ...(meta?.productTypes ?? []), activeProductType])).map((value) => ({ value, label: value === "all" ? "全部商品" : value }))} />
-        <FilterField label="搜索门店"><FieldInput disabled={!meta} value={query} placeholder="输入门店名称" onChange={(event) => { setQuery(event.target.value); setPage(1); }} /></FilterField>
-        <SelectField label="排行依据" value={ranking?.rankingBasis ?? rankingBasis} onChange={(value) => {
-          setRankingBasis(value as StoreFinanceRankingBasis);
-          setPage(1);
-        }} options={RANKING_BASIS_OPTIONS.map((option) => ({
-          ...option,
-          disabled: cumulativeUnavailable && option.value !== "PROMOTION_FEE_MONTH",
-        }))} />
+        <SelectField
+          disabled={!meta}
+          label="账期"
+          value={periodKey}
+          onChange={(value) => { setPeriodKey(value); setPage(1); }}
+          options={monthOptions.map((value) => ({ value, label: value }))}
+        />
+        <SelectField
+          disabled={!meta}
+          label="商品类型"
+          value={activeProductType}
+          onChange={(value) => { setProductType(value); setPage(1); }}
+          options={productOptions.map((value) => ({ value, label: productLabel(value) }))}
+        />
+        <FilterField label="搜索门店">
+          <FieldInput
+            disabled={!meta}
+            value={query}
+            maxLength={SEARCH_MAX_LENGTH}
+            placeholder="输入门店名称"
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setPage(1);
+            }}
+          />
+        </FilterField>
+        <SelectField
+          disabled={!meta}
+          label="排行依据"
+          value={rankingBasis}
+          onChange={(value) => {
+            setRankingBasis(value as CommissionRankingBasis);
+            setPage(1);
+          }}
+          options={METRICS.map(({ value, label }) => ({ value, label }))}
+        />
       </FilterBar>
-      {monthlyClose?.status !== "partial" && availability?.monthlyReady && cumulativeUnavailable ? (
-        <ResourcePanel>本月数据已完整，累计数据{incompleteMonths ? `因 ${incompleteMonths} 尚未完成` : "尚未完成"}，暂不可用。</ResourcePanel>
-      ) : null}
-      {!ranking && !periodBlocked ? (
-        <ResourcePanel tone={rankingResource.loading ? "loading" : "error"}>
-          {rankingResource.loading ? "正在加载榜单…" : "榜单暂不可用，请稍后重试。"}
-        </ResourcePanel>
-      ) : (
+      {ranking || periodBlocked ? (
         <>
-          <section className="metric-grid store-summary-metrics">
-            <MetricCard label="销售金额（累计）" value={unavailableAmount ?? displayMetricCurrency(totals?.salesAmountCumulativeCent)} meta={unavailableAmount ? undefined : displayMetricCount(totals?.salesOrderCountCumulative, "笔销售订单")} />
-            <MetricCard label="核销金额（累计）" value={unavailableAmount ?? displayMetricCurrency(totals?.verifiedAmountCumulativeCent)} meta={unavailableAmount ? undefined : displayMetricCount(totals?.verifiedOrderCountCumulative, "笔核销订单")} />
-            <MetricCard label="当期推广服务费" value={unavailableAmount ?? displayMetricCurrency(totals?.promotionMonthFeeCent)} meta={totals ? (showsCalculatedFees ? "当期已核算金额" : "当期调整后金额") : undefined} />
-            <MetricCard label="累计推广服务费" value={unavailableAmount ?? displayMetricCurrency(totals?.promotionCumulativeFeeCent)} meta={totals ? "正式账期累计" : undefined} />
-          </section>
-          <section className="content-section">
-            <div className="section-title">
-              <div><h2>门店排名</h2>{ranking ? <p>{ranking.scopeMode === "GLOBAL_TOP_20_EXCEPTION" ? "全国前 20 家门店；明细按门店权限查看" : `共 ${ranking.total} 家门店`}</p> : null}</div>
-            </div>
+          <MetricStrip columns={3} className="store-summary-metrics" ariaLabel="当月分佣指标">
+            {METRICS.map(({ key, label, period }) => (
+              <MetricCard key={key} label={label} value={displayAmount(totals?.[key])} meta={period} />
+            ))}
+          </MetricStrip>
+          <SectionCard className="content-section" title="门店排名" description={ranking ? `共 ${ranking.total} 家门店` : undefined}>
             {ranking ? (
-              <DataTable columns={columns} rows={rows} emptyText="当前筛选下没有门店结果。"
-                rowHref={ranking.scopeMode === "AUTHORIZED" ? (row) => `/settlement?storeId=${encodeURIComponent(row.storeId)}&month=${activePeriodKey}&productType=${encodeURIComponent(activeProductType)}` : undefined} />
+              <DataTable
+                columns={columns}
+                rows={rows}
+                stickyHeader="container"
+                emptyText={partial ? "当前筛选下暂无可用的门店结果。" : "当前筛选下没有门店结果。"}
+                rowHref={ranking.scopeMode === "AUTHORIZED" ? (row) => `/settlement?storeId=${encodeURIComponent(row.storeId)}&month=${periodKey}&productType=${encodeURIComponent(activeProductType)}` : undefined}
+              />
             ) : <ResourcePanel>暂无已发布的排名。</ResourcePanel>}
-            {ranking?.scopeMode === "AUTHORIZED" ? <TablePagination page={ranking.page} pageSize={ranking.pageSize} total={ranking.total} totalPages={Math.max(1, Math.ceil(ranking.total / ranking.pageSize))} rowsOnPage={rows.length} loading={rankingResource.loading} onPageChange={setPage} /> : null}
-          </section>
+            {ranking?.scopeMode === "AUTHORIZED" ? (
+              <TablePagination
+                page={ranking.page}
+                pageSize={ranking.pageSize}
+                total={ranking.total}
+                totalPages={Math.max(1, Math.ceil(ranking.total / ranking.pageSize))}
+                rowsOnPage={rows.length}
+                loading={rankingResource.loading}
+                onPageChange={setPage}
+              />
+            ) : null}
+          </SectionCard>
         </>
-      )}
+      ) : null}
     </div>
   );
 }

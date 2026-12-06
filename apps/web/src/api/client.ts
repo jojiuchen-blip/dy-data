@@ -1,3 +1,4 @@
+import { previousShanghaiStatementMonth } from "../utils/statementMonth";
 import type { ClueListFilters, ClueStoreResolution } from "../types/clueFilters";
 import type { PublicationModule } from "../types/dashboard";
 import type { MonthlyTrialData, MonthlyTrialQuery, MonthlyTrialStoreData } from "../types/monthlyTrial";
@@ -118,10 +119,8 @@ import type {
   StoreInvoiceStatusData,
   MonthlySettlementData,
   OrderFeeDetailsData,
-  PeriodType,
-  RankingSortBy,
-  SortOrder,
-  StoreFinanceRankingBasis,
+  CommissionRankingAmounts,
+  CommissionRankingBasis,
   NonCommissionOwnerAccountListData,
   NonCommissionOwnerAccountUpdateResult,
   OrderDetailsData,
@@ -161,7 +160,7 @@ import type {
   StoreRankingData,
   SettlementFilterMetaData,
   SettlementMonthlyData,
-  SettlementStoreRankingData,
+  CommissionRankingData,
   DouyinRankingData,
   DouyinRankingLevel,
   DouyinStoreOrgImportData,
@@ -1221,7 +1220,13 @@ async function sendForm<T>(
   return response.json() as Promise<ApiResponse<T>>;
 }
 
-function mockSettlementFilterMetaResponse(): ApiResponse<SettlementFilterMetaData> {
+const demoCommissionProducts = ["养车服务", "商品零售"];
+
+function demoCommissionMonths(): string[] {
+  return [...new Set([previousShanghaiStatementMonth(), "2026-09", "2026-08"])];
+}
+
+function mockSettlementFilterMetaResponse(includeCommissionRanking: boolean): ApiResponse<SettlementFilterMetaData> {
   const legacy = mockMetaResponse().data;
   const targetDemoStore = {
     storeId: "ST-SH-001",
@@ -1255,108 +1260,93 @@ function mockSettlementFilterMetaResponse(): ApiResponse<SettlementFilterMetaDat
       feeDirections: ["PROMOTION", "MANAGEMENT"],
       formalPeriodStartMonth: "2026-08",
       timezone: "Asia/Shanghai",
+      ...(includeCommissionRanking ? {
+        commissionRankingMonths: demoCommissionMonths(),
+        commissionRankingProductTypes: ["all", ...demoCommissionProducts],
+      } : {}),
     },
     meta: { generated_at: generatedAt(), source: "mock" },
   };
 }
 
-export function fetchSettlementFilterMeta(module?: PublicationModule, publication_id?: string, includeCalculated?: boolean): Promise<
-  ApiLoadResult<SettlementFilterMetaData>
-> {
+export function fetchSettlementFilterMeta(
+  module?: PublicationModule,
+  publication_id?: string,
+  { includeCommissionRanking }: { includeCommissionRanking?: boolean } = {},
+): Promise<ApiLoadResult<SettlementFilterMetaData>> {
   return withMockFallback(
-    () => requestJson<SettlementFilterMetaData>(module ? `/dashboard/publications/${module}/filters` : "/meta/filters", { publication_id, includeCalculated }),
-    mockSettlementFilterMetaResponse,
+    () => requestJson<SettlementFilterMetaData>(
+      module ? `/dashboard/publications/${module}/filters` : "/meta/filters",
+      { publication_id, includeCommissionRanking },
+    ),
+    () => mockSettlementFilterMetaResponse(Boolean(includeCommissionRanking)),
     { fallbackOnError: false },
   );
 }
 
-export function fetchSettlementStoreRanking({
-  periodType,
-  periodKey,
-  productType,
-  q,
-  rankingBasis,
-  includeCalculated,
-  sortBy,
-  sortOrder,
-  page,
-  pageSize,
-  publication_id,
-}: {
+interface CommissionRankingQuery {
   publication_id?: string;
-  periodType: PeriodType;
   periodKey: string;
   productType: string;
   q?: string;
-  rankingBasis?: StoreFinanceRankingBasis;
-  includeCalculated?: boolean;
-  sortBy?: RankingSortBy;
-  sortOrder?: SortOrder;
+  rankingBasis: CommissionRankingBasis;
   page: number;
   pageSize: number;
-}): Promise<ApiLoadResult<SettlementStoreRankingData>> {
+}
+
+function mockCommissionRankingResponse({
+  periodKey, productType, q, rankingBasis, page, pageSize,
+}: CommissionRankingQuery): ApiResponse<CommissionRankingData> {
+  const sortMetric: Record<CommissionRankingBasis, keyof CommissionRankingAmounts> = {
+    SALES_BASE_MONTH: "salesCommissionBaseCent",
+    VERIFIED_BASE_MONTH: "verifiedCommissionBaseCent",
+    PROMOTION_FEE_MONTH: "promotionMonthFeeCent",
+  };
+  const metric = sortMetric[rankingBasis];
+  const multiplier = periodKey === "2026-08" ? 1 : periodKey === "2026-09" ? 2 : 3;
+  const keyword = q?.trim().toLowerCase() ?? "";
+  const sample = [
+    {
+      storeId: "ST-SH-001", storeName: "上海浦东体验中心", productType: demoCommissionProducts[0],
+      salesCommissionBaseCent: 428600 * multiplier,
+      verifiedCommissionBaseCent: 368000 * multiplier,
+      promotionMonthFeeCent: 28640 * multiplier,
+    },
+    {
+      storeId: "ST-SH-002", storeName: "上海嘉定体验中心", productType: demoCommissionProducts[1],
+      salesCommissionBaseCent: 360000 * multiplier,
+      verifiedCommissionBaseCent: 396000 * multiplier,
+      promotionMonthFeeCent: 24400 * multiplier,
+    },
+  ];
+  const rows = demoCommissionMonths().includes(periodKey)
+    ? sample.filter((row) => (productType === "all" || row.productType === productType)
+        && row.storeName.toLowerCase().includes(keyword)).sort((a, b) => b[metric] - a[metric])
+    : [];
+  const offset = (page - 1) * pageSize;
+  return {
+    data: {
+      periodKey, productType, rankingBasis, page, pageSize,
+      dataStatus: "READY",
+      scopeMode: "AUTHORIZED",
+      totals: rows.reduce((totals, row) => ({
+        salesCommissionBaseCent: totals.salesCommissionBaseCent + row.salesCommissionBaseCent,
+        verifiedCommissionBaseCent: totals.verifiedCommissionBaseCent + row.verifiedCommissionBaseCent,
+        promotionMonthFeeCent: totals.promotionMonthFeeCent + row.promotionMonthFeeCent,
+      }), { salesCommissionBaseCent: 0, verifiedCommissionBaseCent: 0, promotionMonthFeeCent: 0 }),
+      list: rows.slice(offset, offset + pageSize).map(({ productType: _product, ...row }, index) => ({
+        ...row, rank: offset + index + 1,
+      })),
+      total: rows.length,
+    },
+    meta: { generated_at: generatedAt(), source: "mock" },
+  };
+}
+
+export function fetchCommissionRanking(query: CommissionRankingQuery): Promise<ApiLoadResult<CommissionRankingData>> {
   return withMockFallback(
-    () =>
-      requestJson<SettlementStoreRankingData>("/dashboard/store-ranking", {
-        publication_id,
-        periodType,
-        periodKey,
-        productType,
-        q,
-        rankingBasis,
-        includeCalculated,
-        sortBy,
-        sortOrder,
-        page,
-        pageSize,
-      }),
-    () => ({
-      data: {
-        periodType,
-        periodKey,
-        rankingBasis,
-        productScope: "all",
-        productType,
-        scopeMode: "AUTHORIZED",
-        totals: {
-          salesOrderCount: 36,
-          salesAmountCent: 428600,
-          verifiedOrderCount: 31,
-          verifiedAmountCent: 368000,
-          promotionNetFeeCent: 28640,
-          managementNetFeeCent: 12480,
-          netSettlementReferenceCent: 16160,
-          salesOrderCountCumulative: 36,
-          salesAmountCumulativeCent: 428600,
-          verifiedOrderCountCumulative: 31,
-          verifiedAmountCumulativeCent: 368000,
-          promotionMonthFeeCent: 28640,
-          promotionCumulativeFeeCent: 28640,
-        },
-        list: [{
-          rank: 1,
-          storeId: "ST-SH-001",
-          storeName: "上海浦东体验中心",
-          salesOrderCount: 36,
-          salesAmountCent: 428600,
-          verifiedOrderCount: 31,
-          verifiedAmountCent: 368000,
-          promotionNetFeeCent: 28640,
-          managementNetFeeCent: 12480,
-          netSettlementReferenceCent: 16160,
-          salesOrderCountCumulative: 36,
-          salesAmountCumulativeCent: 428600,
-          verifiedOrderCountCumulative: 31,
-          verifiedAmountCumulativeCent: 368000,
-          promotionMonthFeeCent: 28640,
-          promotionCumulativeFeeCent: 28640,
-        }],
-        total: 1,
-        page,
-        pageSize,
-      },
-      meta: { generated_at: generatedAt(), source: "mock" },
-    }),
+    () => requestJson<CommissionRankingData>("/dashboard/store-ranking/commission", { ...query }),
+    () => mockCommissionRankingResponse(query),
     { fallbackOnError: false },
   );
 }

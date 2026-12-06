@@ -25,9 +25,10 @@ from dy_api.models import (
     InvoiceRecord, PromotionInvoice, StoreFinanceProfile,
     DimStore, SettlementStatement, SettlementStatementConfirmation,
     PromotionInvoiceAllocation, PromotionInvoiceLifecycleEvent,
-    SettlementDispute, AggStoreRanking, AggStoreMonthlySettlement, SapSuggestion,
+    SettlementDispute, AggStoreMonthlySettlement, SapSuggestion,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementStatementEntry, SettlementStatementLine,
 )
+from apps.api.dy_api.dashboard_publications import commission_monthly, finance
 from publication_fixture_helpers import publish_fixture
 from dy_api.routes.meta import statement_months_with_previous_business_month
 
@@ -668,37 +669,44 @@ def test_dydata105_ranking_filters_drill_and_order_fee_direction_downloads(
     browser, vite_live_admin_api_base_url, live_admin_fastapi_base_url, tmp_path,
 ):
     factory = LIVE_ADMIN_SESSION_FACTORIES[live_admin_fastapi_base_url]
+    stores = [
+        (f"B105-RANK-{index:03d}", f"合成排行店{index:03d}", 10000, 100)
+        for index in range(60)
+    ]
+
+    def build_ranking(session, publication_id, cutoff):
+        stats = finance.build_settlement(session, publication_id, cutoff)
+        session.execute(commission_monthly.rows.insert(), [
+            {
+                "publication_id": publication_id,
+                "month": "2026-08",
+                "store_id": store_id,
+                "store_name": store_name,
+                "is_formal": True,
+                "product_type": "养车服务",
+                "sales_commission_base_cent": base_amount,
+                "verified_commission_base_cent": base_amount,
+                "promotion_month_fee_cent": fee,
+            }
+            for store_id, store_name, base_amount, fee in [
+                *stores, ("store-1", "深圳临港认证服务店", 1606405, 128641),
+            ]
+        ])
+        return stats
+
     with factory() as session:
-        for index in range(60):
-            store_id = f"B105-RANK-{index:03d}"
-            session.add(DimStore(store_id=store_id, store_name=f"合成排行店{index:03d}", is_active=True))
-            session.add(AggStoreRanking(
-                period_type=1, period_key="2026-08", month="2026-08",
-                store_id=store_id, store_name=f"合成排行店{index:03d}",
-                product_scope="all", product_type="all", sales_order_count=1,
-                sales_amount_cent=10000, verified_order_count=1, verified_amount_cent=10000,
-                promotion_net_fee_cent=100, management_net_fee_cent=50, net_settlement_reference_cent=50,
-            ))
-        for period_type in (1, 2):
-            for product_scope in ("all", "原产品范围"):
-                for product_type in ("all", "养车服务"):
-                    session.add(AggStoreRanking(
-                        period_type=period_type, period_key="2026-08", month="2026-08",
-                        store_id="store-1", store_name="深圳临港认证服务店",
-                        product_scope=product_scope, product_type=product_type,
-                        sales_order_count=2, sales_amount_cent=1606405,
-                        verified_order_count=2, verified_amount_cent=1606405,
-                        promotion_net_fee_cent=128641, management_net_fee_cent=32000,
-                        net_settlement_reference_cent=96641,
-                    ))
-        publish_fixture(session, "settlement")
+        session.add_all([
+            DimStore(store_id=store_id, store_name=store_name, is_active=True)
+            for store_id, store_name, _, _ in stores
+        ])
+        publish_fixture(session, "settlement", builder=build_ranking)
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
     page.clock.install(time="2026-10-22T00:00:00Z")
     request_order = []
     ranking_requests = []
     page.on("request", lambda request: ranking_requests.append(request.url)
-            if "/dashboard/store-ranking?" in request.url else None)
+            if "/dashboard/store-ranking/commission?" in request.url else None)
     page.on("request", lambda request: request_order.append(("request", request.url))
             if "/monthly-settlement?" in request.url else None)
     page.on("response", lambda response: request_order.append(("response", response.url, response.status))
@@ -728,20 +736,20 @@ def test_dydata105_ranking_filters_drill_and_order_fee_direction_downloads(
         expect(page.get_by_text("深圳临港认证服务店", exact=True).first).to_be_visible()
         expect(page.get_by_label("统计方式", exact=True)).to_have_count(0)
         expect(page.get_by_label("产品范围", exact=True)).to_have_count(0)
-        for label, option in (("排行依据", "累计推广服务费"), ("商品类型", "养车服务")):
+        for label, option in (("排行依据", "分佣核销基数"), ("商品类型", "养车服务")):
             page.get_by_label(label, exact=True).click()
-            with page.expect_response(lambda response: "/dashboard/store-ranking?" in response.url) as ranked:
+            with page.expect_response(lambda response: "/dashboard/store-ranking/commission?" in response.url) as ranked:
                 page.get_by_role("option", name=option, exact=True).click()
             assert ranked.value.status == 200, ranked.value.text()
             data = ranked.value.json()["data"]
-            assert data["periodType"] == "MONTHLY"
-            assert data["rankingBasis"] == "PROMOTION_FEE_CUMULATIVE"
+            assert data["periodKey"] == "2026-08"
+            assert data["rankingBasis"] == "VERIFIED_BASE_MONTH"
             assert data["totals"]["promotionMonthFeeCent"] == 128641
             if label == "商品类型":
                 assert data["productType"] == "养车服务"
                 assert data["total"] == 1
             expect(page.get_by_text("深圳临港认证服务店", exact=True).first).to_be_visible(timeout=20000)
-        assert ranking_requests and all(parse_qs(urlparse(url).query)["periodType"] == ["MONTHLY"] for url in ranking_requests)
+        assert ranking_requests and all(parse_qs(urlparse(url).query)["periodKey"] == ["2026-08"] for url in ranking_requests)
         assert all("productScope" not in parse_qs(urlparse(url).query) for url in ranking_requests)
         page.get_by_role("link").filter(has_text="深圳临港认证服务店").click()
         expect(page).to_have_url(re.compile(r"/settlement\?.*storeId=store-1"))
