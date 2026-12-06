@@ -553,13 +553,20 @@ def runtime_state(session, month: str) -> dict:
     local_now = local_shanghai_now()
     required_day = priority_business_date(local_now)
     target_day = _resolve_daily_target_date(session, required_day, local_now) or required_day
-    day_state = _day_state(target_day, _priority_rows_for_day(session, target_day))
+    daily_rows = _priority_rows_for_day(session, target_day)
+    day_state = _day_state(target_day, daily_rows)
+    parent = day_state.parent
+    failed_children = [job_state(row) | {"kind": row.job_kind, "error_detail": (row.error_summary or row.error_message or "")[:400]}
+                       for row in daily_rows if parent is not None and row.parent_job_id == parent.job_id
+                       and row.status == "failed"]
     heavy = _live_heavy_job(session, local_now)
     return {
         "monthly_enabled": monthly_settlement_enabled(),
         "priority_daily": {"target_day": target_day.isoformat(), "state": day_state.state,
                            "cutoff_open": is_priority_cutoff_open(local_now),
                            "day_job_statuses": dict(Counter(row.status for row in day_state.rows)),
+                           "parent": job_state(parent) if parent is not None else None,
+                           "failed_children": failed_children,
                            "running_heavy_job": job_state(heavy) if heavy is not None else None},
         "month_receipt": ({"job_id": current.source_job_id, "is_complete": current.is_complete,
                            "updated_at": current.updated_at.isoformat(),
