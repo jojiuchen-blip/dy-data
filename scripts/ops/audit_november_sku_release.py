@@ -22,7 +22,7 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    AccountQualificationObservation, DataQualityIssue, DimStore, DimStorePoiMapping, JobRun, RawDouyinClue,
+    AccountQualificationObservation, ComponentHeartbeat, DataQualityIssue, DimStore, DimStorePoiMapping, JobRun, RawDouyinClue,
     RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeAdjustment, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
@@ -560,8 +560,16 @@ def runtime_state(session, month: str) -> dict:
                        for row in daily_rows if parent is not None and row.parent_job_id == parent.job_id
                        and row.status == "failed"]
     heavy = _live_heavy_job(session, local_now)
+    samples = session.scalars(select(ComponentHeartbeat).where(
+        ComponentHeartbeat.component_type == "worker",
+        ComponentHeartbeat.last_heartbeat_at > datetime.now(timezone.utc) - timedelta(seconds=30),
+        ComponentHeartbeat.activity_json["resource_guard"]["state"].as_string().is_not(None),
+    ).order_by(ComponentHeartbeat.last_heartbeat_at.desc()).limit(3))
+    guard_fields = ("state", "reasons", "allow_daily", "allow_history", "duration_seconds", "recovery_condition")
     return {
         "monthly_enabled": monthly_settlement_enabled(),
+        "resource_guard_samples": [{key: row.activity_json["resource_guard"].get(key) for key in guard_fields}
+                                   for row in samples],
         "priority_daily": {"target_day": target_day.isoformat(), "state": day_state.state,
                            "cutoff_open": is_priority_cutoff_open(local_now),
                            "day_job_statuses": dict(Counter(row.status for row in day_state.rows)),
