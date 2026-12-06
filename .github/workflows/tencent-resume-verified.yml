@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, runtime, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
@@ -17,9 +17,9 @@ jobs:
   read-november-after-release:
     if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt != 'release-tested-runtime' && inputs.receipt != 'deployment-progress'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     env:
-      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime') && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime' || inputs.receipt == 'queue-november') && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
       CANDIDATE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify the deployed worker and produce an encrypted read-only receipt
+      - name: Verify the deployed worker and produce an encrypted receipt
         run: |
           set -euo pipefail
           umask 077
@@ -92,6 +92,8 @@ jobs:
               cat scripts/ops/audit_november_cancellations.py
             elif [[ "$RECEIPT" == account-export-status ]]; then
               cat scripts/ops/audit_account_export_status.py
+            elif [[ "$RECEIPT" == queue-november ]]; then
+              cat scripts/ops/queue_standard_november_close.py
             elif [[ "$RECEIPT" == candidate ]]; then
               printf 'candidate_sources = {}\n'
               for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
@@ -120,7 +122,11 @@ jobs:
             echo 'Production audit stopped. Diagnostic output is encrypted.'
             exit "$audit_exit"
           fi
-          echo 'Read-only production verification completed. Business counts are encrypted.'
+          if [[ "$RECEIPT" == queue-november ]]; then
+            echo 'Checked the standard November close queue. The receipt is encrypted.'
+          else
+            echo 'Read-only production verification completed. Business counts are encrypted.'
+          fi
       - name: Upload encrypted receipt only
         if: always()
         uses: actions/upload-artifact@v4
