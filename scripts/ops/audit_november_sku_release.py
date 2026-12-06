@@ -1,0 +1,222 @@
+"""Read the live November receipt and replay the SKU exclusion without writing bills."""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+from functools import lru_cache
+import json
+import signal
+from unittest.mock import patch
+
+from sqlalchemy import func, select, text
+
+from apps.api.dy_api.dashboard_publications.finance import monthly
+from apps.api.dy_api.dashboard_publications.schema import heads
+from apps.api.dy_api.db import get_session_factory
+from apps.api.dy_api.models import (
+    DataQualityIssue, RawDouyinOrderCoupon, SettlementFeeResult,
+    SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
+    SettlementStatementConfirmation, SettlementStatementVisibility,
+)
+from apps.worker import monthly_close_scope as scope_module, settlement
+from apps.worker.account_qualification import frozen_version
+from apps.worker.month_close import _calculation_inputs_digest, published_days_revisions
+from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
+
+
+# Errors emitted after the new SKU check in the primary fee calculation.
+PRIMARY_FEE_ERRORS = {
+    settlement.MISSING_SKU_FEE_RULE_ISSUE,
+    "dual_fee_inactive_or_unknown_sku",
+    "dual_fee_unstable_owner_account",
+    "dual_fee_monthend_account_qualification",
+    "dual_fee_missing_sale_store",
+    "dual_fee_unknown_or_out_of_scope_channel",
+    "dual_fee_missing_business_time",
+    "dual_fee_missing_verify_store",
+    "dual_fee_missing_scope_rule",
+    "dual_fee_missing_coupon_amount",
+    "dual_fee_refund_event_evidence_missing",
+}
+
+
+def audit(session, month: str, *, compare_digest: bool = True) -> dict:
+    source_close = session.get(SettlementMonthClose, month)
+    if source_close is None:
+        raise ValueError("Month has no settlement receipt")
+    version = frozen_version(session, month)
+    standalone = standalone_close_month(session, version.version_id) == month
+    if standalone:
+        session.info[APPROVAL_KEY] = month
+
+    cohort = settlement.select_coupon_ids_by_verify_business_month(session, month, monthly=True)
+    coupon_set = set(cohort)
+    issues = list(session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.source_run_id == source_close.source_job_id,
+        DataQualityIssue.severity == "error",
+        DataQualityIssue.issue_type.in_(PRIMARY_FEE_ERRORS),
+    )))
+    relevant_coupons = {issue.coupon_id for issue in issues if issue.coupon_id in coupon_set}
+    coupons = {
+        coupon.coupon_id: coupon
+        for coupon in session.scalars(select(RawDouyinOrderCoupon).where(
+            RawDouyinOrderCoupon.coupon_id.in_(relevant_coupons),
+        ))
+    }
+
+    @lru_cache(maxsize=None)
+    def has_rule(sku_id, business_date):
+        return settlement._match_fee_rule(session, sku_id, business_date) is not None
+
+    @lru_cache(maxsize=None)
+    def excluded_coupon(coupon_id: str) -> bool:
+        coupon = coupons.get(coupon_id)
+        if coupon is None:
+            return False
+        order = settlement._raw_order_for_coupon(session, coupon)
+        verify, unproven = settlement._monthly_verify_for_close(session, coupon_id, month)
+        if order is None or not order.sku_id or not order.sku_id.strip() or not verify or unproven is not None:
+            return False
+        day = settlement._business_date(verify.verify_time)
+        if day is None or day < settlement.FORMAL_SETTLEMENT_START or day.strftime("%Y-%m") != month:
+            return False
+        return not has_rule(order.sku_id, day) and (
+            not verify.sku_id or verify.sku_id == order.sku_id or not has_rule(verify.sku_id, day)
+        )
+
+    originally_excluded = scope_module._is_confirmed_exclusion
+    new_exclusions = {
+        issue.issue_id: issue
+        for issue in issues
+        if issue.coupon_id in coupon_set
+        and (issue.raw_context_json or {}).get("fee_direction") in (1, 2)
+        and not originally_excluded(issue) and excluded_coupon(issue.coupon_id)
+    }
+    excluded_keys = {
+        (issue.coupon_id, issue.raw_context_json["fee_direction"])
+        for issue in new_exclusions.values()
+    }
+    excluded_coupons = {coupon_id for coupon_id, _ in excluded_keys}
+    overlap = set(session.execute(select(
+        SettlementFeeResult.coupon_id, SettlementFeeResult.fee_direction,
+    ).join(SettlementFeeResultCurrent, SettlementFeeResultCurrent.fee_result_id == SettlementFeeResult.fee_result_id)
+      .where(SettlementFeeResult.original_business_month == month, SettlementFeeResult.coupon_id.in_(excluded_coupons))))
+    financial_overlap = len(excluded_keys.intersection(overlap))
+    args = dict(month=month, calculation_run_id=source_close.source_job_id,
+                qualification_version_id=version.version_id, coupon_ids=cohort)
+    before = scope_module.inspect_month_close_scope(session, **args)
+    with patch.object(scope_module, "_is_confirmed_exclusion",
+                      lambda issue: issue.issue_id in new_exclusions or originally_excluded(issue)):
+        after = scope_module.inspect_month_close_scope(session, **args)
+
+    bills = list(session.scalars(select(SettlementStatement).where(
+        SettlementStatement.statement_month == month,
+        SettlementStatement.is_current.is_(True),
+        SettlementStatement.statement_status.in_((2, 3, 4)),
+    )))
+    issued = {bill.store_id for bill in bills}
+    bill_ids = {bill.statement_id for bill in bills}
+    statuses = Counter(bill.statement_status for bill in bills)
+    confirmations = Counter()
+    confirmed_directions = set()
+    for record in session.scalars(select(SettlementStatementConfirmation).where(
+        SettlementStatementConfirmation.statement_id.in_(bill_ids),
+    )):
+        confirmed_directions.add((record.statement_id, record.fee_direction))
+        if record.confirmation_status == 1:
+            confirmations[record.fee_direction] += 1
+
+    settlement_head = session.scalar(select(heads.c.publication_id).where(heads.c.module == "settlement"))
+    visible = set(session.scalars(select(monthly.c.statement["statement_id"].as_string()).where(
+        monthly.c.publication_id == settlement_head,
+        monthly.c.month == month,
+        monthly.c.product_scope == "all",
+        monthly.c.product_type == "all",
+    ))) & bill_ids
+    visibility_receipts = set(session.scalars(select(SettlementStatementVisibility.statement_id).where(
+        SettlementStatementVisibility.statement_id.in_(visible),
+    )))
+    pending_directions = {
+        direction: sum((statement_id, direction) not in confirmed_directions for statement_id in visible)
+        for direction in (1, 2)
+    }
+    pending_stores = sum(any((bill.statement_id, d) not in confirmed_directions for d in (1, 2))
+                         for bill in bills if bill.statement_id in visible)
+    source = settlement._sparse_authority_source((month,))
+    priced = {
+        store_id
+        for store_id, _direction in session.execute(
+            select(source.c.store_id, source.c.fee_direction)
+            .where(source.c.store_id.is_not(None))
+            .group_by(source.c.store_id, source.c.fee_direction)
+            .having(func.sum(source.c.fee_amount_cent) != 0)
+        )
+    }
+    priced_unissued = priced - issued
+
+    digest_matches = None
+    if compare_digest:
+        try:
+            with session.begin_nested():
+                revisions = published_days_revisions(session, month)
+                if revisions:
+                    digest_matches = (
+                        _calculation_inputs_digest(session, month, revisions, monthly=True)
+                        == source_close.source_input_sha256
+                    )
+        except Exception:
+            # Main transaction remains usable after rolling back this bounded comparison.
+            digest_matches = None
+
+    return {
+        "observed_utc": datetime.now(timezone.utc).isoformat(),
+        "month": month,
+        "receipt_updated_at": source_close.updated_at.isoformat(),
+        "standalone_month": standalone,
+        "source_digest_matches_receipt": digest_matches,
+        "primary_coupon_count": len(cohort),
+        "issued_stores": len(issued),
+        "pending_statement_status": statuses[2],
+        "confirmed_statement_status": statuses[3],
+        "locked_statement_status": statuses[4],
+        "calculated_nonzero_stores": len(priced),
+        "calculated_nonzero_without_statement": len(priced_unissued),
+        "stored_blocked_store_count": len(source_close.blocked_store_ids),
+        "stored_unscoped_issue_count": source_close.unscoped_issue_count,
+        "scope_before": len(before.blocked_store_ids),
+        "scope_after_sku": len(after.blocked_store_ids),
+        "unscoped_before": before.unscoped_issue_count,
+        "unscoped_after_sku": after.unscoped_issue_count,
+        "located_stores_released_by_sku": len(before.blocked_store_ids - after.blocked_store_ids),
+        "priced_unissued_stores_held_after_sku": len(priced_unissued & after.blocked_store_ids),
+        "priced_unissued_located_stores_released_by_sku": len(
+            priced_unissued & (before.blocked_store_ids - after.blocked_store_ids)
+        ),
+        "priced_unissued_without_located_hold": len(priced_unissued - after.blocked_store_ids),
+        "exclusion_distinct_coupons": len(excluded_coupons),
+        "exclusion_fee_direction_rows": len(new_exclusions),
+        "exclusion_existing_financial_result_pairs": financial_overlap,
+        "can_publish_automatically_after_sku": after.can_publish and standalone,
+        "visible_statements": len(visible),
+        "visible_statements_with_visibility_receipt": len(visibility_receipts),
+        "visible_stores_with_unconfirmed_direction": pending_stores,
+        "visible_pending_promotion": pending_directions[1],
+        "visible_pending_management": pending_directions[2],
+        "confirmed_promotion": confirmations[1],
+        "confirmed_management": confirmations[2],
+    }
+
+
+if __name__ == "__main__":
+    signal.alarm(220)
+    factory = get_session_factory()
+    if factory is None:
+        raise SystemExit("production database unavailable")
+    with factory() as session:
+        session.autoflush = False
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        session.execute(text("SET LOCAL statement_timeout = '22s'"))
+        session.execute(text("SET LOCAL lock_timeout = '1s'"))
+        report = audit(session, "2026-11")
+        session.rollback()
+    print(json.dumps(report, ensure_ascii=True, sort_keys=True))

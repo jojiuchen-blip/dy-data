@@ -3,126 +3,92 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume-verified-candidate:
+  read-november-after-release:
     if: github.ref == 'refs/heads/codex/dydata-128-production-resume'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 12
     env:
       TARGET_SHA: e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0
-      CURRENT_SHA: 0c7c415a862bfae934476f3216a2ea8e3a3e7f59
-      VERIFIED_RUN: "47298732509"
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      TENCENT_APT_MIRROR: ${{ vars.TENCENT_APT_MIRROR }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Check immutable verification evidence
-        run: |
-          set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" --jq '.head_sha')" = "$TARGET_SHA"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN/jobs" --jq '[.jobs[] | select(.name == "Verify" and .conclusion == "success")] | length')" = 1
       - uses: actions/checkout@v4
         with:
-          ref: e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0
           persist-credentials: false
-      - name: Resume the original release with the supported warmup budget
+      - name: Verify the deployed worker and produce an encrypted read-only receipt
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
-          install -m 700 -d ~/.ssh
           umask 077
+          install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          manifest="/tmp/dydata128-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
-          git archive --format=tar "$TARGET_SHA" | python3 -c 'import hashlib,json,sys,tarfile
-          with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
-              complete = {entry.name: hashlib.sha256(archive.extractfile(entry).read()).hexdigest()
-                          for entry in archive if entry.isfile()}
-          json.dump(complete, sys.stdout)' > "$manifest"
-          endpoint="$TENCENT_SSH_USER@$TENCENT_HOST"
-          port="${TENCENT_SSH_PORT:-22}"
-          scp -i ~/.ssh/tencent_lighthouse -P "$port" -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$manifest" "$endpoint:$manifest"
-          site_b64="$(printf '%s' "$DY_WEB_BASE_URL" | base64 -w0)"
-          mirror_b64="$(printf '%s' "${TENCENT_APT_MIRROR:-http://mirrors.tencentyun.com}" | base64 -w0)"
-          ssh -i ~/.ssh/tencent_lighthouse -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 \
-            "$endpoint" "sudo -n bash -s -- '$TARGET_SHA' '$CURRENT_SHA' '$manifest' '$site_b64' '$mirror_b64'" <<'REMOTE'
+          clear="$(mktemp)"
+          recipient="$(mktemp)"
+          trap 'rm -f -- "$clear" "$recipient"' EXIT
+          cat > "$recipient" <<'CERTIFICATE'
+          -----BEGIN CERTIFICATE-----
+          MIID0DCCAjigAwIBAgIUKEjJVWBSdvd1EUu3fdtStWHy92gwDQYJKoZIhvcNAQEL
+          BQAwIjEgMB4GA1UEAwwXRFlEQVRBIHJlbGVhc2UgZXZpZGVuY2UwHhcNMjYxMjA2
+          MDU0NTUzWhcNMjYxMjA4MDU1MDUzWjAiMSAwHgYDVQQDDBdEWURBVEEgcmVsZWFz
+          ZSBldmlkZW5jZTCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAI+500lj
+          W+7raWrXnYRSas2vBp3nEGmQUyJCTg4dfPy2JISYEs0IWab7rLiWMK8u6fxQD3VY
+          5LZLGESZDoMkwKlSjm0XtYOxm4jdWpHTUNAaCJLPo7SGoo1jl6zw1WNxiDretrQf
+          lAcM2OWVigjJllweb3KmD0cYnliyTbjdfchT4AOWFHS27ZMeG5wSVeLAVnC4a/Vq
+          MjN0NG2mzOWG9k5ZY9HahEJwvV79HnOmPiuEaHRFbosL/gZsCk4lzh9zZXpdMQ+o
+          cwt2t9kU9bM6XjEJG9d8uuaNQhy/PUXquTCzp5Cmf1V1T2NAA04OEess7wMMbsSV
+          XRXLOm2zb0lBICw4TAeIy1dI4og2PfjZSCXGJbnzhoR7R0ockpXMZoBBCWZniyl/
+          PsEj30gqFdyORfxOH00NfpIIKzA1BhZY3lcEZUEgUssh0kfAMZNhH/LuXiICzkWu
+          ZfEAOcnUIHRoYFXRJS0Q8Y2Q8uoCXCnDFR+gCq9DGnHrhWaa+lTPksCwFQIDAQAB
+          MA0GCSqGSIb3DQEBCwUAA4IBgQBQwJqPbe8/LiCJrJTIfh3MvdjZ24gJiftdX3Vh
+          KFm7V60eYdfT4cRuav/G4G9X2NnT1Sp2QkMoMIMcXNbOI/OagXUiLrlfdqpzdHWP
+          S5I5dwUTgjYr+d3ZKzIP0WKtUdyMeW3wqlMMjRV5tjAJwnoXQh/mXeLawlmHRpnC
+          uafEIfhETXLf1phpfBsRXseWypxOyIYEn1d9oS2fVemWVBYhmuKBsRZa7BwZOQ9q
+          w4jNfTh3jZDCv/x1dOn+wegaEQLGsrL5DeH/hxiLTrjOPy2xb2agqqyjxprJnWyW
+          TAtreq8EddviWXcjwK3S8xxQvH4VW3ggkBxJGyKiuRmCrwUHjWuTY3ty/VxZDROs
+          4PCopEJChKjsdesTlBwll40LnCLZzkAFhnZInwe2P41HG2eNtQDSkSXexJAxSBry
+          9IslosEqkMha38pTqRuxpxqHBzarXT2X9TtNdzfHUGBIHJZriR9s/H1qSoy4BgKJ
+          JBBdAgjz10IBKHCB/Ui8SYZg0Po=
+          -----END CERTIFICATE-----
+          CERTIFICATE
+          {
+            cat <<'REMOTE'
           set -euo pipefail
-          umask 077
-          target="$1"
-          current="$2"
-          manifest="$3"
-          site="$(printf '%s' "$4" | base64 -d)"
-          mirror="$(printf '%s' "$5" | base64 -d)"
-          cd /opt/dy-dashboard/repo
-          exec 9>/run/dy-dashboard-release.lock
-          flock -n 9
-          if pgrep -f '[b]ash deploy/tencent/deploy.sh' >/dev/null; then
-            echo 'Existing deployment is active'
-            exit 1
-          fi
-          python3 - "$current" "$manifest" <<'PY'
-          import hashlib
+          python3 - "$1" <<'PY'
           import json
-          import sys
           from pathlib import Path
-          root = Path.cwd().resolve()
-          receipt = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
-          if receipt.get("sha") != sys.argv[1]:
-              raise SystemExit("Production base differs from the verified recovery base")
-          manifest_path = Path(sys.argv[2])
-          if manifest_path.is_symlink() or not manifest_path.is_file():
-              raise SystemExit("Invalid archive manifest")
-          records = json.loads(manifest_path.read_text())
-          if len(records) < 1000:
-              raise SystemExit("Incomplete archive manifest")
-          for relative, expected in records.items():
-              candidate = root / relative
-              if candidate.is_symlink() or not candidate.resolve().is_relative_to(root) or not candidate.is_file():
-                  raise SystemExit("Staged release archive changed")
-              if hashlib.sha256(candidate.read_bytes()).hexdigest() != expected:
-                  raise SystemExit("Staged release archive does not match the verified candidate")
-          manifest_path.unlink()
-          print(f"Verified candidate files: {len(records)}")
-          PY
-          log_file="$(mktemp /opt/dy-dashboard/logs/dydata128-resume-XXXXXX.log)"
-          SKIP_GIT_SYNC=true APT_MIRROR="$mirror" DY_WEB_BASE_URL="$site" TENCENT_START_WORKER=true \
-            PUBLICATION_WARM_TIMEOUT_SECONDS=600 bash deploy/tencent/deploy.sh "$target" 2>&1 \
-            | tee "$log_file" | awk '
-                /^[0-9T:Z-]+ (building images|starting postgres|backup capacity available_bytes=|warming dashboard publications|warming complete dashboard publication module=|publication warmup failed module=|publication readiness gate failed|starting independent publication worker|restarting API|starting required worker|worker queue runtime smoke passed|deployment complete sha=|deployment failed with status=)/ {
-                  print; fflush();
-                }
-                /publication_tick module=[a-z-]+ (result=(published|unchanged_or_busy)|code=PUBLICATION_[A-Z_]+)/ {
-                  print; fflush();
-                }'
-          python3 - "$target" <<'PY'
-          import json
           import sys
-          from pathlib import Path
-          receipt = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
-          assert receipt.get("sha") == sys.argv[1] and receipt.get("worker_started") is True
-          print(json.dumps({field: receipt.get(field) for field in ("sha", "ts", "worker_started")}))
+          record = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
+          assert record.get("sha") == sys.argv[1] and record.get("worker_started") is True, "SKU candidate has not completed deployment"
           PY
-          timeout 25s docker exec dy-dashboard-publication-worker-1 \
-            python -m apps.worker.dashboard_publications --check-ready
-          for service in api worker publication-worker; do
-            timeout 20s docker exec "dy-dashboard-$service-1" python -c \
-              'from apps.worker import settlement; assert settlement.SKU_HAS_NO_EFFECTIVE_FEE_RULE == "sku_has_no_effective_fee_rule"'
-          done
-          docker ps --filter label=com.docker.compose.project=dy-dashboard \
-            --format '{{.Label "com.docker.compose.service"}} {{.Image}} {{.Status}}'
+          docker exec dy-dashboard-worker-1 python -c 'from apps.worker import settlement; assert settlement.SKU_HAS_NO_EFFECTIVE_FEE_RULE == "sku_has_no_effective_fee_rule"'
+          docker exec -i dy-dashboard-worker-1 python - <<'RECEIPT'
           REMOTE
+            cat scripts/ops/audit_november_sku_release.py
+            printf '\nRECEIPT\n'
+          } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
+              -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 \
+              "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s -- '$TARGET_SHA'" > "$clear" 2>&1 || audit_exit=$?
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$clear" \
+            -out "$RUNNER_TEMP/november-receipt.der" "$recipient"
+          if [ "${audit_exit:-0}" -ne 0 ]; then
+            echo 'Production audit stopped. Diagnostic output is encrypted.'
+            exit "$audit_exit"
+          fi
+          echo 'Read-only production verification completed. Business counts are encrypted.'
+      - name: Upload encrypted receipt only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dydata128-november-receipt
+          path: ${{ runner.temp }}/november-receipt.der
+          if-no-files-found: error
+          retention-days: 1
