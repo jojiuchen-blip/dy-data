@@ -201,6 +201,44 @@ def test_earlier_unbooked_cancellation_preserves_fees_anchored_to_reverification
     assert settlement._same_qualifying_verification(fee, retained)
 
 
+@pytest.mark.parametrize("all_source_evidence_present", (True, False))
+def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_session, all_source_evidence_present):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+    order.owner_account_name = "Seller Still Unmatched"
+    order.raw_payload = {"owner_account_name": order.owner_account_name, "receipt_amount": 10001}
+
+    for day in range(1, 9):
+        verify_id = f"void-{day}"
+        verify_time = datetime(2026, 10, day, 8, tzinfo=timezone.utc)
+        cancel_time = datetime(2026, 10, day, 9, tzinfo=timezone.utc)
+        upsert_verify_record(
+            db_session, verify_id, coupon_id="middle", verify_status="2",
+            verify_time=verify_time, cancel_time=cancel_time, sku_id="sku-dual", poi_id="poi-verify",
+            source_run_id="official-verify-history",
+            raw_payload={
+                "verify_id": verify_id, "coupon_id": "middle", "verify_time": int(verify_time.timestamp()),
+                "cancel_time": int(cancel_time.timestamp()) if all_source_evidence_present or day != 1 else None,
+            },
+        )
+    db_session.flush()
+
+    settlement.rebuild_dual_fee_results(db_session, calculation_run_id="multiple-voids",
+                                        coupon_ids=("middle",), accounting_month=MONTH)
+
+    cancellation_issues = db_session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.source_run_id == "multiple-voids",
+        DataQualityIssue.issue_type.contains("cancellation") | DataQualityIssue.issue_type.contains("cancelled"),
+    )).all()
+    if all_source_evidence_present:
+        assert {issue.issue_type for issue in cancellation_issues} == {settlement.SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE}
+        assert {issue.raw_context_json["retained_verify_id"] for issue in cancellation_issues} == {"verify-middle"}
+    else:
+        assert {issue.issue_type for issue in cancellation_issues} == {"dual_fee_cancelled_verify_event_unproven"}
+    assert db_session.scalar(select(SettlementFeeResult.fee_result_id).where(SettlementFeeResult.coupon_id == "middle")) is None
+
+
 @pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))
 def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
     bootstrap_session, monkeypatch, exclusion,

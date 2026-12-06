@@ -7252,25 +7252,34 @@ def _cancelled_record_has_verified_basis(session: Session, record: RawDouyinVeri
     return False
 
 
-def _unbooked_same_month_cancellation(
-    session: Session, record: RawDouyinVerifyRecord, month: str, *, retained_verify: RawDouyinVerifyRecord | None = None,
+def _cancellation_source_matches(
+    record: RawDouyinVerifyRecord, start: datetime, end: datetime,
 ) -> bool:
-    """Certify zero for the unbooked event, preserving a proven later redemption."""
+    """Match a cancellation to the exact source event and allowed time window."""
     from apps.worker.collectors.normalizers import first, source_datetime, text as source_text
 
-    start, end = _accounting_month_bounds(month)
     if record.verify_time is None or record.cancel_time is None or not record.source_run_id:
         return False
     verify_time, cancel_time = _as_utc(record.verify_time), _as_utc(record.cancel_time)
     if not start <= verify_time <= cancel_time < end:
         return False
     raw = record.raw_payload or {}
-    if (source_text(first(raw, "verify_id", "id")) != record.verify_id
-            or source_text(first(raw, "coupon_id", "certificate_id", "code")) != record.coupon_id
-            or source_datetime(raw.get("verify_time")) != verify_time
-            or source_datetime(raw.get("cancel_time")) != cancel_time):
+    return (
+        source_text(first(raw, "verify_id", "id")) == record.verify_id
+        and source_text(first(raw, "coupon_id", "certificate_id", "code")) == record.coupon_id
+        and source_datetime(raw.get("verify_time")) == verify_time
+        and source_datetime(raw.get("cancel_time")) == cancel_time
+    )
+
+
+def _unbooked_same_month_cancellation(
+    session: Session, record: RawDouyinVerifyRecord, month: str, *, retained_verify: RawDouyinVerifyRecord | None = None,
+) -> bool:
+    """Certify every unbooked cancellation, preserving a proven later redemption."""
+    start, end = _accounting_month_bounds(month)
+    if not _cancellation_source_matches(record, start, end):
         return False
-    alternate_query = select(RawDouyinVerifyRecord.verify_id).where(
+    alternate_query = select(RawDouyinVerifyRecord).where(
         RawDouyinVerifyRecord.coupon_id == record.coupon_id,
         RawDouyinVerifyRecord.verify_id != record.verify_id,
         RawDouyinVerifyRecord.verify_time < end,
@@ -7278,11 +7287,14 @@ def _unbooked_same_month_cancellation(
     fee_history = select(SettlementFeeResult.fee_result_id).where(
         SettlementFeeResult.coupon_id == record.coupon_id,
     )
+    latest_allowed_cancellation = end
     if (retained_verify is not None and retained_verify.coupon_id == record.coupon_id
             and retained_verify.verify_time is not None and retained_verify.cancel_time is None
+            and record.cancel_time is not None
             and _normalized(retained_verify.verify_status) in VALID_VERIFY_STATUSES
-            and cancel_time < _as_utc(retained_verify.verify_time) < end):
+            and _as_utc(record.cancel_time) < _as_utc(retained_verify.verify_time) < end):
         alternate_query = alternate_query.where(RawDouyinVerifyRecord.verify_id != retained_verify.verify_id)
+        latest_allowed_cancellation = _as_utc(retained_verify.verify_time)
         fee_history = fee_history.where(or_(
             SettlementFeeResult.qualifying_verify_id.is_distinct_from(retained_verify.verify_id),
             SettlementFeeResult.qualifying_verify_time.is_distinct_from(retained_verify.verify_time),
@@ -7290,7 +7302,12 @@ def _unbooked_same_month_cancellation(
     fee_adjustment = select(SettlementFeeAdjustment.adjustment_id).where(
         SettlementFeeAdjustment.coupon_id == record.coupon_id,
     ).exists()
-    return not session.scalar(select(or_(alternate_query.exists(), fee_history.exists(), fee_adjustment)))
+    if session.scalar(select(or_(fee_history.exists(), fee_adjustment))):
+        return False
+    return all(
+        _cancellation_source_matches(event, start, latest_allowed_cancellation)
+        for event in session.scalars(alternate_query)
+    )
 
 
 def _record_unbooked_cancellation(

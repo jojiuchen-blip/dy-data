@@ -1400,7 +1400,9 @@ def run_incremental_clue_materialization(
             batch = claim_clue_materialization_batch(
                 claim_session,
                 scope=scope,
-                limit=safe_batch_size,
+                # Center notifications run after each page commits. Their time
+                # must not consume the lease of a later, unstarted item.
+                limit=1 if phase == "center" else safe_batch_size,
                 lease_token=token,
                 lease_seconds=lease_seconds,
                 phase=phase,
