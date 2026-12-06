@@ -275,13 +275,16 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     readable_statement_ids = set(session.scalars(select(SettlementStatement.statement_id).where(
         SettlementStatement.statement_id.in_(visible), _visible_billing_statement_condition(),
     )))
-    ready_on_page = set()
+    ready_by_direction = {"PROMOTION": set(), "MANAGEMENT": set()}
     period = _period_snapshot(session, settlement_head)
     for bill in bills:
         if (bill.store_id in stores_with_eligible_accounts and bill.statement_id in readable_statement_ids
                 and availability(period, month, store_id=bill.store_id)["monthly_ready"]):
-            if set(_statement_confirmable_amounts(session, bill)) == {"PROMOTION", "MANAGEMENT"}:
-                ready_on_page.add(bill.store_id)
+            amounts = _statement_confirmable_amounts(session, bill)
+            for direction_name, direction_code in (("PROMOTION", 1), ("MANAGEMENT", 2)):
+                if amounts.get(direction_name) is not None and (bill.statement_id, direction_code) not in confirmed_directions:
+                    ready_by_direction[direction_name].add(bill.store_id)
+    promotion_ready, management_ready = ready_by_direction["PROMOTION"], ready_by_direction["MANAGEMENT"]
     source = settlement._sparse_authority_source((month,))
     priced = {
         store_id
@@ -550,7 +553,10 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_statements_with_visibility_receipt": len(visibility_receipts),
         "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
         "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
-        "visible_pending_stores_ready_to_confirm_on_the_page": len(ready_on_page),
+        "visible_pending_stores_ready_to_confirm_on_the_page": len(promotion_ready | management_ready),
+        "visible_pending_stores_ready_to_confirm_both_directions": len(promotion_ready & management_ready),
+        "visible_pending_stores_ready_to_confirm_promotion": len(promotion_ready),
+        "visible_pending_stores_ready_to_confirm_management": len(management_ready),
         "visible_pending_stores_without_a_scoped_store_account": len(pending_store_ids - stores_with_account),
         "visible_pending_stores_without_a_login_ready_store_account": len(stores_with_account - stores_with_active_account),
         "visible_pending_stores_without_confirmation_page_permission": len(stores_with_active_account - stores_with_eligible_accounts),
