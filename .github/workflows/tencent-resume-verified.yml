@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, commission-verified-release]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after]
         default: live
 permissions:
   contents: read
@@ -15,12 +15,12 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "commission-verified-release"]'), inputs.receipt)
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress"]'), inputs.receipt)
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ inputs.receipt == 'commission-after' && '969eef1e388281145825c638057a1303338ad3a7' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: ${{ inputs.receipt == 'commission-after' && '969eef1e388281145825c638057a1303338ad3a7' || startsWith(inputs.receipt, 'roster-') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      TARGET_SHA: ${{ inputs.receipt == 'commission-after' && '334d2c23b150f087eda656161a8a42aac6fd7c63' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue') && '334d2c23b150f087eda656161a8a42aac6fd7c63' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: ${{ inputs.receipt == 'commission-after' && '334d2c23b150f087eda656161a8a42aac6fd7c63' || startsWith(inputs.receipt, 'roster-') && '334d2c23b150f087eda656161a8a42aac6fd7c63' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -327,18 +327,16 @@ jobs:
           logs/ci/dydata104-browser-recovery.xml
         if-no-files-found: error
   verify-offline-release:
-    name: Verify CI for the exact release source
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && (inputs.receipt == 'offline-verified-release' || inputs.receipt == 'commission-verified-release')
+    name: Verify exact offline-checkout release CI
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'offline-verified-release'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && '969eef1e388281145825c638057a1303338ad3a7' || '9433138164147b8057963b9fad844d6cf26d6bb6' }}
-      PREDECESSOR_SHA: ${{ inputs.receipt == 'commission-verified-release' && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || '4ed04978f9621c43d52b24e5deba7cf846389eca' }}
-      CI_RUN: ${{ inputs.receipt == 'commission-verified-release' && '47673471959' || '47647125280' }}
-      EARLIER_RELEASE_RUN: ${{ inputs.receipt == 'commission-verified-release' && '47667568010' || '47645522444' }}
-      APP_BRANCH: ${{ inputs.receipt == 'commission-verified-release' && 'codex/dydata-131-monthly-commission' || 'codex/dydata-125-offline-scan' }}
-      RECEIPT: ${{ inputs.receipt }}
+      RELEASE_SHA: 9433138164147b8057963b9fad844d6cf26d6bb6
+      PREDECESSOR_SHA: 4ed04978f9621c43d52b24e5deba7cf846389eca
+      CI_RUN: '47647125280'
+      EARLIER_RELEASE_RUN: '47645522444'
     services:
       postgres:
         image: postgres:16
@@ -355,8 +353,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
-        ref: ${{ env.RELEASE_SHA }}
-        fetch-depth: 6
+        ref: 9433138164147b8057963b9fad844d6cf26d6bb6
+        fetch-depth: 2
         persist-credentials: false
     - name: Verify completed CI for the exact release source
       env:
@@ -364,12 +362,7 @@ jobs:
       run: |
         set -euo pipefail
         test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-        if [[ "$RECEIPT" == commission-verified-release ]]; then
-          git merge-base --is-ancestor "$PREDECESSOR_SHA" "$RELEASE_SHA"
-          test "$(git rev-list --count "$PREDECESSOR_SHA..$RELEASE_SHA")" = 5
-        else
-          test "$(git rev-parse HEAD^)" = "$PREDECESSOR_SHA"
-        fi
+        test "$(git rev-parse HEAD^)" = "$PREDECESSOR_SHA"
         git diff --exit-code "$PREDECESSOR_SHA" "$RELEASE_SHA" -- .github/workflows deploy scripts/stage_deploy_source.py
         gh run view "$CI_RUN" --json headSha,headBranch,event,workflowName,status,conclusion,jobs > "$RUNNER_TEMP/exact-release-ci.json"
         gh run view "$EARLIER_RELEASE_RUN" --json headSha,status,conclusion,jobs > "$RUNNER_TEMP/earlier-release.json"
@@ -381,14 +374,10 @@ jobs:
         receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "exact-release-ci.json").read_text())
         prior = json.loads((Path(os.environ["RUNNER_TEMP"]) / "earlier-release.json").read_text())
         assert prior["headSha"] == os.environ["PREDECESSOR_SHA"]
-        assert prior["status"] == "completed"
-        deployment = next(job for job in prior["jobs"] if job["name"] == "Deploy Tencent Lighthouse")
-        if os.environ["RECEIPT"] == "commission-verified-release":
-            assert prior["conclusion"] == deployment["conclusion"] == "success"
-        else:
-            assert prior["conclusion"] == "failure" and deployment["conclusion"] == "skipped"
+        assert prior["status"] == "completed" and prior["conclusion"] == "failure"
+        assert next(job for job in prior["jobs"] if job["name"] == "Deploy Tencent Lighthouse")["conclusion"] == "skipped"
         assert receipt["headSha"] == os.environ["RELEASE_SHA"]
-        assert receipt["headBranch"] == os.environ["APP_BRANCH"]
+        assert receipt["headBranch"] == "codex/dydata-125-offline-scan"
         assert receipt["workflowName"] == "CI/CD" and receipt["event"] == "workflow_dispatch"
         assert receipt["status"] == "completed" and receipt["conclusion"] == "success"
         verify = next(job for job in receipt["jobs"] if job["name"] == "Verify")
@@ -450,7 +439,7 @@ jobs:
     if: >-
       always() && !cancelled() && github.ref == 'refs/heads/codex/dydata-128-production-resume' &&
       ((inputs.receipt == 'release-tested-runtime' && needs.verify-test-only-release.result == 'success') ||
-      ((inputs.receipt == 'offline-verified-release' || inputs.receipt == 'commission-verified-release') && needs.verify-offline-release.result == 'success'))
+      (inputs.receipt == 'offline-verified-release' && needs.verify-offline-release.result == 'success'))
     timeout-minutes: 90
     env:
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -461,8 +450,8 @@ jobs:
       DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
-      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && '969eef1e388281145825c638057a1303338ad3a7' || inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
-      PREDECESSOR_SHA: ${{ inputs.receipt == 'commission-verified-release' && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || inputs.receipt == 'offline-verified-release' && '825f90ad35391a1dbd857c126db33acfdf46108f' || '' }}
+      RELEASE_SHA: ${{ inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      PREDECESSOR_SHA: ${{ inputs.receipt == 'offline-verified-release' && '825f90ad35391a1dbd857c126db33acfdf46108f' || '' }}
     steps:
     - name: Check out the exact release source
       uses: actions/checkout@v4
