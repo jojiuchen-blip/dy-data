@@ -1,4 +1,6 @@
 """Read seller evidence in its original identity namespace."""
+import hashlib
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -20,7 +22,14 @@ DAILY_DOUYIN_ID_PATH = "daily_roster.douyin_id"
 ORDER_UID_PAIR_PATH = "order.transfer_uid.douyin_id"
 TRANSFER_UID_PATHS = ("sale_info.transfer_uid", "order_sale_info.transfer_uid")
 DAILY_ROSTER_SOURCE = "daily_sale_identity"
-DAILY_ROSTER_POLICY = "settlement-daily-sale-identity-v1"
+DAILY_ROSTER_PREFIX = "sale-identity-roster-"
+LEGACY_DAILY_ROSTER_POLICY = "settlement-daily-sale-identity-v1"
+DAILY_ROSTER_POLICY = "settlement-daily-sale-identity-v2"
+ROSTER_NAME_FIELDS = ("douyin_id", "douyin_nickname")
+ROSTER_CHANGE_FIELDS = (
+    *ROSTER_NAME_FIELDS, "douyin_uid", "account_id", "poi_id", "store_id",
+    "account_type", "binding_status", "qualification_status",
+)
 VERIFIED_ID_PATHS = (*OFFICIAL_ORDER_ID_PATHS, CLUE_DOUYIN_ID_PATH, DAILY_DOUYIN_ID_PATH, ORDER_UID_PAIR_PATH)
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -132,58 +141,152 @@ def shanghai_day(value: datetime) -> date:
 
 
 def daily_roster_id(day: date) -> str:
-    return f"sale-identity-roster-{day.isoformat()}"
+    return DAILY_ROSTER_PREFIX + day.isoformat()
 
 
-def capture_daily_roster(session: Session, *, records, source_run_id: str, captured_at: datetime) -> str | None:
-    """Keep a compact, immutable record of one complete workbook each day."""
-    from apps.worker.account_qualification import _insert_once, digest
+def _daily_roster_snapshot(session: Session, content_sha256: str) -> AccountQualificationSnapshot:
+    from apps.worker.account_qualification import digest
+
+    snapshot = session.get(AccountQualificationSnapshot, content_sha256)
+    if (snapshot is None or snapshot.policy_version not in {DAILY_ROSTER_POLICY, LEGACY_DAILY_ROSTER_POLICY}
+            or digest({"policy": snapshot.policy_version, "records": snapshot.records_json}) != content_sha256):
+        raise SaleIdentityError("qualification_daily_roster_source_digest_mismatch")
+    return snapshot
+
+
+def _uids_by_handle(records: list[dict]) -> dict[str, set[str | None]]:
+    results = {}
+    for row in records:
+        if handle := text(row.get("douyin_id")):
+            results.setdefault(handle, set()).add(text(row.get("douyin_uid")))
+    return results
+
+
+def _roster_bindings(
+    records: list[dict], fields: tuple[str, ...], *, compare_uids: bool, fallback_handles: set[str],
+) -> dict[tuple[str, str], list[dict]]:
+    entries = {}
+    for row in records:
+        handle = text(row.get("douyin_id"))
+        uid = text(row.get("douyin_uid")) if compare_uids else None
+        key = ("douyin_uid", uid) if uid and handle not in fallback_handles else ("douyin_id", handle)
+        if key[1]:
+            projected = tuple(row.get(field) for field in fields)
+            entries.setdefault(key, set()).add(projected)
+    return {
+        key: [dict(zip(fields, values)) for values in sorted(bindings, key=lambda row: tuple("" if item is None else str(item) for item in row))]
+        for key, bindings in entries.items()
+    }
+
+
+def _daily_roster_changes(previous: AccountQualificationSnapshot, current: list[dict], day: date) -> list[dict]:
+    has_full_predecessor = previous.policy_version == DAILY_ROSTER_POLICY
+    prior_rows = previous.records_json
+    if not has_full_predecessor:
+        prior_rows = [{"douyin_id": row["douyin_id"], "douyin_nickname": row["nickname"]} for row in prior_rows]
+    fields = ROSTER_CHANGE_FIELDS if has_full_predecessor else ROSTER_NAME_FIELDS
+    prior_uids, current_uids = _uids_by_handle(prior_rows), _uids_by_handle(current)
+    fallback_handles = set()
+    for handle in prior_uids.keys() & current_uids.keys():
+        observed_uids = prior_uids[handle] | current_uids[handle]
+        if None in observed_uids and len(observed_uids) <= 2:
+            fallback_handles.add(handle)
+    before = _roster_bindings(prior_rows, fields, compare_uids=has_full_predecessor, fallback_handles=fallback_handles)
+    after = _roster_bindings(current, fields, compare_uids=has_full_predecessor, fallback_handles=fallback_handles)
+    return [
+        {"identity_field": key[0], "identity": key[1], "first_observed_on": day.isoformat(),
+         "before": before.get(key, []), "after": after.get(key, [])}
+        for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)
+    ]
+
+
+def capture_daily_roster(session: Session, *, records: list[dict], source_run_id: str, captured_at: datetime) -> str | None:
+    """Keep the first certified workbook and the changes observed each day."""
+    from apps.worker.account_qualification import (
+        MAX_SNAPSHOT_BYTES, _insert_once, canonical_bytes, canonical_records,
+        digest, lock_observation_writes, utc,
+    )
     from apps.worker.browser_exports.backend_aweme_proof import is_complete_export_task
 
     proof = getattr(records, "proof", {})
     task = proof.get("export_task")
     if (getattr(records, "source_type", None) != "backend_workbook"
             or proof.get("complete") is not True or proof.get("record_count") != len(records)
-            or not is_complete_export_task(task)):
+            or not records or not is_complete_export_task(task)):
         return None
     metadata = task["completed_task"]
     started = datetime.fromtimestamp(metadata["generate_start_time"], UTC)
     ended = datetime.fromtimestamp(metadata["generate_complete_time"], UTC)
     day = shanghai_day(ended)
-    if shanghai_day(started) != day or shanghai_day(captured_at) != day or ended > captured_at:
+    if shanghai_day(started) != day or shanghai_day(captured_at) != day or ended > utc(captured_at):
         return None
     observation_id = daily_roster_id(day)
     if session.get(AccountQualificationObservation, observation_id) is not None:
         return observation_id
+    identities = canonical_records(records, allow_unverified_qualification=True)
+    encoded = canonical_bytes({"policy": DAILY_ROSTER_POLICY, "records": identities})
+    content = hashlib.sha256(encoded).hexdigest() if len(encoded) <= MAX_SNAPSHOT_BYTES else None
+
+    lock_observation_writes(session)
+    observation = AccountQualificationObservation
+    if session.get(observation, observation_id) is not None:
+        return observation_id
+    previous = session.scalar(select(observation).where(
+        observation.observation_id >= DAILY_ROSTER_PREFIX, observation.observation_id < observation_id,
+        observation.source_type == DAILY_ROSTER_SOURCE, observation.state == "success",
+        observation.complete.is_(True), observation.content_sha256.is_not(None),
+    ).order_by(observation.observation_id.desc()).limit(1))
+    evidence = {
+        "export_task": task, "workbook_sha256": proof.get("workbook_sha256"), "record_count": len(records),
+        "source_columns": proof.get("source_columns", {}), "full_content_sha256": content,
+        "previous_observation_id": None, "changes": [],
+    }
+    if content is None:
+        evidence["full_capture_error"] = "qualification_snapshot_size_limit"
+        logging.getLogger(__name__).warning("daily_sale_identity_capture_rejected: qualification_snapshot_size_limit")
+    if previous is not None and content is not None:
+        evidence["previous_observation_id"] = previous.observation_id
+        try:
+            previous_content = previous.proof_json.get("full_content_sha256") or previous.content_sha256
+            previous_snapshot = _daily_roster_snapshot(session, previous_content)
+        except SaleIdentityError as exc:
+            evidence["comparison_error"] = str(exc)
+            logging.getLogger(__name__).warning("daily_sale_identity_comparison_failed: %s", exc)
+        else:
+            evidence["changes"] = _daily_roster_changes(previous_snapshot, identities, day)
+
+    if content is not None:
+        _insert_once(session, AccountQualificationSnapshot, dict(
+            content_sha256=content, records_json=identities, record_count=len(identities),
+            policy_version=DAILY_ROSTER_POLICY,
+        ), "content_sha256")
+    # Keep the immutable nickname index readable by the previous release.
+    # The same observation also holds the checked digest of the full evidence.
     pairs = {(name, text(record.get("douyin_id"))) for record in records
-             if (name := text(record.get("douyin_nickname")))}
-    if not pairs:
-        return None
-    identities = [{"nickname": name, "douyin_id": handle}
-                  for name, handle in sorted(pairs, key=lambda pair: (pair[0], pair[1] or ""))]
-    content = digest({"policy": DAILY_ROSTER_POLICY, "records": identities})
-    _insert_once(session, AccountQualificationSnapshot, dict(content_sha256=content, records_json=identities,
-                 record_count=len(identities), policy_version=DAILY_ROSTER_POLICY), "content_sha256")
-    _insert_once(session, AccountQualificationObservation, dict(
+             if (name := str(record.get("douyin_nickname") or "").strip())}
+    names = [{"nickname": name, "douyin_id": handle}
+             for name, handle in sorted(pairs, key=lambda pair: (pair[0], pair[1] or ""))]
+    names_digest = digest({"policy": LEGACY_DAILY_ROSTER_POLICY, "records": names})
+    _insert_once(session, AccountQualificationSnapshot, dict(
+        content_sha256=names_digest, records_json=names, record_count=len(names),
+        policy_version=LEGACY_DAILY_ROSTER_POLICY,
+    ), "content_sha256")
+    _insert_once(session, observation, dict(
         observation_id=observation_id, source_run_id=source_run_id, source_type=DAILY_ROSTER_SOURCE,
-        started_at=started, ended_at=ended, state="success", complete=True, content_sha256=content,
-        proof_json={"export_task": task, "workbook_sha256": proof.get("workbook_sha256"), "record_count": len(records)},
+        started_at=started, ended_at=ended, state="success", complete=True, content_sha256=names_digest, proof_json=evidence,
     ), "observation_id")
     return observation_id
 
 
 def daily_roster_names(session: Session, content_sha256: str) -> dict[str, set[str | None]]:
-    from apps.worker.account_qualification import digest
-
     cache = session.info.setdefault("daily_sale_identity_rosters", {})
     if content_sha256 not in cache:
-        snapshot = session.get(AccountQualificationSnapshot, content_sha256)
-        if (snapshot is None or snapshot.policy_version != DAILY_ROSTER_POLICY
-                or digest({"policy": DAILY_ROSTER_POLICY, "records": snapshot.records_json}) != content_sha256):
-            raise SaleIdentityError("qualification_daily_roster_source_digest_mismatch")
+        snapshot = _daily_roster_snapshot(session, content_sha256)
+        name_field = "nickname" if snapshot.policy_version == LEGACY_DAILY_ROSTER_POLICY else "douyin_nickname"
         names = {}
         for row in snapshot.records_json:
-            names.setdefault(row["nickname"], set()).add(row["douyin_id"])
+            if name := row.get(name_field):
+                names.setdefault(name, set()).add(text(row.get("douyin_id")))
         cache[content_sha256] = names
     return cache[content_sha256]
 

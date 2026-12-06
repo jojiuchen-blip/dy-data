@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon
 from apps.worker.account_qualification import order_sale_name
-from apps.worker.collectors.orders import collect_orders
+from apps.worker.collectors.orders import collect_orders, order_sale_channel_source
 from apps.worker.collectors.types import CollectionWindow
 
 
@@ -70,6 +71,24 @@ def test_order_collector_preserves_literal_sales_nickname_suffix(db_session: Ses
     order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-1"))
     assert order.owner_account_name == "Sales.0"
     assert order_sale_name(order) == ("order_sale_info.transfer_nickName", "Sales.0")
+
+
+@pytest.mark.parametrize("malformed_channel", (False, {}, [], 1, "1.0", "-1"))
+def test_order_collector_keeps_malformed_original_channel_unknown(db_session: Session, malformed_channel):
+    class MalformedChannelClient(FakeOrderClient):
+        def iter_orders(self, start, end):
+            for order in super().iter_orders(start, end):
+                order["sale_channel"] = malformed_channel
+                yield order
+
+    collect_orders(db_session, MalformedChannelClient(), window(), source_run_id="malformed-sale-channel")
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-1"))
+    assert order.raw_payload["sale_channel"] == malformed_channel
+    assert order.sale_channel_normalized == "unknown"
+
+
+def test_order_channel_reads_nested_source_after_blank_top_level_field():
+    assert order_sale_channel_source({"sale_channel": "  ", "sale_info": {"channel": "short_video"}}) == "short_video"
 
 
 def test_collect_orders_upserts_orders_and_coupons_idempotently(db_session: Session):
