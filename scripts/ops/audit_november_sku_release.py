@@ -8,15 +8,18 @@ import json
 import signal
 from unittest.mock import patch
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.orm import load_only
 
+from apps.api.dy_api.access_control import effective_page_keys, required_page_keys_for_api_path
+from apps.api.dy_api.auth import user_store_ids
 from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     DataQualityIssue, RawDouyinOrderCoupon, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
-    SettlementStatementConfirmation, SettlementStatementVisibility,
+    SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
 )
 from apps.worker import monthly_close_scope as scope_module, settlement
 from apps.worker.account_qualification import frozen_version
@@ -104,10 +107,30 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     financial_overlap = len(excluded_keys.intersection(overlap))
     args = dict(month=month, calculation_run_id=source_close.source_job_id,
                 qualification_version_id=version.version_id, coupon_ids=cohort)
-    before = scope_module.inspect_month_close_scope(session, **args)
-    with patch.object(scope_module, "_is_confirmed_exclusion",
-                      lambda issue: issue.issue_id in new_exclusions or originally_excluded(issue)):
-        after = scope_module.inspect_month_close_scope(session, **args)
+    locate = lru_cache(maxsize=None)(scope_module._exact_issue_stores)
+    with patch.object(scope_module, "_exact_issue_stores", locate):
+        before = scope_module.inspect_month_close_scope(session, **args)
+        with patch.object(scope_module, "_is_confirmed_exclusion",
+                          lambda issue: issue.issue_id in new_exclusions or originally_excluded(issue)):
+            after = scope_module.inspect_month_close_scope(session, **args)
+    remaining = {}
+    for issue in session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.source_run_id == source_close.source_job_id,
+        DataQualityIssue.severity == "error",
+    )):
+        if issue.issue_id in new_exclusions or originally_excluded(issue):
+            continue
+        context = issue.raw_context_json or {}
+        direction = context.get("fee_direction")
+        drift = (issue.issue_type == scope_module.DRIFT_ISSUE_TYPE
+                 and context.get("reason_code") == "monthly_personal_exclusion_fee_history_changed")
+        stores = (locate(session, issue.coupon_id, direction, month=month, verify_id=context.get("verify_id"))
+                  if issue.coupon_id and direction in (1, 2) and not drift else None)
+        if not stores:
+            remaining.setdefault((issue.coupon_id, direction), set()).add(issue.issue_type)
+    unlocated_reasons = Counter(
+        next(iter(reasons)) if len(reasons) == 1 else "multiple_reasons" for reasons in remaining.values()
+    )
 
     bills = list(session.scalars(select(SettlementStatement).where(
         SettlementStatement.statement_month == month,
@@ -140,8 +163,24 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         direction: sum((statement_id, direction) not in confirmed_directions for statement_id in visible)
         for direction in (1, 2)
     }
-    pending_stores = sum(any((bill.statement_id, d) not in confirmed_directions for d in (1, 2))
-                         for bill in bills if bill.statement_id in visible)
+    pending_store_ids = {
+        bill.store_id for bill in bills if bill.statement_id in visible
+        and any((bill.statement_id, d) not in confirmed_directions for d in (1, 2))
+    }
+    linked = select(UserStoreScope.user_id).where(UserStoreScope.store_id.in_(pending_store_ids))
+    users = session.scalars(select(User).options(load_only(
+        User.user_id, User.role, User.store_scope_mode, User.org_scope,
+    )).where(
+        User.role == "store", User.status == "active", User.is_initialized.is_(True),
+        or_(User.user_id.in_(linked), User.store_scope_mode == "all", User.org_scope.is_not(None)),
+    ))
+    pages = required_page_keys_for_api_path("/api/v1/store-settlements/receipt/confirmations", "POST")
+    stores_with_eligible_accounts = set()
+    for user in users:
+        if pages and not set(pages).intersection(effective_page_keys(session, user)):
+            continue
+        scope = pending_store_ids if user.store_scope_mode == "all" else set(user_store_ids(session, user.user_id))
+        stores_with_eligible_accounts.update(pending_store_ids & scope)
     source = settlement._sparse_authority_source((month,))
     priced = {
         store_id
@@ -155,6 +194,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     priced_unissued = priced - issued
 
     digest_matches = None
+    digest_error = None
     if compare_digest:
         try:
             with session.begin_nested():
@@ -164,9 +204,10 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                         _calculation_inputs_digest(session, month, revisions, monthly=True)
                         == source_close.source_input_sha256
                     )
-        except Exception:
-            # Main transaction remains usable after rolling back this bounded comparison.
+        except Exception as error:
+            # Preserve the bounded replay if the separate input comparison cannot finish.
             digest_matches = None
+            digest_error = type(error).__name__
 
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -174,6 +215,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "receipt_updated_at": source_close.updated_at.isoformat(),
         "standalone_month": standalone,
         "source_digest_matches_receipt": digest_matches,
+        "source_digest_error": digest_error,
         "primary_coupon_count": len(cohort),
         "issued_stores": len(issued),
         "pending_statement_status": statuses[2],
@@ -199,7 +241,12 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "can_publish_automatically_after_sku": after.can_publish and standalone,
         "visible_statements": len(visible),
         "visible_statements_with_visibility_receipt": len(visibility_receipts),
-        "visible_stores_with_unconfirmed_direction": pending_stores,
+        "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
+        "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
+        "unlocated_reasons": dict(unlocated_reasons),
+        "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
+        "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))
+                              if session.get_bind().dialect.name == "postgresql" else None),
         "visible_pending_promotion": pending_directions[1],
         "visible_pending_management": pending_directions[2],
         "confirmed_promotion": confirmations[1],
