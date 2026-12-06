@@ -1,9 +1,11 @@
 """Read the live November receipt and replay the SKU exclusion without writing bills."""
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
+from importlib import import_module
 import json
+from pathlib import Path
 import re
 import signal
 import sys
@@ -190,6 +192,17 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         cancellation_findings["no_fee_history_and_timely_same_month_cancellation"] += bool(
             same_month and not history and raw_cancel_time
             and settlement._as_utc(raw_cancel_time) == settlement._as_utc(verify.cancel_time))
+        if reason & {"dual_fee_cancelled_verify_event_unproven", "dual_fee_cancelled_verify_basis_unproven"}:
+            verify_month_start, verify_month_end = settlement._accounting_month_bounds(month)
+            other_events = list(session.scalars(select(RawDouyinVerifyRecord).where(
+                RawDouyinVerifyRecord.coupon_id == coupon_id,
+                RawDouyinVerifyRecord.verify_id != verify.verify_id,
+                RawDouyinVerifyRecord.verify_time >= verify_month_start,
+                RawDouyinVerifyRecord.verify_time < verify_month_end,
+            )))
+            cancellation_findings["has_other_events_in_month"] += bool(other_events)
+            cancellation_findings["has_multiple_other_events_in_month"] += len(other_events) > 1
+            cancellation_findings["has_another_cancelled_event_in_month"] += any(event.cancel_time for event in other_events)
         if same_month and not history and verify.poi_id:
             coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
             order = settlement._raw_order_for_coupon(session, coupon) if coupon is not None else None
@@ -237,18 +250,25 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     }
     linked = select(UserStoreScope.user_id).where(UserStoreScope.store_id.in_(pending_store_ids))
     users = session.scalars(select(User).options(load_only(
-        User.user_id, User.role, User.store_scope_mode, User.org_scope,
+        User.user_id, User.role, User.store_scope_mode, User.org_scope, User.status, User.is_initialized,
     )).where(
-        User.role == "store", User.status == "active", User.is_initialized.is_(True),
+        User.role == "store",
         or_(User.user_id.in_(linked), User.store_scope_mode == "all", User.org_scope.is_not(None)),
     ))
     pages = required_page_keys_for_api_path("/api/v1/store-settlements/receipt/confirmations", "POST")
+    assert pages, "Store confirmation page permission route did not resolve"
+    stores_with_account = set()
+    stores_with_active_account = set()
     stores_with_eligible_accounts = set()
     for user in users:
-        if pages and not set(pages).intersection(effective_page_keys(session, user)):
-            continue
         scope = pending_store_ids if user.store_scope_mode == "all" else set(user_store_ids(session, user.user_id))
-        stores_with_eligible_accounts.update(pending_store_ids & scope)
+        covered = pending_store_ids & scope
+        stores_with_account.update(covered)
+        if user.status != "active" or not user.is_initialized or not covered:
+            continue
+        stores_with_active_account.update(covered)
+        if set(pages).intersection(effective_page_keys(session, user)):
+            stores_with_eligible_accounts.update(covered)
     source = settlement._sparse_authority_source((month,))
     priced = {
         store_id
@@ -430,10 +450,20 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     candidate_digest["plan_error"] = type(error).__name__
             candidate_digest["seconds"] = round(monotonic() - started, 2)
 
+    exclusions = Counter()
+    for issue in session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.source_run_id == source_close.source_job_id,
+        DataQualityIssue.severity == "info",
+    )):
+        if scope_module._is_confirmed_exclusion(issue):
+            reason = (issue.raw_context_json or {}).get("reason_code") or issue.issue_type
+            exclusions[reason] += 1
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
         "month": month,
         "receipt_updated_at": source_close.updated_at.isoformat(),
+        "receipt_job_id": source_close.source_job_id,
+        "receipt_complete": source_close.is_complete,
         "standalone_month": standalone,
         "source_digest_matches_receipt": digest_matches,
         "source_digest_error": digest_error,
@@ -464,6 +494,10 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_statements_with_visibility_receipt": len(visibility_receipts),
         "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
         "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
+        "visible_pending_stores_without_a_scoped_store_account": len(pending_store_ids - stores_with_account),
+        "visible_pending_stores_without_an_active_initialized_store_account": len(stores_with_account - stores_with_active_account),
+        "visible_pending_stores_without_confirmation_page_permission": len(stores_with_active_account - stores_with_eligible_accounts),
+        "confirmed_exclusion_issue_rows": dict(exclusions),
         "unlocated_reasons": dict(unlocated_reasons),
         "unlocated_account_reasons": dict(account_findings),
         "unlocated_cancellation_evidence": dict(cancellation_findings),
@@ -496,20 +530,32 @@ def runtime_state(session, month: str) -> dict:
     jobs = list(session.scalars(select(JobRun).where(
         JobRun.job_id.startswith("settlement-month-close-" + month + "-"),
     ).order_by(JobRun.started_at.desc(), JobRun.job_id.desc()).limit(5)))
+    export_jobs = list(session.scalars(select(JobRun).where(
+        JobRun.started_at > datetime.now(timezone.utc) - timedelta(days=3),
+        or_(JobRun.job_name == "backend_aweme_export",
+            JobRun.metadata_json["target"].as_string() == "backend_aweme_export"),
+    ).order_by(JobRun.started_at.desc()).limit(3)))
+    def job_state(job):
+        return {"job_id": job.job_id, "status": job.status, "current_stage": job.current_stage,
+                "started_at": job.started_at.isoformat(),
+                "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+                "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
     return {
         "monthly_enabled": monthly_settlement_enabled(),
         "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count")}
                               if last_daily is not None else None),
-        "monthly_jobs": [
-            {"job_id": job.job_id, "status": job.status, "current_stage": job.current_stage,
-             "started_at": job.started_at.isoformat(), "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
-            for job in jobs
-        ],
+        "monthly_jobs": [job_state(job) for job in jobs],
+        "recent_account_exports": [job_state(job) for job in export_jobs],
     }
 
 
 if __name__ == "__main__":
     signal.alarm(260)
+    worker_hashes = globals().get("expected_worker_hashes", {})
+    for module, expected in worker_hashes.items():
+        path = Path(import_module(module).__file__)
+        if sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Unexpected deployed source for {module}")
     factory = get_session_factory()
     if factory is None:
         raise SystemExit("production database unavailable")
@@ -519,6 +565,7 @@ if __name__ == "__main__":
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
         report = audit(session, "2026-11", compare_digest=False)
+        report["verified_worker_source_modules"] = sorted(worker_hashes)
         try:
             with session.begin_nested():
                 report["runtime"] = runtime_state(session, "2026-11")
