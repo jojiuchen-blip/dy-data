@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, candidate, same-month-precheck, account-export-status]
+        options: [live, runtime, candidate, same-month-precheck, account-export-status]
         default: live
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      TARGET_SHA: ${{ inputs.receipt == 'live' && '2da474eeffcf334b893750bb37b26ecdbb81992a' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime') && '2da474eeffcf334b893750bb37b26ecdbb81992a' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
       CANDIDATE_SHA: 2da474eeffcf334b893750bb37b26ecdbb81992a
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -101,6 +101,7 @@ jobs:
               cat scripts/ops/audit_november_sku_release.py
             else
               printf 'expected_worker_hashes = {}\n'
+              if [[ "$RECEIPT" == runtime ]]; then printf 'runtime_only = True\n'; fi
               for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close apps/worker/browser_exports/backend_aweme; do
                 hash="$(git show "$CANDIDATE_SHA:$module.py" | sha256sum | cut -d ' ' -f 1)"
                 printf "expected_worker_hashes['%s'] = '%s'\n" "${module//\//.}" "$hash"

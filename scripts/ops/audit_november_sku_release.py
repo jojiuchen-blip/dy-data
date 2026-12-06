@@ -540,9 +540,17 @@ def runtime_state(session, month: str) -> dict:
         return {"job_id": job.job_id, "status": job.status, "current_stage": job.current_stage,
                 "started_at": job.started_at.isoformat(),
                 "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+                "error_code": job.error_code,
+                "heartbeat_at": job.heartbeat_at.isoformat() if job.heartbeat_at else None,
+                "progress": [job.progress_current, job.progress_total],
                 "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
+    current = session.get(SettlementMonthClose, month)
     return {
         "monthly_enabled": monthly_settlement_enabled(),
+        "month_receipt": ({"job_id": current.source_job_id, "is_complete": current.is_complete,
+                           "updated_at": current.updated_at.isoformat(),
+                           "unscoped_issue_count": current.unscoped_issue_count,
+                           "blocked_store_count": len(current.blocked_store_ids)} if current is not None else None),
         "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count")}
                               if last_daily is not None else None),
         "monthly_jobs": [job_state(job) for job in jobs],
@@ -565,7 +573,7 @@ if __name__ == "__main__":
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
-        report = audit(session, "2026-11", compare_digest=False)
+        report = {} if globals().get("runtime_only") else audit(session, "2026-11", compare_digest=False)
         report["verified_worker_source_modules"] = sorted(worker_hashes)
         try:
             with session.begin_nested():
