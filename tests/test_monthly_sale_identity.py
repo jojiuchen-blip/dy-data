@@ -25,6 +25,7 @@ def test_verified_order_id_recovers_renamed_seller_through_formal_fee_path(db_se
     order.owner_douyin_uid = "dy-owner"
     order.raw_payload = {
         **order.raw_payload, "owner_account_name": order.owner_account_name,
+        "owner_douyin_uid": order.owner_douyin_uid,
         "order_sale_info": {"transfer_douyin_uid": order.owner_douyin_uid},
     }
     version = seed_month_qualification(db_session, records=[binding(nickname="New Sales Name", poi="poi-verify")])
@@ -46,6 +47,7 @@ def test_conflicting_order_handles_cannot_fall_back_to_a_matching_nickname(db_se
     order = sale_order()
     order.owner_douyin_uid = "dy-owner"
     order.raw_payload.update({
+        "owner_douyin_uid": "dy-owner",
         "sale_info": {"transfer_douyin_uid": "dy-owner"},
         "order_sale_info": {**order.raw_payload["order_sale_info"], "transfer_douyin_uid": "different"},
     })
@@ -117,6 +119,41 @@ def test_same_order_clue_with_exact_author_name_disambiguates_frozen_nickname(db
     db_session.add(_clue("conflicting-author", order_id="exact-order", handle="other-handle"))
     db_session.flush()
     with pytest.raises(qualification.AccountQualificationError, match="qualification_identity_ambiguous"):
+        qualification.qualified_sale_match(db_session, version=version, order=order)
+    assert qualification.frozen_sale_candidate_stores(db_session, version=version, order=order) == {
+        "store-sale", "store-other",
+    }
+
+    db_session.add(_clue("unknown-author", order_id="exact-order", handle="not-in-roster"))
+    db_session.flush()
+    assert qualification.frozen_sale_candidate_stores(db_session, version=version, order=order) is None
+
+
+@pytest.mark.parametrize(("source", "reason"), (
+    ("frozen", "qualification_identity_source_conflict"),
+    ("clue", "qualification_identity_source_conflict"),
+    ("daily", "qualification_sale_name_unmatched"),
+))
+def test_craftsman_cannot_be_attributed_to_a_different_sales_handle(db_session, source, reason):
+    stores(db_session)
+    version = seed_month_qualification(db_session)
+    order = sale_order("Owner Dual" if source == "frozen" else "Previous Name")
+    order.order_id = "craftsman-order"
+    order.owner_douyin_uid = "original-craftsman-handle"
+    order.pay_time = datetime(2026, 10, 10, tzinfo=UTC)
+    order.raw_payload["order_sale_info"].update({
+        "sale_role": "职人", "transfer_douyin_uid": order.owner_douyin_uid,
+    })
+    if source == "clue":
+        db_session.add(_clue("same-order", order_id=order.order_id, handle="dy-owner", name="Previous Name"))
+    if source == "daily":
+        workbook = _certified_workbook(order.pay_time, [binding(nickname="Previous Name")])
+        sale_identity.capture_daily_roster(
+            db_session, records=workbook, source_run_id="daily", captured_at=order.pay_time,
+        )
+    db_session.flush()
+
+    with pytest.raises(qualification.AccountQualificationError, match=reason):
         qualification.qualified_sale_match(db_session, version=version, order=order)
 
 

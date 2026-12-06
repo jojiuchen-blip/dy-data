@@ -55,11 +55,11 @@ from apps.worker.account_qualification import (
     AccountQualificationError, freeze_month, frozen_version,
     month_bounds, _store_evidence,
 )
-from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS
+from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS, ORDER_SALE_ROLE_PATHS
 from apps.worker.priority_scheduler import _day_state, _priority_rows_for_day
 from apps.worker.repositories import upsert_data_quality_issue
 from apps.worker.sale_identity import (
-    CRAFTSMAN_ROLE_PATH, DAILY_ROSTER_SOURCE, TRANSFER_UID_PATHS,
+    DAILY_ROSTER_SOURCE, TRANSFER_UID_PATHS,
     daily_roster_id, daily_roster_names, paired_order_scope, shanghai_day,
 )
 from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerprint_value
@@ -499,7 +499,7 @@ def _calculation_inputs_digest(
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
-          *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, CRAFTSMAN_ROLE_PATH))))
+          *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS))))
     feed(RawDouyinOrderCoupon, in_ids(RawDouyinOrderCoupon.order_id, orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
     feed(RawDouyinVerifyRecord, verify_scope_condition,

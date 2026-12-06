@@ -3297,12 +3297,10 @@ def rebuild_dual_fee_results(
                         directions=directions, context=context,
                     )
                     continue
+            if observation is not None and _unbooked_same_month_cancellation(session, observation, accounting_month):
+                _record_unbooked_cancellation(session, calculation_run_id, coupon, observation, directions)
+                continue
             if unproven_verify is not None and _business_month(unproven_verify.verify_time) == accounting_month:
-                if _unbooked_same_month_cancellation(session, unproven_verify, accounting_month):
-                    _record_unbooked_cancellation(
-                        session, calculation_run_id, coupon, unproven_verify, directions,
-                    )
-                    continue
                 blocked_count += _block_dual_fee(
                     session, calculation_run_id, coupon, order, "dual_fee_cancelled_verify_basis_unproven",
                     "撤销核销记录缺少原核销状态或撤销时间的权威证据，暂不冻结该门店金额。",
@@ -3455,6 +3453,8 @@ def _materialize_dual_fee_direction(
         monthly_verify, unproven_verify = _monthly_verify_for_close(session, coupon.coupon_id, accounting_month)
         if unproven_verify is not None:
             raise NewFeeQuoteError("correction quote has unproven verification evidence")
+        if monthly_verify is not None and _unbooked_same_month_cancellation(session, monthly_verify, accounting_month):
+            raise NewFeeQuoteError("correction quote cannot use an unbooked same-month cancellation")
     verify = monthly_verify if accounting_month is not None else _select_valid_verify_record(session, coupon.coupon_id)
     verify_month = _business_month(verify.verify_time) if verify is not None and verify.verify_time is not None else None
     if verify_month is not None and verify_month >= "2026-10" and (quote_only or accounting_month is None):
@@ -7275,18 +7275,22 @@ def _unbooked_same_month_cancellation(
         RawDouyinVerifyRecord.verify_id != record.verify_id,
         RawDouyinVerifyRecord.verify_time < end,
     )
+    fee_history = select(SettlementFeeResult.fee_result_id).where(
+        SettlementFeeResult.coupon_id == record.coupon_id,
+    )
     if (retained_verify is not None and retained_verify.coupon_id == record.coupon_id
             and retained_verify.verify_time is not None and retained_verify.cancel_time is None
             and _normalized(retained_verify.verify_status) in VALID_VERIFY_STATUSES
             and cancel_time < _as_utc(retained_verify.verify_time) < end):
         alternate_query = alternate_query.where(RawDouyinVerifyRecord.verify_id != retained_verify.verify_id)
-    original_fee = select(SettlementFeeResult.fee_result_id).where(
-        SettlementFeeResult.coupon_id == record.coupon_id,
-    ).exists()
+        fee_history = fee_history.where(or_(
+            SettlementFeeResult.qualifying_verify_id.is_distinct_from(retained_verify.verify_id),
+            SettlementFeeResult.qualifying_verify_time.is_distinct_from(retained_verify.verify_time),
+        ))
     fee_adjustment = select(SettlementFeeAdjustment.adjustment_id).where(
         SettlementFeeAdjustment.coupon_id == record.coupon_id,
     ).exists()
-    return not session.scalar(select(or_(alternate_query.exists(), original_fee, fee_adjustment)))
+    return not session.scalar(select(or_(alternate_query.exists(), fee_history.exists(), fee_adjustment)))
 
 
 def _record_unbooked_cancellation(
@@ -7302,7 +7306,7 @@ def _record_unbooked_cancellation(
         context["retained_verify_id"] = retained_verify.verify_id
     _block_dual_fee(
         session, run_id, coupon, None, SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
-        "核销和撤核发生在同一账期且从未入账，该券本期不计费用。",
+        "核销和撤核发生在同一账期且该次核销从未入账，该次核销不计费用。",
         directions=directions, severity="info", context=context,
     )
 

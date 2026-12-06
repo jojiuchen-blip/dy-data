@@ -13,6 +13,7 @@ from apps.worker.repositories import payload_fingerprint, upsert_order_coupon, u
 ORDER_DOUYIN_ID_PATHS = (
     "owner_douyin_uid", "sale_info.transfer_douyin_uid", "order_sale_info.transfer_douyin_uid",
 )
+ORDER_SALE_ROLE_PATHS = ("sale_role", "sale_info.role", "order_sale_info.sale_role")
 
 
 def order_douyin_id_source(order: dict) -> tuple[str | None, str | None]:
@@ -85,7 +86,7 @@ def collect_orders(
             owner_account_id=text(order_owner_account_source(order)[1]),
             owner_douyin_uid=order_douyin_id_source(order)[1],
             owner_account_name=owner_account_name,
-            sale_role=text(first(order, "sale_role", "sale_info.role", "order_sale_info.sale_role")),
+            sale_role=text(first(order, *ORDER_SALE_ROLE_PATHS)),
             sale_channel=sale_channel_raw,
             sale_channel_raw=sale_channel_raw,
             sale_channel_normalized=_normalize_sale_channel(sale_channel_raw),
