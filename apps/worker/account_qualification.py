@@ -471,14 +471,15 @@ def _qualified_sale_source(
         cutoff = getattr(version, "cutoff_at", None)
         # A declared craftsman uses the existing independent binding review.
         # The order fields alone do not serve as that review's two sources.
-        seller = None
-        if not uses_reviewed_craftsman_identity(order):
-            seller = order_seller(order)
-            if seller is None and cutoff is not None:
-                seller = paired_order_seller(session, order, cutoff_at=cutoff)
+        raw_seller = order_seller(order)
+        is_craftsman = uses_reviewed_craftsman_identity(order)
+        craftsman_handle = raw_seller.douyin_id if is_craftsman and raw_seller else None
+        seller = None if is_craftsman else raw_seller
+        if not is_craftsman and seller is None and cutoff is not None:
+            seller = paired_order_seller(session, order, cutoff_at=cutoff)
         if seller is None:
             source_field, name = order_sale_name(order)
-            if cutoff is not None:
+            if cutoff is not None and not is_craftsman:
                 try:
                     seller = daily_roster_seller(session, order, sale_name=name, cutoff_at=utc(cutoff))
                 except SaleIdentityError as exc:
@@ -499,9 +500,15 @@ def _qualified_sale_source(
                     if seller is None:
                         raise
                 else:
+                    if craftsman_handle and craftsman_handle != rows[0]["douyin_id"]:
+                        raise SaleIdentityError("qualification_identity_source_conflict",
+                                                douyin_ids=(craftsman_handle, rows[0]["douyin_id"]))
                     return rows, source_field, name, None
+        if craftsman_handle and craftsman_handle != seller.douyin_id:
+            raise SaleIdentityError("qualification_identity_source_conflict",
+                                    douyin_ids=(craftsman_handle, seller.douyin_id))
     except SaleIdentityError as exc:
-        raise AccountQualificationError(str(exc)) from exc
+        raise _sale_identity_scope_error(session, version=version, error=exc) from exc
 
     handles = _frozen_roster_index(session, version)[3]
     candidates = handles.get(seller.douyin_id, ())
@@ -521,7 +528,9 @@ def _qualified_sale_source(
     accounts = {row["account_id"] for row in candidates if row.get("account_id")
                 and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"}
     if len(accounts) > 1:
-        raise AccountQualificationError("qualification_identity_ambiguous")
+        raise _sale_identity_scope_error(session, version=version, error=SaleIdentityError(
+            "qualification_identity_ambiguous", douyin_ids=(seller.douyin_id,),
+        ))
     if not accounts:
         raise AccountQualificationError("account_not_qualified_in_frozen_month")
     try:
@@ -600,6 +609,27 @@ def _candidate_store_ids(session: Session, candidates: list[dict], *, evidence=N
     if errors:
         raise AccountQualificationError(errors[0], candidate_store_ids=None if unresolved else frozenset(stores))
     return frozenset(stores)
+
+
+def _sale_identity_scope_error(
+    session: Session, *, version: Version, error: SaleIdentityError,
+) -> AccountQualificationError:
+    """Keep an identity conflict local only when every possible store is proven."""
+    if not error.douyin_ids or None in error.douyin_ids:
+        return AccountQualificationError(str(error))
+    handles = _frozen_roster_index(session, version)[3]
+    candidates = []
+    for handle in error.douyin_ids:
+        eligible = [row for row in handles.get(handle, ()) if row.get("account_id")
+                    and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"]
+        if not eligible:
+            return AccountQualificationError(str(error))
+        candidates.extend(eligible)
+    try:
+        stores = _candidate_store_ids(session, candidates, evidence=_store_evidence(session, version))
+    except AccountQualificationError as exc:
+        stores = exc.candidate_store_ids
+    return AccountQualificationError(str(error), candidate_store_ids=stores)
 
 
 def frozen_sale_candidate_stores(session: Session, *, version: Version, order) -> frozenset[str] | None:

@@ -1,4 +1,5 @@
 """Read seller evidence in its original identity namespace."""
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
@@ -11,14 +12,13 @@ from apps.api.dy_api.models import (
     AccountQualificationObservation, AccountQualificationSnapshot, RawDouyinClue, RawDouyinOrder,
 )
 from apps.worker.collectors.normalizers import get_path, text
-from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS, order_douyin_id_source, order_owner_account_source
+from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS, ORDER_SALE_ROLE_PATHS, order_owner_account_source
 
 OFFICIAL_ORDER_ID_PATHS = ORDER_DOUYIN_ID_PATHS[1:]
 CLUE_DOUYIN_ID_PATH = "clue.author_douyin_id"
 DAILY_DOUYIN_ID_PATH = "daily_roster.douyin_id"
 ORDER_UID_PAIR_PATH = "order.transfer_uid.douyin_id"
 TRANSFER_UID_PATHS = ("sale_info.transfer_uid", "order_sale_info.transfer_uid")
-CRAFTSMAN_ROLE_PATH = "order_sale_info.sale_role"
 DAILY_ROSTER_SOURCE = "daily_sale_identity"
 DAILY_ROSTER_POLICY = "settlement-daily-sale-identity-v1"
 VERIFIED_ID_PATHS = (*OFFICIAL_ORDER_ID_PATHS, CLUE_DOUYIN_ID_PATH, DAILY_DOUYIN_ID_PATH, ORDER_UID_PAIR_PATH)
@@ -27,6 +27,10 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 class SaleIdentityError(ValueError):
     """The seller has conflicting or invalid source evidence."""
+
+    def __init__(self, reason: str, *, douyin_ids: Iterable[str | None] = ()):
+        super().__init__(reason)
+        self.douyin_ids = frozenset(douyin_ids)
 
 
 @dataclass(frozen=True)
@@ -37,16 +41,17 @@ class VerifiedSeller:
 
 
 def uses_reviewed_craftsman_identity(order) -> bool:
-    return get_path(getattr(order, "raw_payload", None) or {}, CRAFTSMAN_ROLE_PATH) == "职人"
+    payload = getattr(order, "raw_payload", None) or {}
+    return any(text(get_path(payload, path)) == "职人" for path in ORDER_SALE_ROLE_PATHS)
 
 
 def order_seller(order) -> VerifiedSeller | None:
     payload = getattr(order, "raw_payload", None) or {}
-    source, value = order_douyin_id_source(payload)
-    if source not in OFFICIAL_ORDER_ID_PATHS:
+    handles = [(path, handle) for path in OFFICIAL_ORDER_ID_PATHS if (handle := text(get_path(payload, path)))]
+    if not handles:
         return None
-    handles = {handle for path in OFFICIAL_ORDER_ID_PATHS if (handle := text(get_path(payload, path)))}
-    if value is None or value != getattr(order, "owner_douyin_uid", None) or handles != {value}:
+    source, value = handles[0]
+    if value != getattr(order, "owner_douyin_uid", None) or any(handle != value for _, handle in handles):
         raise SaleIdentityError("qualification_identity_source_conflict")
     return VerifiedSeller(value, source, (getattr(order, "order_id", ""),))
 
@@ -87,7 +92,7 @@ def paired_order_seller(session: Session, order, *, cutoff_at: datetime) -> Veri
             # One real original source per identity is sufficient.
             identities.setdefault(seller.douyin_id, seller.source_ids[0])
     if len(identities) > 1:
-        raise SaleIdentityError("qualification_identity_ambiguous")
+        raise SaleIdentityError("qualification_identity_ambiguous", douyin_ids=identities)
     if identities:
         handle, order_id = next(iter(identities.items()))
         return VerifiedSeller(handle, ORDER_UID_PAIR_PATH, (order_id,))
@@ -113,7 +118,7 @@ def same_order_clue_seller(
         if text(raw_order_id) == order_id and text(raw_name) == sale_name and handle:
             identities.setdefault(handle, []).append(row_id)
     if len(identities) > 1:
-        raise SaleIdentityError("qualification_identity_ambiguous")
+        raise SaleIdentityError("qualification_identity_ambiguous", douyin_ids=identities)
     if identities:
         handle, source_ids = next(iter(identities.items()))
         return VerifiedSeller(handle, CLUE_DOUYIN_ID_PATH, tuple(source_ids))
@@ -197,7 +202,7 @@ def daily_roster_seller(session: Session, order, *, sale_name: str, cutoff_at: d
         return None
     handles = daily_roster_names(session, observation.content_sha256).get(sale_name, ())
     if len(handles) > 1:
-        raise SaleIdentityError("qualification_identity_ambiguous")
+        raise SaleIdentityError("qualification_identity_ambiguous", douyin_ids=handles)
     handle = next(iter(handles), None)
     if handle:
         return VerifiedSeller(handle, DAILY_DOUYIN_ID_PATH, (observation_id, observation.content_sha256))
