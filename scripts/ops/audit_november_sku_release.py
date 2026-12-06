@@ -589,7 +589,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
 
 def runtime_state(session, month: str) -> dict:
-    from apps.api.dy_api.models import JobAttempt, JobStageRun
+    from apps.api.dy_api.models import ClueMaterializationWorkItem, JobAttempt, JobStageRun
     from apps.worker.priority_scheduler import (
         _day_state, _live_heavy_job, _priority_rows_for_day, _resolve_daily_target_date,
         is_priority_cutoff_open, local_shanghai_now, priority_business_date,
@@ -654,6 +654,30 @@ def runtime_state(session, month: str) -> dict:
     other_active_claims = list(session.scalars(select(JobRun).where(
         heavy_scope, JobRun.status == "running",
     ).limit(5)))
+    active_materialization = []
+    for active in other_active_claims:
+        if active.current_stage != "materialize":
+            continue
+        config = active.metadata_json or {}
+        incremental = (
+            config.get("clue_materialization_mode") == "incremental"
+            or config.get("incremental_materialization") is True
+        )
+        scopes = {}
+        latest_completed_at = None
+        if incremental:
+            work = ClueMaterializationWorkItem
+            scope = config.get("clue_materialization_scope") or "clue_materialization"
+            for state, count, latest in session.execute(select(
+                work.state, func.count(), func.max(work.completed_at),
+            ).where(work.scope == scope).group_by(work.state)):
+                scopes[state] = count
+                if latest is not None:
+                    latest_completed_at = latest.isoformat()
+        active_materialization.append({
+            "job_id": active.job_id, "incremental": incremental, "work_item_states": scopes,
+            "latest_completed_at": latest_completed_at,
+        })
     lock_counts = {}
     lock_holders = {}
     for name, key in (("heavy", HEAVY_SYNC_CLAIM_LOCK_KEY), ("settlement", SETTLEMENT_REBUILD_CLAIM_LOCK_KEY)):
@@ -685,6 +709,7 @@ def runtime_state(session, month: str) -> dict:
     guard_fields = ("state", "reasons", "allow_daily", "allow_history", "duration_seconds", "recovery_condition")
     return {
         "monthly_enabled": monthly_settlement_enabled(),
+        "active_materialization": active_materialization,
         "heavy_claim_gate": {"global_rate_limit_cooldown": heavy_sync_rate_limit_cooldown_active(session),
                              "cooldown_rows": [job_state(job) | {"retry_at": job.next_retry_at.isoformat()}
                                                for job in cooldowns],
