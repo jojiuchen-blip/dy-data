@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, candidate, same-month-precheck]
+        options: [live, candidate, same-month-precheck, account-export-status]
         default: live
 permissions:
   contents: read
@@ -79,7 +79,7 @@ jobs:
           assert record.get("sha") == sys.argv[1] and record.get("worker_started") is True, "Expected candidate has not completed deployment"
           print(json.dumps({"deployed_sha": record["sha"], "deployed_at": record["ts"]}))
           PY
-          for service in api web worker publication-worker; do
+          for service in api web worker publication-worker browser; do
             container="$(docker ps --filter "label=com.docker.compose.service=$service" --filter 'label=com.docker.compose.project=dy-dashboard' --format '{{.ID}}')"
             test -n "$container"
             docker inspect --format '{{.Name}} {{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container"
@@ -89,6 +89,8 @@ jobs:
           REMOTE
             if [[ "$RECEIPT" == same-month-precheck ]]; then
               cat scripts/ops/audit_november_cancellations.py
+            elif [[ "$RECEIPT" == account-export-status ]]; then
+              cat scripts/ops/audit_account_export_status.py
             elif [[ "$RECEIPT" == candidate ]]; then
               printf 'candidate_sources = {}\n'
               for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
