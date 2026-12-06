@@ -1567,6 +1567,27 @@ test("monthly commission ranking recovers a stale product bookmark and keeps fil
   assert.ok(rankingReads.every((url) => url.searchParams.get("publication_id") === "commission-bookmark"));
 }));
 
+test("monthly commission ranking keeps store search editable while filters reload", async () => withPage(async ({ page, handle }) => {
+  let filterReads = 0;
+  handle(async (route, url) => {
+    if (url.pathname.endsWith("/publications/settlement/filters")) {
+      if (++filterReads > 1) await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.fulfill({ json: payload(filterMeta, "settlement", "commission-keyboard") });
+      return true;
+    }
+    if (!url.pathname.endsWith("/dashboard/store-ranking/commission")) return false;
+    await route.fulfill({ json: payload(commissionRankingData(url), "settlement", "commission-keyboard") });
+    return true;
+  });
+  await page.goto(baseUrl + "/ranking?periodKey=2026-11");
+  await page.locator("tbody").getByText("完整账期门店", { exact: true }).waitFor();
+  const search = page.getByLabel("搜索门店", { exact: true });
+  const response = page.waitForResponse((receipt) => new URL(receipt.url()).searchParams.get("q") === "shop");
+  await search.pressSequentially("shop", { delay: 40 });
+  assert.equal(await search.inputValue(), "shop");
+  await response;
+}));
+
 test("monthly progress never exposes candidate metadata from a mismatched data version", async () => withPage(async ({ page, handle }) => {
   handle(async (route, url) => {
     if (url.pathname.endsWith("/publications/settlement/filters")) {

@@ -163,7 +163,6 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
         />
         <FilterField label="搜索门店">
           <FieldInput
-            disabled={!meta}
             value={query}
             maxLength={SEARCH_MAX_LENGTH}
             placeholder="输入门店名称"
