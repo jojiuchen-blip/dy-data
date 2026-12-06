@@ -282,9 +282,16 @@ def test_postgres_repeated_cancellation_keeps_coupon_history(postgres_engine, so
         test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(session, source_defect)
 
 
-@pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))
+@pytest.mark.parametrize(
+    "exclusion, source_channel",
+    (
+        ("payment_before_start", None),
+        ("noncommission_channel", "AFFILIATE"),
+        ("noncommission_channel", "线下扫码"),
+    ),
+)
 def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
-    bootstrap_session, monkeypatch, exclusion,
+    bootstrap_session, monkeypatch, exclusion, source_channel,
 ):
     monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
     factory = _seed(bootstrap_session)
@@ -297,7 +304,7 @@ def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
             order.pay_time = datetime(2026, 7, 31, 15, 59, 59, tzinfo=timezone.utc)
             order.sale_time = datetime(2026, 7, 31, 16, tzinfo=timezone.utc)
         else:
-            order.sale_channel = "AFFILIATE"
+            order.sale_channel = source_channel
             order.sale_channel_normalized = "other"
     _close(factory)
     with factory() as reader:
@@ -440,6 +447,18 @@ def test_only_related_order_pairs_change_the_monthly_input(db_session):
         "order_sale_info": {"transfer_uid": owner, "transfer_douyin_uid": "observed-handle"},
     }
     db_session.flush()
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
+
+
+def test_confirmed_channel_rules_change_the_open_month_calculation_input(db_session, monkeypatch):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    revisions = month_close.published_days_revisions(db_session, MONTH)
+    first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
+    monkeypatch.setattr(
+        month_close, "KNOWN_NONCOMMISSION_CHANNELS", settlement.KNOWN_NONCOMMISSION_CHANNELS - {"线下扫码"},
+    )
+
     assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
 
 
