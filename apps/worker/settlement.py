@@ -73,6 +73,7 @@ from apps.api.dy_api.models import (
 )
 from apps.api.dy_api.rule_utils import normalize_owner_account_name
 from apps.api.dy_api.settlement_scope import resolve_settlement_scope_rule
+from apps.worker.collectors.orders import COMMISSION_SALE_CHANNELS, normalize_sale_channel, order_sale_channel_source
 from apps.worker.projection_lineage import resolve_projection_partitions
 from apps.worker.historical_sale_attribution import (
     HistoricalAttributionError,
@@ -122,7 +123,6 @@ SKU_HAS_NO_EFFECTIVE_FEE_RULE = "sku_has_no_effective_fee_rule"
 SALE_BEFORE_START_ISSUE = "dual_fee_sale_before_formal_start"
 UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE = "dual_fee_unknown_or_out_of_scope_channel"
 SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE = "dual_fee_unbooked_same_month_cancellation"
-KNOWN_NONCOMMISSION_CHANNELS = {"affiliate", "分销", "product_card", "商品卡", "线下扫码"}
 ACTIVE_FEE_RESULT = 1
 SUPERSEDED_FEE_RESULT = 2
 SUCCESSFUL_REFUND = 2
@@ -3507,9 +3507,11 @@ def _materialize_dual_fee_direction(
             },
         )
         return True
-    channel = _dual_sale_channel(order)
-    raw_channel = _normalized(order.sale_channel).replace("-", "_")
-    if channel not in {"live", "short_video"} and raw_channel in KNOWN_NONCOMMISSION_CHANNELS:
+    raw_channel = order_sale_channel_source(order.raw_payload or {}) or _first_text(
+        order.sale_channel_raw, order.sale_channel,
+    )
+    channel = normalize_sale_channel(raw_channel)
+    if channel == "other":
         reject_or_block(
             session, calculation_run_id, coupon, order, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
             "已确认成交渠道不参与分账。",
@@ -3743,7 +3745,7 @@ def _materialize_dual_fee_direction(
         )
         return False
 
-    if channel not in {"live", "short_video"}:
+    if channel not in COMMISSION_SALE_CHANNELS:
         reject_or_block(
             session,
             calculation_run_id,
@@ -5171,16 +5173,6 @@ def _dual_order_status(order: RawDouyinOrder) -> str:
     if status in {"refunded", "refund", "fully_refunded"}:
         return "refunded"
     return "unknown"
-
-
-def _dual_sale_channel(order: RawDouyinOrder) -> str:
-    channel = _normalized(order.sale_channel_normalized or order.sale_channel)
-    channel = channel.replace("-", "_")
-    if channel in {"live", "live_stream", "livestream", "直播"}:
-        return "live"
-    if channel in {"short_video", "shortvideo", "video", "短视频"}:
-        return "short_video"
-    return channel or "unknown"
 
 
 def _business_date(value: datetime | None) -> date | None:

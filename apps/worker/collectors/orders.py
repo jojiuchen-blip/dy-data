@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from itertools import chain
 from typing import Any
 
@@ -14,6 +15,20 @@ ORDER_DOUYIN_ID_PATHS = (
     "owner_douyin_uid", "sale_info.transfer_douyin_uid", "order_sale_info.transfer_douyin_uid",
 )
 ORDER_SALE_ROLE_PATHS = ("sale_role", "sale_info.role", "order_sale_info.sale_role")
+ORDER_SALE_CHANNEL_PATHS = ("sale_channel", "sale_info.channel", "order_sale_info.sale_channel")
+COMMISSION_SALE_CHANNELS = frozenset({"live", "short_video"})
+
+
+def order_sale_channel_source(order: dict) -> str | None:
+    for path in ORDER_SALE_CHANNEL_PATHS:
+        value = get_path(order, path)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return "unknown"
+        if channel := value.strip():
+            return channel
+    return None
 
 
 def order_douyin_id_source(order: dict) -> tuple[str | None, str | None]:
@@ -53,9 +68,7 @@ def collect_orders(
             continue
 
         order_status_raw = text(first(order, "order_status", "status", "trade_status"))
-        sale_channel_raw = text(
-            first(order, "sale_channel", "sale_info.channel", "order_sale_info.sale_channel")
-        )
+        sale_channel_raw = order_sale_channel_source(order)
         sale_time = source_datetime(first(order, "pay_time", "payment_time"))
         paid_amount = amount_cent(
             first(order, "paid_amount", "pay_amount", "amount.pay_amount")
@@ -89,7 +102,7 @@ def collect_orders(
             sale_role=text(first(order, *ORDER_SALE_ROLE_PATHS)),
             sale_channel=sale_channel_raw,
             sale_channel_raw=sale_channel_raw,
-            sale_channel_normalized=_normalize_sale_channel(sale_channel_raw),
+            sale_channel_normalized=normalize_sale_channel(sale_channel_raw),
             intention_poi_id=text(first(order, "intention_poi_id", "poi_id")),
             raw_payload=order,
             source_run_id=source_run_id,
@@ -148,15 +161,18 @@ def collect_orders(
     return stats
 
 
-def _normalize_sale_channel(value: str | None) -> str:
-    normalized = (value or "").strip().lower().replace("-", "_")
+def normalize_sale_channel(value: str | None) -> str:
+    raw = (value or "").strip().lower()
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw):
+        return "unknown"
+    normalized = raw.replace("-", "_")
     if normalized in {"live", "live_stream", "livestream", "直播"}:
         return "live"
     if normalized in {"short_video", "shortvideo", "video", "短视频"}:
         return "short_video"
-    if normalized:
-        return "other"
-    return "unknown"
+    if normalized in {"", "unknown", "未知"}:
+        return "unknown"
+    return "other"
 
 
 def _coupon_rows(order: dict[str, Any]) -> list[dict[str, Any]]:

@@ -781,7 +781,7 @@ def test_current_results_exit_when_eligibility_is_revoked(db_session: Session, i
         assert product is not None
         product.is_active_product = False
     elif ineligible == "channel":
-        order.sale_channel_normalized = "unknown"
+        order.raw_payload = {**order.raw_payload, "sale_channel": "search"}
     elif ineligible == "owner":
         db_session.add(DimNonCommissionOwnerAccount(
             owner_account_name="Owner Dual",
@@ -2690,7 +2690,7 @@ def test_unknown_settlement_dimensions_block_without_guessing(
     if mutation == "unknown_sku":
         order.sku_id = "sku-not-synced"
     elif mutation == "unknown_channel":
-        order.sale_channel = "affiliate"
+        order.sale_channel_raw = order.sale_channel = "affiliate"
         order.sale_channel_normalized = "other"
     else:
         product = db_session.scalar(
