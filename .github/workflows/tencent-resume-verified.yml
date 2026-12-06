@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      TARGET_SHA: ${{ inputs.receipt == 'live' && '2a6bad43acee86a65b914539e98d7bfcbeb6add2' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: 2a6bad43acee86a65b914539e98d7bfcbeb6add2
+      TARGET_SHA: ${{ inputs.receipt == 'live' && '4fbe0df2c3d10f12f563885cb4657dfeb3a462a7' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: 4fbe0df2c3d10f12f563885cb4657dfeb3a462a7
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
