@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, reclaim-deploy-build-cache]
         default: live
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress"]'), inputs.receipt)
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "reclaim-deploy-build-cache"]'), inputs.receipt)
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
@@ -562,10 +562,11 @@ jobs:
 
   observe-release:
     name: Read production deployment progress
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'deployment-progress'
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && (inputs.receipt == 'deployment-progress' || inputs.receipt == 'reclaim-deploy-build-cache')
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     env:
+      RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
@@ -610,7 +611,7 @@ jobs:
         CERTIFICATE
         observe_exit=0
         ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -s' > "$clear" 2>&1 <<'REMOTE' || observe_exit=$?
+            -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s -- '$RECEIPT'" > "$clear" 2>&1 <<'REMOTE' || observe_exit=$?
         set -euo pipefail
         python3 - <<'PY'
         import json
@@ -620,6 +621,28 @@ jobs:
         PY
         docker_root="$(docker info --format '{{.DockerRootDir}}')"
         df -PB1 /opt/dy-dashboard/logs "$docker_root"
+        if [[ "$1" == reclaim-deploy-build-cache ]]; then
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
+          test "$(id -u)" = 0
+          test "$(readlink -f /opt/dy-dashboard)" = /opt/dy-dashboard
+          if pgrep -af '[b]ash deploy/tencent/deploy.sh'; then
+            echo 'Existing deployment is active; cache has not been touched'
+            exit 1
+          fi
+          python3 - <<'PY'
+        import json
+        from pathlib import Path
+
+        deployed = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
+        assert deployed["sha"] == "9433138164147b8057963b9fad844d6cf26d6bb6"
+        assert deployed["worker_started"] is True
+        PY
+          docker system df
+          timeout --signal=TERM --kill-after=15s 90s docker builder prune --force
+          df -PB1 /opt/dy-dashboard/logs "$docker_root"
+          docker system df
+        fi
         docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
           --format '{{.Names}} {{.Label "com.docker.compose.service"}} {{.Status}}'
         for task in $(docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
