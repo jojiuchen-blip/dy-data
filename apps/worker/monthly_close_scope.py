@@ -17,13 +17,13 @@ from apps.worker.monthly_personal_exclusions import (
     DRIFT_ISSUE_TYPE, ISSUE_TYPE as PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE,
 )
 from apps.worker.account_qualification import (
-    FIRST_MONTH,
+    FIRST_MONTH, SELLER_ABSENT_FROM_FROZEN_MONTH,
     AccountQualificationError, frozen_sale_candidate_stores, frozen_version,
     _store_evidence, sale_identity_evidence_condition,
 )
 from apps.worker.settlement import (
     MANAGEMENT_FEE, MISSING_SKU_FEE_RULE_ISSUE, PROMOTION_FEE, SKU_HAS_NO_EFFECTIVE_FEE_RULE,
-    SALE_BEFORE_START_ISSUE, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
+    SALE_BEFORE_START_ISSUE, SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
     _exact_monthly_sale_match, _diagnose_dual_fee_sale_account,
     _find_poi_mapping, _monthly_verify_for_close, _raw_order_for_coupon, _select_valid_verify_record,
 )
@@ -114,7 +114,10 @@ def unfrozen_monthly_fee_condition() -> ColumnElement[bool]:
 def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
     context = issue.raw_context_json or {}
     return (
-        issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE}
+        issue.issue_type in {
+            "dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE,
+            SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
+        }
         or (issue.issue_type == MISSING_SKU_FEE_RULE_ISSUE
             and context.get("reason_code") == SKU_HAS_NO_EFFECTIVE_FEE_RULE)
         or (issue.issue_type == SALE_BEFORE_START_ISSUE and context.get("reason_code") == "payment_before_start")
@@ -122,7 +125,9 @@ def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
             and context.get("reason_code") == "noncommission_channel")
         or (issue.issue_type == "dual_fee_missing_scope_rule" and context.get("scope_state") == "disabled")
         or (issue.issue_type == "dual_fee_monthend_account_qualification"
-            and context.get("reason_code") == "account_not_qualified_in_frozen_month")
+            and context.get("reason_code") in {
+                "account_not_qualified_in_frozen_month", SELLER_ABSENT_FROM_FROZEN_MONTH,
+            })
     )
 
 
@@ -174,6 +179,7 @@ def inspect_month_close_scope(
             DataQualityIssue.severity == "error",
             and_(DataQualityIssue.severity == "info", DataQualityIssue.issue_type.in_((
                 MISSING_SKU_FEE_RULE_ISSUE, SALE_BEFORE_START_ISSUE, UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE,
+                "dual_fee_monthend_account_qualification", SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
             ))),
         ),
     )))
