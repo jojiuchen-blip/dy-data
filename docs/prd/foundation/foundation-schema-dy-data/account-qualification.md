@@ -58,7 +58,8 @@ UPDATE、DELETE、TRUNCATE 禁止；并发按月唯一且锁内重查，已有�
 - 月未结束拒绝冻结。候选必须在该月上海月末自然日的最后两小时内开始、在 cutoff 前完成；最新开始/完成尝试失败或不完整、任意 running、跨 cutoff、过旧均拒绝。两小时是运行完整性闸门，记录实际起止，不声称精确 0 点观察。
 - 自动采集只在上述窗口持久化永久资格证据，复用约 30 分钟调度；每月最多 8 次 admission，额外一个失败预算标记阻断超预算，最多 8 份不同快照、每份规范内容上限 8 MiB（未计 JSONB/索引开销）。正常约 4 次，同 hash 去重；平日完整导出/upsert 及证明日志继续，但不持续新增这些永久表。显式受控 start/complete 函数不用于绕开自动预算。
 - 全量证明绑定无筛选空 `{}` 的 `/life/gate/v3/collaborator/download_bc/start/` POST、同 download_id、download_type=120、完成 status=2、任务实际生成时间及下载 bytes/SHA-256；解析 workbook 必须 reset_dimensions 并校验正式列/身份/行完整性。不捡 mtime 最近文件，不以其他 scope 的 bind/list Total 强比导出总量。失败、不完整或无正式文本合同不得伪记资格完整。
-- 区域账号资格不证明具体销售店；销售时有效关系、核销业务月、费率匹配日分开。官方短抖音号原来源匹配与错误分类见 [内部合同](../foundation-api-dy-data/settlement-authority.md)。迟到、退款和跨月重建使用原业务月冻结版，次月当前资料不能补历史。
+- 日常销售身份观察复用快照与观察表，每个上海自然日保留第一份完整导出的昵称、抖音号对，重复记录按快照内容去重。观察标识为 `sale-identity-roster-YYYY-MM-DD`，来源是 `daily_sale_identity`，快照策略为 `settlement-daily-sale-identity-v1`。该来源只用于销售身份，月底资格继续在最后两小时的正式观察中取证。每日数据没有新增页面请求或快照字段。
+- 区域账号资格需要结合核销月冻结的门店关系。原销售身份、核销业务月和费率匹配日各自保留来源。迟到、退款和跨月重建沿用原业务月冻结版。[内部合同](../foundation-api-dy-data/settlement-authority.md)
 
 ## 6 自动月结计算输入与任务血缘（FCR007 增量）
 

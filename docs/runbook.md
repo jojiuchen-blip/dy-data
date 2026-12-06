@@ -75,6 +75,8 @@ bash deploy/tencent/deploy.sh <verified-commit-sha>
 
 脚本会在构建前展开并校验 Compose 配置，发现 `CHANGE_ME_*` 立即终止；启动 PostgreSQL 后、执行 migration 前使用 `pg_dump --format=custom` 生成非空备份，默认写入 `/opt/dy-dashboard/logs/backups/pre-migrate-<UTC时间>.dump` 并设置为 `0600`。随后执行 `alembic upgrade head`、启动运行服务并校验首页、未登录鉴权和 CLI 登录入口。任何步骤失败都会退出非零并输出受限尾部日志。
 
+部署在切换 API 前逐一预热五个发布模块，默认每个模块 600 秒。可用 `PUBLICATION_WARM_TIMEOUT_SECONDS` 指定 30 至 900 秒的单步预算，预热和发布进程的就绪检查使用同一配置。腾讯云部署作业总预算为 90 分钟。
+
 Compose 的 `migrate` 服务执行 `alembic upgrade head`，API 和 worker 会等迁移成功后启动。排障时可以单独运行：
 
 ```bash
