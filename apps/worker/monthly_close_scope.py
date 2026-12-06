@@ -22,7 +22,8 @@ from apps.worker.account_qualification import (
     _store_evidence,
 )
 from apps.worker.settlement import (
-    MANAGEMENT_FEE, PROMOTION_FEE, _exact_monthly_sale_match, _diagnose_dual_fee_sale_account,
+    MANAGEMENT_FEE, MISSING_SKU_FEE_RULE_ISSUE, PROMOTION_FEE, SKU_HAS_NO_EFFECTIVE_FEE_RULE,
+    _exact_monthly_sale_match, _diagnose_dual_fee_sale_account,
     _find_poi_mapping, _monthly_verify_for_close, _raw_order_for_coupon, _select_valid_verify_record,
 )
 
@@ -114,6 +115,8 @@ def _is_confirmed_exclusion(issue: DataQualityIssue) -> bool:
     context = issue.raw_context_json or {}
     return (
         issue.issue_type in {"dual_fee_non_commission_owner", PERSONAL_EXCLUSION_ISSUE, NON_SUBACCOUNT_ISSUE_TYPE}
+        or (issue.issue_type == MISSING_SKU_FEE_RULE_ISSUE
+            and context.get("reason_code") == SKU_HAS_NO_EFFECTIVE_FEE_RULE)
         or (issue.issue_type == "dual_fee_missing_scope_rule" and context.get("scope_state") == "disabled")
         or (issue.issue_type == "dual_fee_monthend_account_qualification"
             and context.get("reason_code") == "account_not_qualified_in_frozen_month")
@@ -163,7 +166,11 @@ def inspect_month_close_scope(
 ) -> MonthlyCloseScope:
     """Find affected stores from evidence; leave unbounded amounts unpublished."""
     issues = list(session.scalars(select(DataQualityIssue).where(
-        DataQualityIssue.source_run_id == calculation_run_id, DataQualityIssue.severity == "error",
+        DataQualityIssue.source_run_id == calculation_run_id,
+        or_(
+            DataQualityIssue.severity == "error",
+            and_(DataQualityIssue.issue_type == MISSING_SKU_FEE_RULE_ISSUE, DataQualityIssue.severity == "info"),
+        ),
     )))
     candidate_ids = set(coupon_ids)
     existing_candidates = set(session.scalars(select(RawDouyinOrderCoupon.coupon_id).where(

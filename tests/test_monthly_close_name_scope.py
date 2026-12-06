@@ -1,12 +1,12 @@
 """Certify only the finite store impact proven by the frozen sales-name source."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dy_api.models import (
-    DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinVerifyRecord,
+    DataQualityIssue, DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinVerifyRecord,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
 )
 from apps.worker import account_qualification as qualification, month_close, settlement, settlement_rebuild
@@ -16,7 +16,7 @@ from apps.worker.monthly_close_scope import (
 from apps.worker.repositories import upsert_aweme_account, upsert_store, upsert_store_poi_mapping, upsert_verify_record
 from account_qualification_fixtures import binding
 from test_certified_month_close import _bills, _close
-from test_data_settlement import _dual_time, _load_dual_fee_fixture
+from test_data_settlement import _add_fee_rule, _dual_time, _load_dual_fee_fixture
 from test_month_close_auto_bootstrap import MONTH, NOW, _quiet_sqlite_progress, _seed
 from test_month_close_auto_bootstrap import bootstrap_session  # noqa: F401
 from test_protected_billing_authority_postgres import postgres_engine  # noqa: F401
@@ -46,6 +46,49 @@ def test_certified_names_produce_fees_without_an_id_bridge(bootstrap_session, mo
             qualification.SALE_ACCOUNT_MATCH_POLICY,
         }
         assert {result.sale_account_match_json["store_id"] for result in results} == {"store-sale"}
+
+
+@pytest.mark.parametrize("sku_state", ("unconfigured", "unattributed", "suspended", "zero"))
+def test_sku_eligibility_keeps_other_coupons_in_both_store_bills(bootstrap_session, monkeypatch, sku_state):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        if sku_state in {"unconfigured", "unattributed"}:
+            order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+            order.sku_id = "sku-not-configured"
+            writer.get(RawDouyinVerifyRecord, "verify-middle").sku_id = order.sku_id
+            if sku_state == "unattributed":
+                order.owner_account_name = None
+                order.raw_payload = {"receipt_amount": 10001}
+        else:
+            _add_fee_rule(
+                writer, "new-sku-rule", date(2026, 10, 10), promotion="0", management="0",
+                status=2 if sku_state == "suspended" else 1,
+            )
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        assert scope is not None
+        assert (scope.is_complete, scope.blocked_store_ids, scope.unscoped_issue_count) == (True, [], 0)
+        assert {store: values[2:] for store, values in _bills(reader).items()} == {
+            "store-sale": (3000, 0), "store-verify": (0, 2000),
+        }
+        fees = list(reader.scalars(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle")))
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        if sku_state == "zero":
+            assert {fee.fee_direction: fee.fee_amount_cent for fee in fees} == {1: 0, 2: 0}
+            assert issues == []
+        else:
+            assert fees == []
+            assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+            assert all(issue.severity == "info" and issue.issue_type == "dual_fee_missing_fee_rule" for issue in issues)
+            assert {issue.raw_context_json["rule_match_date"] for issue in issues} == {"2026-10-20"}
+
+
+def test_postgres_sku_exclusion_does_not_hold_the_store(postgres_engine, monkeypatch):
+    with Session(postgres_engine, autoflush=False) as session:
+        test_sku_eligibility_keeps_other_coupons_in_both_store_bills(session, monkeypatch, "suspended")
 
 
 def test_ambiguous_accounts_with_proven_store_impact_do_not_block_other_stores(bootstrap_session, monkeypatch):
