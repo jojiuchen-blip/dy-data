@@ -4,13 +4,14 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
 import json
+import re
 import signal
 import sys
 from time import monotonic
 from types import ModuleType
 from unittest.mock import patch
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import event, func, or_, select, text
 from sqlalchemy.orm import load_only
 
 from apps.api.dy_api.access_control import effective_page_keys, required_page_keys_for_api_path
@@ -307,9 +308,23 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 candidate_reasons["candidate_store_resolved:" + match.source_field] += 1
         if (candidate_month := candidates.get("apps.worker.month_close")) is not None:
             started = monotonic()
+            connection = session.connection()
+            statements = []
+
+            def before_query(conn, cursor, statement, parameters, context, executemany):
+                if statement.lstrip().lower().startswith(("select", "with")):
+                    tables = list(dict.fromkeys(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", statement, re.I)))
+                    statements.append([statement, parameters, tables, monotonic(), None])
+
+            def after_query(conn, cursor, statement, parameters, context, executemany):
+                if statements and statements[-1][0] == statement:
+                    statements[-1][4] = round(monotonic() - statements[-1][3], 3)
+
+            event.listen(connection, "before_cursor_execute", before_query)
+            event.listen(connection, "after_cursor_execute", after_query)
             try:
                 with session.begin_nested():
-                    session.execute(text("SET LOCAL statement_timeout = '150s'"))
+                    session.execute(text("SET LOCAL statement_timeout = '18s'"))
                     revisions = candidate_month.published_days_revisions(session, month)
                     result = (candidate_month._calculation_inputs_digest(session, month, revisions, monthly=True)
                               if revisions else None)
@@ -319,6 +334,24 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 candidate_digest["ready"] = False
                 candidate_digest["error_type"] = type(error).__name__
                 candidate_digest["sqlstate"] = getattr(getattr(error, "orig", None), "sqlstate", None)
+                candidate_digest["query_diagnostics"] = [{"tables": item[2], "seconds": item[4],
+                    "select_number": i} for i, item in enumerate(statements, 1)]
+            finally:
+                event.remove(connection, "before_cursor_execute", before_query)
+                event.remove(connection, "after_cursor_execute", after_query)
+            if statements and candidate_digest.get("sqlstate") == "57014":
+                sql, params, tables, _, _ = statements[-1]
+                candidate_digest["last_statement_tables"] = tables
+                candidate_digest["last_statement_fingerprint"] = sha256(sql.encode()).hexdigest()
+                try:
+                    with session.begin_nested():
+                        plan = connection.exec_driver_sql("EXPLAIN (FORMAT JSON) " + sql, params).scalar_one()[0]["Plan"]
+                        def compact(node):
+                            return {key: node[key] for key in ("Node Type", "Relation Name", "Index Name", "Plan Rows", "Total Cost")
+                                    if key in node} | {"children": [compact(child) for child in node.get("Plans", ())]}
+                        candidate_digest["plan"] = compact(plan)
+                except Exception as error:
+                    candidate_digest["plan_error"] = type(error).__name__
             candidate_digest["seconds"] = round(monotonic() - started, 2)
 
     return {
