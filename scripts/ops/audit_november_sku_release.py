@@ -17,7 +17,7 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DataQualityIssue, RawDouyinOrderCoupon, SettlementFeeResult,
+    DataQualityIssue, RawDouyinOrderCoupon, RawDouyinVerifyRecord, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
     SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
 )
@@ -114,6 +114,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                           lambda issue: issue.issue_id in new_exclusions or originally_excluded(issue)):
             after = scope_module.inspect_month_close_scope(session, **args)
     remaining = {}
+    remaining_evidence = {}
     for issue in session.scalars(select(DataQualityIssue).where(
         DataQualityIssue.source_run_id == source_close.source_job_id,
         DataQualityIssue.severity == "error",
@@ -127,10 +128,36 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         stores = (locate(session, issue.coupon_id, direction, month=month, verify_id=context.get("verify_id"))
                   if issue.coupon_id and direction in (1, 2) and not drift else None)
         if not stores:
-            remaining.setdefault((issue.coupon_id, direction), set()).add(issue.issue_type)
+            key = (issue.coupon_id, direction)
+            remaining.setdefault(key, set()).add(issue.issue_type)
+            remaining_evidence[key] = context
     unlocated_reasons = Counter(
         next(iter(reasons)) if len(reasons) == 1 else "multiple_reasons" for reasons in remaining.values()
     )
+    account_findings = Counter()
+    cancellation_findings = Counter()
+    for (coupon_id, direction), reason in remaining.items():
+        context = remaining_evidence[coupon_id, direction]
+        if "dual_fee_monthend_account_qualification" in reason:
+            account_findings[context.get("reason_code") or "no_reason_code"] += 1
+        if not any(item.startswith("dual_fee_cancelled_verify_") for item in reason):
+            continue
+        verify_id = context.get("verify_id")
+        verify = session.get(RawDouyinVerifyRecord, verify_id) if verify_id else None
+        if verify is None:
+            cancellation_findings["missing_verify_record"] += 1
+            continue
+        history = session.scalar(select(SettlementFeeResult.fee_result_id).where(
+            SettlementFeeResult.coupon_id == coupon_id, SettlementFeeResult.fee_direction == direction,
+        ).limit(1))
+        has_basis = settlement._cancelled_record_has_verified_basis(session, verify)
+        cancellation_findings["directions_with_current_record"] += 1
+        cancellation_findings["directions_with_original_fee_history"] += bool(history)
+        cancellation_findings["directions_with_proven_prior_verification"] += bool(has_basis)
+        cancellation_findings["directions_missing_verified_time"] += verify.verify_time is None
+        cancellation_findings["directions_missing_cancellation_time"] += verify.cancel_time is None
+        cancellation_findings["directions_missing_poi"] += not verify.poi_id
+        cancellation_findings["directions_without_order_coupon"] += coupon_id is None
 
     bills = list(session.scalars(select(SettlementStatement).where(
         SettlementStatement.statement_month == month,
@@ -244,6 +271,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
         "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
         "unlocated_reasons": dict(unlocated_reasons),
+        "unlocated_account_reasons": dict(account_findings),
+        "unlocated_cancellation_evidence": dict(cancellation_findings),
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
         "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))
                               if session.get_bind().dialect.name == "postgresql" else None),
@@ -264,6 +293,6 @@ if __name__ == "__main__":
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
-        report = audit(session, "2026-11")
+        report = audit(session, "2026-11", compare_digest=False)
         session.rollback()
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))

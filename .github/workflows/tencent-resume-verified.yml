@@ -68,6 +68,10 @@ jobs:
           record = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
           assert record.get("sha") == sys.argv[1] and record.get("worker_started") is True, "SKU candidate has not completed deployment"
           PY
+          for service in api web worker publication-worker; do
+            container="$(docker ps --filter "label=com.docker.compose.service=$service" --filter 'label=com.docker.compose.project=dy-dashboard' --format '{{.ID}}')"
+            if [[ -n "$container" ]]; then docker inspect --format '{{.Name}} {{.Image}}' "$container"; fi
+          done
           docker exec dy-dashboard-worker-1 python -c 'from apps.worker import settlement; assert settlement.SKU_HAS_NO_EFFECTIVE_FEE_RULE == "sku_has_no_effective_fee_rule"'
           docker exec -i dy-dashboard-worker-1 python - <<'RECEIPT'
           REMOTE
