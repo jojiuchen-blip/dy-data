@@ -11,8 +11,9 @@ from apps.api.dy_api.models import (
     SettlementMonthClose, SettlementStatementEntry,
 )
 from apps.worker import settlement
+from apps.worker.account_qualification import _frozen_roster_index, frozen_version
 from apps.worker.collectors.normalizers import first, source_datetime, text as source_text
-from apps.worker.monthly_close_scope import _exact_issue_stores
+from apps.worker.monthly_close_scope import _exact_issue_stores, _is_confirmed_exclusion
 
 
 MONTH = "2026-11"
@@ -46,6 +47,8 @@ def workbooks_record(order, verify):
 
 def read(session):
     close = session.get(SettlementMonthClose, MONTH)
+    version = frozen_version(session, MONTH)
+    frozen_handles = _frozen_roster_index(session, version)[3]
     issues = session.scalars(select(DataQualityIssue).where(
         DataQualityIssue.source_run_id == close.source_job_id,
         DataQualityIssue.severity == "error",
@@ -54,6 +57,8 @@ def read(session):
     output = {"source_job": close.source_job_id, "unscoped": close.unscoped_issue_count, "seller": [], "cancellation": []}
     visited = set()
     for issue in issues:
+        if _is_confirmed_exclusion(issue):
+            continue
         detail = issue.raw_context_json or {}
         direction = detail.get("fee_direction")
         key = (issue.coupon_id, direction, issue.issue_type)
@@ -67,10 +72,16 @@ def read(session):
         if order is None:
             continue
         if issue.issue_type == "dual_fee_monthend_account_qualification":
+            raw = order.raw_payload or {}
             output["seller"].append({
                 "order_key":fingerprint(order.order_id), "source_role":order.sale_role,
                 "owner_uid":fingerprint(order.owner_account_id) if order.owner_account_id else None,
                 "source_douyin_number_present":bool(order.owner_douyin_uid),
+                "source_douyin_number_in_frozen_version":bool(order.owner_douyin_uid in frozen_handles),
+                "source_room_present":source_text(raw.get("room_id")) not in (None, "0"),
+                "source_anchor_present":source_text(raw.get("anchor_id")) not in (None, "0"),
+                "source_content_present":source_text(first(raw, "sale_info.aweme_id", "order_sale_info.aweme_id")) not in (None, "0"),
+                "source_channel": order.sale_channel_normalized,
                 "reason":detail.get("reason_code"),
             })
         else:
