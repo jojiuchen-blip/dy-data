@@ -629,6 +629,8 @@ jobs:
         data = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
         print(json.dumps({"last_deployed_sha": data["sha"], "last_deployed_at": data["ts"]}))
         PY
+        docker_root="$(docker info --format '{{.DockerRootDir}}')"
+        df -PB1 /opt/dy-dashboard/logs "$docker_root"
         docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
           --format '{{.Names}} {{.Label "com.docker.compose.service"}} {{.Status}}'
         for task in $(docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
