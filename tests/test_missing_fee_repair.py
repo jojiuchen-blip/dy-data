@@ -112,7 +112,7 @@ def test_quote_rejection_never_writes_or_locks(db_session, mutation):
     elif mutation == "owner":
         db_session.scalar(select(m.DimSkuProductRule)).owner_account_id = None
     elif mutation == "channel":
-        order.sale_channel_normalized = "unknown"
+        order.raw_payload = {**order.raw_payload, "sale_channel": "unknown"}
     elif mutation == "sale-time":
         order.sale_time = order.pay_time = None
     elif mutation == "preformal-sale":
