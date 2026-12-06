@@ -18,6 +18,7 @@ CLUE_DOUYIN_ID_PATH = "clue.author_douyin_id"
 DAILY_DOUYIN_ID_PATH = "daily_roster.douyin_id"
 ORDER_UID_PAIR_PATH = "order.transfer_uid.douyin_id"
 TRANSFER_UID_PATHS = ("sale_info.transfer_uid", "order_sale_info.transfer_uid")
+CRAFTSMAN_ROLE_PATH = "order_sale_info.sale_role"
 DAILY_ROSTER_SOURCE = "daily_sale_identity"
 DAILY_ROSTER_POLICY = "settlement-daily-sale-identity-v1"
 VERIFIED_ID_PATHS = (*OFFICIAL_ORDER_ID_PATHS, CLUE_DOUYIN_ID_PATH, DAILY_DOUYIN_ID_PATH, ORDER_UID_PAIR_PATH)
@@ -33,6 +34,10 @@ class VerifiedSeller:
     douyin_id: str
     source_field: str
     source_ids: tuple[str, ...]
+
+
+def uses_reviewed_craftsman_identity(order) -> bool:
+    return get_path(getattr(order, "raw_payload", None) or {}, CRAFTSMAN_ROLE_PATH) == "职人"
 
 
 def order_seller(order) -> VerifiedSeller | None:
