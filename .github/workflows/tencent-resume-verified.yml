@@ -79,7 +79,7 @@ jobs:
           docker exec -i dy-dashboard-worker-1 python - <<'RECEIPT'
           REMOTE
             printf 'candidate_sources = {}\n'
-            for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
+            for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement; do
               printf "candidate_sources['%s'] = __import__('base64').b64decode('" "$module"
               git show "$CANDIDATE_SHA:$module.py" | base64 --wrap=0
               printf "')\n"

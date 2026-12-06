@@ -20,7 +20,8 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStore, DimStorePoiMapping, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    AccountQualificationObservation, DataQualityIssue, DimStore, DimStorePoiMapping, JobRun, RawDouyinClue,
+    RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeAdjustment, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
     SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
@@ -29,7 +30,9 @@ from apps.worker import monthly_close_scope as scope_module, settlement
 from apps.worker.account_qualification import frozen_version
 from apps.worker.collectors.normalizers import source_datetime
 from apps.worker.month_close import _calculation_inputs_digest, published_days_revisions
+from apps.worker.monthly_personal_exclusions import _merchant_craftsman_binding_proof, _outside_subaccount_roster
 from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
+from src.dy_data.settlement_schedule import monthly_settlement_enabled
 
 
 # Errors emitted after the new SKU check in the primary fee calculation.
@@ -279,6 +282,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     remaining_cancellation = Counter()
     mapping_evidence = Counter()
     unmapped_identities = Counter()
+    unmatched_identity = Counter()
+    unmatched_order_ids = set()
     candidates = load_candidate()
     reader = candidates.get("apps.worker.account_qualification")
     candidate_digest = {}
@@ -312,6 +317,13 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     remaining_cancellation["alternate_verification_exists"] += bool(alternate)
                     remaining_cancellation["any_fee_history_exists"] += bool(history)
                     remaining_cancellation["any_adjustment_exists"] += bool(adjustment)
+                    selected_verify, unproven = settlement._monthly_verify_for_close(session, coupon_id, month)
+                    if selected_verify is not None and selected_verify.verify_id != current_verify.verify_id:
+                        timing = ("later" if settlement._as_utc(selected_verify.verify_time)
+                                  > settlement._as_utc(current_verify.cancel_time) else "earlier")
+                        remaining_cancellation["other_selected_verification:" + timing] += 1
+                    elif unproven is not None:
+                        remaining_cancellation["latest_verification_still_unproven"] += 1
             if "dual_fee_monthend_account_qualification" not in reasons:
                 continue
             coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
@@ -332,6 +344,23 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 match = reader.qualified_sale_match(session, version=version, order=order)
             except reader.AccountQualificationError as error:
                 candidate_reasons[str(error)] += 1
+                if str(error) == "qualification_sale_name_unmatched":
+                    unmatched_order_ids.add(order.order_id)
+                    if order.owner_douyin_uid:
+                        unmatched_identity["source_has_handle"] += 1
+                    if order.owner_account_id:
+                        unmatched_identity["source_has_owner_uid"] += 1
+                    clue_row = session.scalar(select(RawDouyinClue.clue_row_key).where(
+                        RawDouyinClue.order_id == order.order_id,
+                    ).limit(1))
+                    if clue_row:
+                        unmatched_identity["same_order_clue_exists"] += 1
+                    if order.owner_douyin_uid:
+                        handle_digest = sha256(order.owner_douyin_uid.encode()).hexdigest()
+                        handle = _outside_subaccount_roster(session, version, order, handle_digest)
+                        if handle:
+                            unmatched_identity["existing_role_specific_bindings_complete"] += bool(
+                                _merchant_craftsman_binding_proof(session, version, order, handle))
                 if str(error) == "qualification_name_store_unmapped":
                     rows, _, _, _ = reader._qualified_sale_source(session, version=version, order=order)
                     traits = set()
@@ -441,6 +470,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "candidate_same_month_cancellation": dict(candidate_voids),
         "candidate_cancellation_remaining_evidence": dict(remaining_cancellation),
         "candidate_unmapped_store_evidence": dict(mapping_evidence),
+        "candidate_unmatched_order_ids_for_private_review": sorted(unmatched_order_ids),
+        "candidate_unmatched_identity_evidence": dict(unmatched_identity),
         "candidate_regions_for_local_authority_comparison": [
             {"account_id": account, "douyin_id": handle, "poi_id": poi, "direction_count": count}
             for (account, handle, poi), count in unmapped_identities.items()
@@ -456,6 +487,26 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     }
 
 
+def runtime_state(session, month: str) -> dict:
+    roster = AccountQualificationObservation
+    last_daily = session.scalar(select(roster).where(
+        roster.source_type == "daily_sale_identity", roster.state == "success", roster.complete.is_(True),
+    ).order_by(roster.ended_at.desc()).limit(1))
+    jobs = list(session.scalars(select(JobRun).where(
+        JobRun.job_id.startswith("settlement-month-close-" + month + "-"),
+    ).order_by(JobRun.created_at.desc(), JobRun.job_id.desc()).limit(5)))
+    return {
+        "monthly_enabled": monthly_settlement_enabled(),
+        "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count")}
+                              if last_daily is not None else None),
+        "monthly_jobs": [
+            {"job_id": job.job_id, "status": job.status, "current_stage": job.current_stage,
+             "created_at": job.created_at.isoformat(), "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
+            for job in jobs
+        ],
+    }
+
+
 if __name__ == "__main__":
     signal.alarm(260)
     factory = get_session_factory()
@@ -467,5 +518,6 @@ if __name__ == "__main__":
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
         report = audit(session, "2026-11", compare_digest=False)
+        report["runtime"] = runtime_state(session, "2026-11")
         session.rollback()
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))
