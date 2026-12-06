@@ -5,13 +5,13 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, candidate, next-candidate, next-live, next-runtime, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ (inputs.receipt == 'deployment-progress' || inputs.receipt == 'runtime') && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
+  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
   cancel-in-progress: false
 jobs:
   read-november-after-release:
@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
+      TARGET_SHA: ${{ contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: ${{ startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -101,7 +101,8 @@ jobs:
               cat scripts/ops/recover_settlement_gate_day.py
             elif [[ "$RECEIPT" == residual-proof ]]; then
               cat scripts/ops/read_november_residual_evidence.py
-            elif [[ "$RECEIPT" == candidate ]]; then
+            elif [[ "$RECEIPT" == candidate || "$RECEIPT" == next-candidate ]]; then
+              if [[ "$RECEIPT" == next-candidate ]]; then printf 'check_prior_voids = True\n'; fi
               printf 'candidate_sources = {}\n'
               for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
                 printf "candidate_sources['%s'] = __import__('base64').b64decode('" "$module"
@@ -111,8 +112,8 @@ jobs:
               cat scripts/ops/audit_november_sku_release.py
             else
               printf 'expected_worker_hashes = {}\n'
-              if [[ "$RECEIPT" == runtime ]]; then printf 'runtime_only = True\n'; fi
-              for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close apps/worker/browser_exports/backend_aweme; do
+              if [[ "$RECEIPT" == runtime || "$RECEIPT" == next-runtime ]]; then printf 'runtime_only = True\n'; fi
+              for module in apps/worker/collectors/orders apps/worker/clue_allocation apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close apps/worker/browser_exports/backend_aweme; do
                 hash="$(git show "$CANDIDATE_SHA:$module.py" | sha256sum | cut -d ' ' -f 1)"
                 printf "expected_worker_hashes['%s'] = '%s'\n" "${module//\//.}" "$hash"
               done

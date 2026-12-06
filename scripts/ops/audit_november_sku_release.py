@@ -312,6 +312,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
     candidate_reasons = Counter()
     candidate_voids = Counter()
+    prior_void_receipts = Counter()
     remaining_cancellation = Counter()
     mapping_evidence = Counter()
     unmapped_identities = Counter()
@@ -324,6 +325,22 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         # candidate process has an empty Session cache.
         session.info.pop("account_qualification_name_indexes", None)
         cancellation_reader = candidates.get("apps.worker.settlement")
+        if cancellation_reader is not None and globals().get("check_prior_voids"):
+            tested = {}
+            prior_voids = session.scalars(select(DataQualityIssue).where(
+                DataQualityIssue.source_run_id == source_close.source_job_id,
+                DataQualityIssue.issue_type == settlement.SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
+            ))
+            for issue in prior_voids:
+                info = issue.raw_context_json or {}
+                key = (info.get("verify_id"), info.get("retained_verify_id"))
+                if key not in tested:
+                    record = session.get(RawDouyinVerifyRecord, key[0]) if key[0] else None
+                    retained = session.get(RawDouyinVerifyRecord, key[1]) if key[1] else None
+                    tested[key] = bool(record and cancellation_reader._unbooked_same_month_cancellation(
+                        session, record, month, retained_verify=retained,
+                    ))
+                prior_void_receipts["verified" if tested[key] else "requires_review"] += 1
         authorized_channels = {"live", "short_video"}
         explicit_exclusions = {"affiliate", "分销", "product_card", "商品卡"}
         for (coupon_id, _direction), reasons in remaining.items():
@@ -518,6 +535,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "cancellation_workbook_keys": sorted(cancellation_workbook_keys),
         "candidate_sale_qualification": dict(candidate_reasons),
         "candidate_same_month_cancellation": dict(candidate_voids),
+        "candidate_prior_void_receipts": dict(prior_void_receipts),
         "candidate_cancellation_remaining_evidence": dict(remaining_cancellation),
         "candidate_unmapped_store_evidence": dict(mapping_evidence),
         "candidate_unmatched_identity_evidence": dict(unmatched_identity),
