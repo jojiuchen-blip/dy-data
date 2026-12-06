@@ -603,11 +603,28 @@ def runtime_state(session, month: str) -> dict:
         heavy_scope, JobRun.status == "running",
     ).limit(5)))
     lock_counts = {}
+    lock_holders = {}
     for name, key in (("heavy", HEAVY_SYNC_CLAIM_LOCK_KEY), ("settlement", SETTLEMENT_REBUILD_CLAIM_LOCK_KEY)):
-        lock_counts[name] = session.scalar(text(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
-            "AND classid::bigint = :upper AND objid::bigint = :lower AND objsubid = 1"
-        ), {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF})
+        holder_rows = session.execute(text("""
+            SELECT l.pid, a.state, a.wait_event_type, a.wait_event,
+                   extract(epoch from clock_timestamp() - a.xact_start)::int AS transaction_seconds,
+                   extract(epoch from clock_timestamp() - a.state_change)::int AS state_seconds,
+                   cardinality(pg_blocking_pids(l.pid)) AS blockers,
+                   CASE
+                     WHEN a.query ILIKE '%pg_try_advisory_xact_lock%' THEN 'claim_lock'
+                     WHEN a.query ILIKE '%settlement_rebuild%' THEN 'settlement_rebuild'
+                     WHEN a.query ILIKE '%job_runs%' THEN 'job_runs'
+                     WHEN a.query ILIKE '%settlement%' THEN 'settlement'
+                     WHEN a.query ILIKE '%commit%' THEN 'commit'
+                     WHEN a.query IS NOT NULL THEN 'other'
+                   END AS query_kind
+            FROM pg_locks l
+            LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+            WHERE l.locktype = 'advisory' AND l.granted
+              AND l.classid::bigint = :upper AND l.objid::bigint = :lower AND l.objsubid = 1
+        """), {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF}).mappings().all()
+        lock_counts[name] = len(holder_rows)
+        lock_holders[name] = [dict(holder) for holder in holder_rows]
     samples = session.scalars(select(ComponentHeartbeat).where(
         ComponentHeartbeat.component_type == "worker",
         ComponentHeartbeat.last_heartbeat_at > datetime.now(timezone.utc) - timedelta(seconds=30),
@@ -621,6 +638,7 @@ def runtime_state(session, month: str) -> dict:
                                                for job in cooldowns],
                              "running_rows": [job_state(job) for job in other_active_claims],
                              "observed_claim_locks": lock_counts,
+                             "claim_lock_holders": lock_holders,
                              "month_attempts": [jobs[0].attempt_count, jobs[0].max_attempts] if jobs else None},
         "resource_guard_samples": [{key: row.activity_json["resource_guard"].get(key) for key in guard_fields}
                                    for row in samples],
