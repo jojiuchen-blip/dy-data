@@ -1,11 +1,11 @@
 """Read the live November receipt and replay the SKU exclusion without writing bills."""
-from __future__ import annotations
-
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
 import signal
+import sys
+from types import ModuleType
 from unittest.mock import patch
 
 from sqlalchemy import func, or_, select, text
@@ -23,6 +23,7 @@ from apps.api.dy_api.models import (
 )
 from apps.worker import monthly_close_scope as scope_module, settlement
 from apps.worker.account_qualification import frozen_version
+from apps.worker.collectors.normalizers import source_datetime
 from apps.worker.month_close import _calculation_inputs_digest, published_days_revisions
 from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
 
@@ -41,6 +42,19 @@ PRIMARY_FEE_ERRORS = {
     "dual_fee_missing_coupon_amount",
     "dual_fee_refund_event_evidence_missing",
 }
+
+
+def load_candidate():
+    """Load exact candidate identity readers in this isolated, read-only process."""
+    module = None
+    for path, contents in globals().get("candidate_sources", {}).items():
+        name = path.replace("/", ".")
+        module = ModuleType(name)
+        module.__file__ = path + ".py"
+        module.__package__ = name.rsplit(".", 1)[0]
+        sys.modules[name] = module
+        exec(compile(contents, module.__file__, "exec"), module.__dict__)
+    return module
 
 
 def audit(session, month: str, *, compare_digest: bool = True) -> dict:
@@ -158,6 +172,15 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         cancellation_findings["directions_missing_cancellation_time"] += verify.cancel_time is None
         cancellation_findings["directions_missing_poi"] += not verify.poi_id
         cancellation_findings["directions_without_order_coupon"] += coupon_id is None
+        same_month = (verify.cancel_time is not None and verify.verify_time is not None
+                      and settlement._business_month(verify.cancel_time) == month
+                      and settlement._business_month(verify.verify_time) == month
+                      and settlement._as_utc(verify.cancel_time) >= settlement._as_utc(verify.verify_time))
+        raw = verify.raw_payload or {}
+        raw_cancel_time = source_datetime(raw.get("cancel_time"))
+        cancellation_findings["no_fee_history_and_timely_same_month_cancellation"] += bool(
+            same_month and not history and raw_cancel_time
+            and settlement._as_utc(raw_cancel_time) == settlement._as_utc(verify.cancel_time))
 
     bills = list(session.scalars(select(SettlementStatement).where(
         SettlementStatement.statement_month == month,
@@ -236,6 +259,35 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             digest_matches = None
             digest_error = type(error).__name__
 
+    candidate_reasons = Counter()
+    reader = load_candidate()
+    if reader is not None:
+        authorized_channels = {"live", "short_video"}
+        explicit_exclusions = {"affiliate", "分销", "product_card", "商品卡"}
+        for (coupon_id, _direction), reasons in remaining.items():
+            if "dual_fee_monthend_account_qualification" not in reasons:
+                continue
+            coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
+            order = settlement._raw_order_for_coupon(session, coupon) if coupon is not None else None
+            if order is None:
+                candidate_reasons["order_missing"] += 1
+                continue
+            paid_date = settlement._business_date(order.pay_time or order.sale_time)
+            if paid_date is not None and paid_date < settlement.FORMAL_SETTLEMENT_START:
+                candidate_reasons["payment_before_start"] += 1
+                continue
+            channel = settlement._dual_sale_channel(order)
+            raw_channel = settlement._normalized(order.sale_channel).replace("-", "_")
+            if channel not in authorized_channels and raw_channel in explicit_exclusions:
+                candidate_reasons["noncommission_channel"] += 1
+                continue
+            try:
+                match = reader.qualified_sale_match(session, version=version, order=order)
+            except reader.AccountQualificationError as error:
+                candidate_reasons[str(error)] += 1
+            else:
+                candidate_reasons["candidate_store_resolved:" + match.source_field] += 1
+
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
         "month": month,
@@ -273,6 +325,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "unlocated_reasons": dict(unlocated_reasons),
         "unlocated_account_reasons": dict(account_findings),
         "unlocated_cancellation_evidence": dict(cancellation_findings),
+        "candidate_sale_qualification": dict(candidate_reasons),
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
         "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))
                               if session.get_bind().dialect.name == "postgresql" else None),
