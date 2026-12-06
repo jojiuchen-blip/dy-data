@@ -5,13 +5,13 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
+  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate", "regional-finance"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
   cancel-in-progress: false
 jobs:
   read-november-after-release:
@@ -72,12 +72,19 @@ jobs:
           {
             cat <<'REMOTE'
           set -euo pipefail
-          python3 - "$1" <<'PY'
+          python3 - "$1" "$2" <<'PY'
           import json
           from pathlib import Path
           import sys
           record = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
-          assert record.get("sha") == sys.argv[1] and record.get("worker_started") is True, "Expected candidate has not completed deployment"
+          allowed_sources = {sys.argv[1]}
+          if sys.argv[2] == "regional-finance":
+              allowed_sources = {
+                  "825f90ad35391a1dbd857c126db33acfdf46108f",
+                  "4ed04978f9621c43d52b24e5deba7cf846389eca",
+                  "9433138164147b8057963b9fad844d6cf26d6bb6",
+              }
+          assert record.get("sha") in allowed_sources and record.get("worker_started") is True, "Expected candidate has not completed deployment"
           print(json.dumps({"deployed_sha": record["sha"], "deployed_at": record["ts"]}))
           PY
           for service in api web worker publication-worker browser; do
@@ -101,6 +108,8 @@ jobs:
               cat scripts/ops/recover_settlement_gate_day.py
             elif [[ "$RECEIPT" == residual-proof ]]; then
               cat scripts/ops/read_november_residual_evidence.py
+            elif [[ "$RECEIPT" == regional-finance ]]; then
+              cat scripts/ops/read_regional_finance_items.py
             elif [[ "$RECEIPT" == candidate || "$RECEIPT" == next-candidate || "$RECEIPT" == offline-candidate ]]; then
               if [[ "$RECEIPT" != candidate ]]; then printf 'check_prior_voids = True\n'; fi
               printf 'candidate_sources = {}\n'
@@ -123,7 +132,7 @@ jobs:
           } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
               -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o ConnectTimeout=20 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 \
-              "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s -- '$TARGET_SHA'" > "$clear" 2>&1 || audit_exit=$?
+              "$TENCENT_SSH_USER@$TENCENT_HOST" "sudo -n bash -s -- '$TARGET_SHA' '$RECEIPT'" > "$clear" 2>&1 || audit_exit=$?
           openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$clear" \
             -out "$RUNNER_TEMP/november-receipt.der" "$recipient"
           if [ "${audit_exit:-0}" -ne 0 ]; then
