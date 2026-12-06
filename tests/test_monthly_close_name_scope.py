@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    DataQualityIssue, DimStorePoiMapping, JobImpact, JobRun, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
 )
 from apps.worker import account_qualification as qualification, month_close, settlement, settlement_rebuild
@@ -201,8 +201,10 @@ def test_earlier_unbooked_cancellation_preserves_fees_anchored_to_reverification
     assert settlement._same_qualifying_verification(fee, retained)
 
 
-@pytest.mark.parametrize("all_source_evidence_present", (True, False))
-def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_session, all_source_evidence_present):
+@pytest.mark.parametrize("source_defect", (
+    None, "missing_raw_cancellation", "unknown_verification_time", "verification_after_month", "reused_verification_id",
+))
+def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_session, source_defect):
     _seed(db_session)
     qualification.freeze_month(db_session, MONTH, now=NOW)
     order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
@@ -211,18 +213,35 @@ def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_
 
     for day in range(1, 9):
         verify_id = f"void-{day}"
-        verify_time = datetime(2026, 10, day, 8, tzinfo=timezone.utc)
+        verify_month = 11 if day == 1 and source_defect == "verification_after_month" else 10
+        verify_time = datetime(2026, verify_month, day, 8, tzinfo=timezone.utc)
         cancel_time = datetime(2026, 10, day, 9, tzinfo=timezone.utc)
+        undated = day == 1 and source_defect == "unknown_verification_time"
+        missing_raw_cancellation = day == 1 and source_defect == "missing_raw_cancellation"
         upsert_verify_record(
             db_session, verify_id, coupon_id="middle", verify_status="2",
-            verify_time=verify_time, cancel_time=cancel_time, sku_id="sku-dual", poi_id="poi-verify",
+            verify_time=None if undated else verify_time, cancel_time=cancel_time, sku_id="sku-dual", poi_id="poi-verify",
             source_run_id="official-verify-history",
             raw_payload={
-                "verify_id": verify_id, "coupon_id": "middle", "verify_time": int(verify_time.timestamp()),
-                "cancel_time": int(cancel_time.timestamp()) if all_source_evidence_present or day != 1 else None,
+                "verify_id": verify_id, "coupon_id": "middle",
+                "verify_time": None if undated else int(verify_time.timestamp()),
+                "cancel_time": None if missing_raw_cancellation else int(cancel_time.timestamp()),
             },
         )
+    if source_defect == "reused_verification_id":
+        db_session.add(JobImpact(
+            impact_key="reused-verify-id", entity_type="verify", entity_key="void-1",
+            old_values_json={"coupon_id": "middle", "verify_time": "2026-09-29T08:00:00+00:00",
+                             "cancel_time": "2026-10-01T07:00:00+00:00"},
+            new_values_json={"coupon_id": "middle", "verify_time": "2026-10-01T08:00:00+00:00",
+                             "cancel_time": "2026-10-01T09:00:00+00:00"},
+        ))
     db_session.flush()
+
+    assert settlement._unbooked_same_month_cancellation(
+        db_session, db_session.get(RawDouyinVerifyRecord, "void-8"), MONTH,
+        retained_verify=db_session.get(RawDouyinVerifyRecord, "verify-middle"),
+    ) is (source_defect is None)
 
     settlement.rebuild_dual_fee_results(db_session, calculation_run_id="multiple-voids",
                                         coupon_ids=("middle",), accounting_month=MONTH)
@@ -231,7 +250,7 @@ def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_
         DataQualityIssue.source_run_id == "multiple-voids",
         DataQualityIssue.issue_type.contains("cancellation") | DataQualityIssue.issue_type.contains("cancelled"),
     )).all()
-    if all_source_evidence_present:
+    if source_defect is None:
         assert {issue.issue_type for issue in cancellation_issues} == {settlement.SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE}
         assert {issue.raw_context_json["retained_verify_id"] for issue in cancellation_issues} == {"verify-middle"}
     else:
