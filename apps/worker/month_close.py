@@ -62,7 +62,10 @@ from apps.worker.sale_identity import (
     DAILY_ROSTER_SOURCE, TRANSFER_UID_PATHS,
     daily_roster_id, daily_roster_names, paired_order_scope, shanghai_day,
 )
-from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerprint_value, _moved_verification_impact_condition
+from apps.worker.settlement import (
+    FORMAL_SETTLEMENT_START, KNOWN_NONCOMMISSION_CHANNELS,
+    _canonical_fingerprint_value, _moved_verification_impact_condition,
+)
 from apps.worker.settlement_rebuild import (
     SETTLEMENT_REBUILD_JOB_NAME,
     settlement_month_scope_metadata,
@@ -466,6 +469,9 @@ def _calculation_inputs_digest(
         # Recalculate an open month when the cancellation rule changes even if
         # the source records and the frozen billing contract are identical.
         digest.update(b"\0unbooked_cancellation_rule_v2")
+        digest.update(json.dumps(
+            {"excluded_sale_channels": sorted(KNOWN_NONCOMMISSION_CHANNELS)}, separators=(",", ":"),
+        ).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
     if daily_rosters:
