@@ -171,8 +171,8 @@ test("settlement pins certified monthly fee details and preserves live billing a
         ...filterMeta, periodReadiness: { months: { "2026-10": { monthlyClose } } },
       }, "settlement", "st1") }); return true;
     }
-    if (url.pathname.endsWith("/dashboard/store-ranking")) {
-      await route.fulfill({ json: payload({ list: [], totals: {}, total: 0, page: 1, pageSize: 20 }, "settlement", url.searchParams.get("publication_id")) }); return true;
+    if (url.pathname.endsWith("/dashboard/store-ranking/commission")) {
+      await route.fulfill({ json: payload(commissionRankingData(url), "settlement", url.searchParams.get("publication_id")) }); return true;
     }
     if (url.pathname.endsWith("/monthly-settlement")) {
       const month = url.searchParams.get("month");
@@ -186,11 +186,11 @@ test("settlement pins certified monthly fee details and preserves live billing a
   });
   await page.goto(`${baseUrl}/ranking`);
   await page.locator(".publication-time").waitFor();
-  assert.equal(requests.find((url) => url.pathname.endsWith("/dashboard/store-ranking")).searchParams.get("publication_id"), "st1");
+  assert.equal(requests.find((url) => url.pathname.endsWith("/dashboard/store-ranking/commission")).searchParams.get("publication_id"), "st1");
   const filterRead = page.waitForResponse((response) => response.url().includes("q="));
   await page.getByLabel("搜索门店", { exact: true }).fill("门店一");
   await filterRead;
-  assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking")).at(-1).searchParams.get("publication_id"), "st1");
+  assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission")).at(-1).searchParams.get("publication_id"), "st1");
   await page.goto(`${baseUrl}/settlement?storeId=s1&month=2026-09`);
   await page.locator(".publication-time").waitFor();
   assert.equal(requests.find((url) => url.pathname.endsWith("/monthly-settlement")).searchParams.get("publication_id"), "st1");
@@ -795,6 +795,8 @@ test("clue route family retains its pin while other modules get independent publ
 
 const periodUnavailable = { status: 503, json: { detail: { code: "PUBLICATION_PERIOD_NOT_READY", message: "period incomplete" } } };
 const periodNotice = "本账期账单尚未发布，可切换账期查看。";
+const rankingPeriodNotice = "本账期分佣数据尚未准备完成，可切换账期查看。";
+const rankingPartialNotice = "本账期数据尚未齐全，当前显示可用结果。";
 async function assertPublicSettlementPage(page) {
   assert.doesNotMatch(await page.locator("main").innerText(),
     /内部试算|待核验门店数|账期处理进度|数据采集|月结核验|PUBLICATION_PERIOD_NOT_READY|monthly-progress-request/);
@@ -854,7 +856,22 @@ test("promotion keeps the formal workspace and can find submitted invoices acros
   assert.equal(requests.some((url) => url.pathname.includes("trial")), false);
 }));
 const settlementPeriods = { ...filterMeta, saleMonths: ["2026-09", "2026-08"], statementMonths: ["2026-09", "2026-08"] };
-const settlementRows = { list: [{ storeId: "s1", storeName: "完整账期门店", rank: 1, promotionMonthFeeCent: 12345 }], totals: { promotionMonthFeeCent: 12345 }, total: 1, page: 1, pageSize: 20 };
+const rankingAmounts = { salesCommissionBaseCent: 43210, verifiedCommissionBaseCent: 34567, promotionMonthFeeCent: 12345 };
+function commissionRankingData(url, overrides = {}) {
+  return {
+    periodKey: url.searchParams.get("periodKey"),
+    productType: url.searchParams.get("productType"),
+    rankingBasis: url.searchParams.get("rankingBasis"),
+    dataStatus: "READY",
+    scopeMode: "AUTHORIZED",
+    totals: rankingAmounts,
+    list: [{ storeId: "s1", storeName: "完整账期门店", rank: 1, ...rankingAmounts }],
+    total: 1,
+    page: Number(url.searchParams.get("page")),
+    pageSize: 20,
+    ...overrides,
+  };
+}
 
 for (const phase of ["initial", "month", "refresh"]) {
   test(`settlement ${phase} incomplete period commits only same-version filters and clears amounts without retries`, async () => withPage(async ({ page, requests, handle }) => {
@@ -867,8 +884,8 @@ for (const phase of ["initial", "month", "refresh"]) {
         if (id === "period2") response.meta.publication.publishedAt = "2026-10-19T03:00:00Z";
         await route.fulfill({ json: response }); return true;
       }
-      if (!url.pathname.endsWith("/dashboard/store-ranking")) return false;
-      await route.fulfill(incomplete ? periodUnavailable : { json: payload(settlementRows, "settlement", id) }); return true;
+      if (!url.pathname.endsWith("/dashboard/store-ranking/commission")) return false;
+      await route.fulfill(incomplete ? periodUnavailable : { json: payload(commissionRankingData(url), "settlement", id) }); return true;
     });
     await page.goto(`${baseUrl}/ranking?periodKey=2026-09`);
     if (phase !== "initial") {
@@ -882,24 +899,24 @@ for (const phase of ["initial", "month", "refresh"]) {
         await page.getByRole("option", { name: "2026-08", exact: true }).click();
       }
     }
-    await page.getByText(periodNotice, { exact: false }).first().waitFor();
+    await page.getByText(rankingPeriodNotice, { exact: false }).first().waitFor();
     assert.equal(await page.getByLabel("账期", { exact: true }).isEnabled(), true);
     assert.equal(await page.locator("tbody").getByText("完整账期门店", { exact: true }).count(), 0);
-    assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—", "—"]);
+    assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—"]);
     await assertPublicSettlementPage(page);
     if (phase === "refresh") assert.match(await page.locator(".publication-time").innerText(), /11:00/);
     const before = requests.length;
     await page.waitForTimeout(150);
     assert.equal(requests.length, before, "503 has no immediate automatic retry");
     incomplete = false;
-    const recovered = page.waitForResponse((response) => response.url().includes("/dashboard/store-ranking?") && response.status() === 200);
+    const recovered = page.waitForResponse((response) => response.url().includes("/dashboard/store-ranking/commission?") && response.status() === 200);
     await page.getByLabel("账期", { exact: true }).click();
     await page.getByRole("option", { name: phase === "month" ? "2026-09" : "2026-08", exact: true }).click();
     await recovered;
     await page.locator("tbody").getByText("完整账期门店", { exact: true }).waitFor();
     const id = phase === "refresh" ? "period2" : "period1";
     assert.equal(requests.filter((url) => url.pathname.endsWith("/publications/settlement/filters")).at(-1).searchParams.get("publication_id"), id);
-    assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking")).at(-1).searchParams.get("publication_id"), id);
+    assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission")).at(-1).searchParams.get("publication_id"), id);
   }));
 }
 
@@ -944,7 +961,7 @@ for (const status of [401, 403]) {
       let denied = false;
       handle(async (route, url) => {
         const filters = url.pathname.endsWith("/publications/settlement/filters");
-        const data = url.pathname.endsWith("/dashboard/store-ranking");
+        const data = url.pathname.endsWith("/dashboard/store-ranking/commission");
         if (!filters && !data) return false;
         await route.fulfill(denied && (boundary === "filters" ? filters : data)
           ? { status, json: { detail: { message: "denied" } } }
@@ -952,7 +969,7 @@ for (const status of [401, 403]) {
         return true;
       });
       await page.goto(`${baseUrl}/ranking?periodKey=2026-09`);
-      await page.getByText(periodNotice, { exact: false }).first().waitFor();
+      await page.getByText(rankingPeriodNotice, { exact: false }).first().waitFor();
       assert.equal(await page.getByLabel("账期", { exact: true }).isEnabled(), true);
       denied = true;
       const denial = page.waitForResponse((response) => response.status() === status);
@@ -961,7 +978,7 @@ for (const status of [401, 403]) {
       await page.waitForTimeout(100);
       assert.equal(await page.getByLabel("账期", { exact: true }).isDisabled(), true);
       assert.equal(await page.getByRole("option", { name: "2026-08", exact: true }).count(), 0);
-      const latestData = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking"));
+      const latestData = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission"));
       assert.equal(latestData.length, boundary === "filters" ? 1 : 2);
     }));
   }
@@ -1062,11 +1079,11 @@ test("clue product scope and historical product types stay independent on the pi
 test("monthly ranking defaults to completed Shanghai month and preserves selection through paging refresh and drilldown", async () => withPage(async ({ page, requests, handle }) => {
   let denied = false;
   handle(async (route, url) => {
-    if (url.pathname.endsWith("/publications/settlement/filters")) { await route.fulfill({ json: payload(typedMeta, "settlement", "mt1") }); return true; }
+    if (url.pathname.endsWith("/publications/settlement/filters")) { await route.fulfill({ json: payload({ ...typedMeta, commissionRankingProductTypes: realTypes }, "settlement", "mt1") }); return true; }
     if (url.pathname.endsWith("/monthly-settlement")) { await route.fulfill({ json: payload({ store: { storeId: "s1", storeName: "门店一" }, month: "2026-08", metrics: {}, computedCumulative: {}, lines: [] }, "settlement", "mt1") }); return true; }
     if (url.pathname.endsWith("/store-settlements") || url.pathname.endsWith("/order-fee-details")) { await route.fulfill({ json: payload({ list: [], total: 0 }) }); return true; }
-    if (url.pathname.endsWith("/dashboard/store-ranking")) {
-      await route.fulfill(denied ? { status: 403, json: { detail: { message: "denied" } } } : { json: payload({ ...settlementRows, scopeMode: "AUTHORIZED", total: 40, page: Number(url.searchParams.get("page")), periodKey: url.searchParams.get("periodKey") }, "settlement", "mt1") }); return true;
+    if (url.pathname.endsWith("/dashboard/store-ranking/commission")) {
+      await route.fulfill(denied ? { status: 403, json: { detail: { message: "denied" } } } : { json: payload(commissionRankingData(url, { total: 40 }), "settlement", "mt1") }); return true;
     }
     return false;
   });
@@ -1074,12 +1091,12 @@ test("monthly ranking defaults to completed Shanghai month and preserves selecti
   await page.addInitScript(() => localStorage.setItem("ranking", JSON.stringify({ periodKey: "2026-10" })));
   await page.goto(`${baseUrl}/ranking?productScope=旧范围`);
   await page.locator("tbody").getByText("完整账期门店").waitFor();
-  let reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking"));
+  let reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission"));
   assert.equal(reads[0].searchParams.get("periodKey"), "2026-09");
   await choose(page, "商品类型", "自定义类型A");
   await page.getByRole("button", { name: "下一页", exact: true }).click();
   await page.waitForTimeout(100);
-  reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking"));
+  reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission"));
   assert.equal(reads.at(-1).searchParams.get("page"), "2");
   assert.equal(reads.at(-1).searchParams.get("periodKey"), "2026-09");
   assert.equal(reads.at(-1).searchParams.get("productType"), "自定义类型A");
@@ -1213,22 +1230,22 @@ test("independent Douyin ranking and export retain byd productScope", async () =
 }));
 
 
-for (const [code, text] of [["PUBLICATION_NOT_READY", "分析结果尚未发布"], ["PUBLICATION_PERIOD_NOT_READY", periodNotice], ["READ_FAILED", "榜单暂不可用"]]) {
+for (const [code, text] of [["PUBLICATION_NOT_READY", "分析结果尚未发布"], ["PUBLICATION_PERIOD_NOT_READY", rankingPeriodNotice], ["READ_FAILED", "榜单暂不可用"]]) {
   test(`initial settlement ${code} never becomes a real zero result`, async () => withPage(async ({ page, requests, handle }) => {
     const writes = [];
     page.on("request", (request) => { if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(request.url()); });
     handle(async (route, url) => {
       if (url.pathname.endsWith("/publications/settlement/filters")) { await route.fulfill({ json: payload(typedMeta, "settlement", "state1") }); return true; }
-      if (url.pathname.endsWith("/dashboard/store-ranking")) { await route.fulfill({ status: 503, json: { detail: { code, message: "unavailable" } } }); return true; }
+      if (url.pathname.endsWith("/dashboard/store-ranking/commission")) { await route.fulfill({ status: 503, json: { detail: { code, message: "unavailable" } } }); return true; }
       return false;
     });
     await page.goto(`${baseUrl}/ranking?month=2026-09`);
     await page.getByText(text, { exact: false }).first().waitFor();
     assert.deepEqual(await page.locator(".metric-card__value").allTextContents(),
-      code === "PUBLICATION_PERIOD_NOT_READY" ? ["—", "—", "—", "—"] : []);
+      code === "PUBLICATION_PERIOD_NOT_READY" ? ["—", "—", "—"] : []);
     await assertPublicSettlementPage(page);
     assert.deepEqual(writes, []);
-    assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking")).length, 1);
+    assert.equal(requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission")).length, 1);
   }));
 }
 
@@ -1284,14 +1301,6 @@ const monthlyProgressFilters = (close = monthlyProgressClose, days = { ready: tr
   statementMonths: ["2026-10", "2026-09"],
   periodReadiness: { months: { "2026-10": { ...days, monthlyClose: close } } },
 });
-const monthlyProgressRows = {
-  periodType: "MONTHLY", periodKey: "2026-10", productType: "all", scopeMode: "AUTHORIZED",
-  list: [{ storeId: "s1", storeName: "已出账授权门店", rank: 1, promotionMonthFeeCent: 12345,
-    salesAmountCumulativeCent: null, verifiedAmountCumulativeCent: null, promotionCumulativeFeeCent: null }],
-  totals: { promotionMonthFeeCent: 12345, salesAmountCumulativeCent: null,
-    verifiedAmountCumulativeCent: null, promotionCumulativeFeeCent: null },
-  total: 1, page: 1, pageSize: 20,
-};
 const monthlyProgressView = {
   store: { storeId: "s1", storeName: "已出账授权门店" }, month: "2026-10", isFormalPeriod: true,
   metrics: { salesOrderCount: 1, salesAmountCent: 123450, verifiedOrderCount: 1, verifiedAmountCent: 123450,
@@ -1306,9 +1315,18 @@ function installMonthlyProgress(handle, { close = monthlyProgressClose, days, re
     if (url.pathname.endsWith("/publications/settlement/filters")) {
       await route.fulfill({ json: payload(monthlyProgressFilters(close, days), "settlement", id) }); return true;
     }
-    if (url.pathname.endsWith("/dashboard/store-ranking")) {
-      const availability = { monthlyReady: true, cumulativeReady: false, incompleteMonths, monthlyClose: close };
-      await route.fulfill(ready ? { json: payload({ ...monthlyProgressRows, periodAvailability: availability }, "settlement", id) } : monthlyProgressUnavailable);
+    if (url.pathname.endsWith("/dashboard/store-ranking/commission")) {
+      const store = { storeId: "s1", storeName: "已出账授权门店", rank: 1, ...rankingAmounts };
+      const matches = store.storeName.includes(url.searchParams.get("q") ?? "");
+      const data = commissionRankingData(url, {
+        dataStatus: close.status === "complete" ? "READY" : "PARTIAL",
+        list: matches ? [store] : [],
+        total: matches ? 1 : 0,
+        totals: matches ? rankingAmounts : {
+          salesCommissionBaseCent: 0, verifiedCommissionBaseCent: 0, promotionMonthFeeCent: 0,
+        },
+      });
+      await route.fulfill(ready ? { json: payload(data, "settlement", id) } : monthlyProgressUnavailable);
       return true;
     }
     if (url.pathname.endsWith("/monthly-settlement")) {
@@ -1329,15 +1347,15 @@ function installMonthlyProgress(handle, { close = monthlyProgressClose, days, re
 test("unpublished ranking keeps the public layout without diagnostics or amounts", async () => withPage(async ({ page, requests, handle }) => {
   installMonthlyProgress(handle);
   await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-  await page.getByText(periodNotice, { exact: true }).waitFor();
+  await page.getByText(rankingPeriodNotice, { exact: true }).waitFor();
   await assertPublicSettlementPage(page);
-  assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—", "—"]);
+  assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—"]);
   assert.equal(await page.getByRole("heading", { name: "门店排名", exact: true }).count(), 1);
   assert.equal(await page.locator("tbody tr").count(), 0);
   assert.equal(await page.getByLabel("账期", { exact: true }).isEnabled(), true);
   assert.doesNotMatch(await page.locator("body").innerText(), /榜单暂不可用，请稍后重试|月结核验已完成/);
   assert.equal(await page.locator(".resource-notice--error").count(), 0);
-  const reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking"));
+  const reads = requests.filter((url) => url.pathname.endsWith("/dashboard/store-ranking/commission"));
   assert.equal(reads.length, 1);
   assert.equal(reads[0].searchParams.get("publication_id"), "progress1");
   const before = requests.length;
@@ -1369,7 +1387,7 @@ for (const days of [
       close: { status: "waiting", publishedStoreCount: 0, blockedStoreCount: 0, scopeUnresolved: true }, days,
     });
     await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-    await page.getByText(periodNotice, { exact: true }).waitFor();
+    await page.getByText(rankingPeriodNotice, { exact: true }).waitFor();
     await assertPublicSettlementPage(page);
     assert.doesNotMatch(await page.locator("main").innerText(), /门店影响范围|缺失日期|采集失败/);
   }));
@@ -1384,7 +1402,7 @@ test("monthly progress scoped counts clear when same-version metadata permission
           stores: [{ storeId: "s1", storeName: "本账号授权门店" }] }, "settlement", "scoped1") });
       return true;
     }
-    if (url.pathname.endsWith("/dashboard/store-ranking")) {
+    if (url.pathname.endsWith("/dashboard/store-ranking/commission")) {
       await route.fulfill(periodUnavailable); return true;
     }
     return false;
@@ -1394,12 +1412,12 @@ test("monthly progress scoped counts clear when same-version metadata permission
     store_scope_mode: "assigned", store_ids: ["s1"], page_keys: ["B01", "B02"],
   }) }));
   await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-  await page.getByText(periodNotice, { exact: true }).waitFor();
+  await page.getByText(rankingPeriodNotice, { exact: true }).waitFor();
   await assertPublicSettlementPage(page);
   denied = true;
   await page.getByRole("button", { name: "读取最新结果", exact: true }).click();
   await page.getByText("当前账号没有查看该榜单的权限", { exact: false }).waitFor();
-  assert.equal(await page.getByText(periodNotice, { exact: true }).count(), 0);
+  assert.equal(await page.getByText(rankingPeriodNotice, { exact: true }).count(), 0);
   await assertPublicSettlementPage(page);
 }));
 
@@ -1409,9 +1427,12 @@ test("partially published ranking retains certified rows and hides review counts
   });
   await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
   await page.locator("tbody").getByText("已出账授权门店", { exact: true }).waitFor();
-  await page.getByText("当前显示已出账的门店，累计金额暂不可用。", { exact: true }).waitFor();
+  await page.getByText(rankingPartialNotice, { exact: true }).waitFor();
   await assertPublicSettlementPage(page);
   assert.match(await page.locator("tbody").innerText(), /123\.45/);
+  await page.getByLabel("搜索门店", { exact: true }).fill("未匹配门店");
+  await page.locator("tbody").getByText("当前筛选下暂无可用的门店结果。", { exact: true }).waitFor();
+  assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—"]);
 }));
 
 test("monthly progress store confirmations continue to use actual live billing", async () => withPage(async ({ page, requests, handle }) => {
@@ -1439,34 +1460,132 @@ test("monthly progress store confirmations continue to use actual live billing",
 test("monthly progress missing day evidence never invents collection completion", async () => withPage(async ({ page, handle }) => {
   installMonthlyProgress(handle, { days: {} });
   await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-  await page.getByText(periodNotice, { exact: true }).waitFor();
+  await page.getByText(rankingPeriodNotice, { exact: true }).waitFor();
   await assertPublicSettlementPage(page);
   assert.doesNotMatch(await page.locator("main").innerText(), /日采集|31\/31|已完整/);
 }));
 
 
-test("monthly progress month changes never reuse the previous month status", async () => withPage(async ({ page, handle }) => {
+test("monthly commission ranking isolates each month and normalizes a cumulative bookmark", async () => withPage(async ({ page, requests, handle }) => {
+  const endpoint = "/dashboard/store-ranking/commission";
   handle(async (route, url) => {
-    const id = url.searchParams.get("publication_id") ?? "progress-month1";
+    const id = url.searchParams.get("publication_id") ?? "commission-month1";
     if (url.pathname.endsWith("/publications/settlement/filters")) {
-      await route.fulfill({ json: payload(monthlyProgressFilters(), "settlement", id) }); return true;
+      await route.fulfill({ json: payload({
+        ...monthlyProgressFilters(),
+        commissionRankingMonths: ["2026-11"],
+        commissionRankingProductTypes: ["all"],
+      }, "settlement", id) }); return true;
     }
-    if (!url.pathname.endsWith("/dashboard/store-ranking")) return false;
-    await route.fulfill(url.searchParams.get("periodKey") === "2026-10" ? periodUnavailable
-      : { json: payload({ ...monthlyProgressRows, periodKey: "2026-09" }, "settlement", id) });
+    if (!url.pathname.endsWith(endpoint)) return false;
+    const periodKey = url.searchParams.get("periodKey");
+    const rankingBasis = url.searchParams.get("rankingBasis");
+    const amounts = { salesCommissionBaseCent: 45678, verifiedCommissionBaseCent: 23456, promotionMonthFeeCent: 12345 };
+    await route.fulfill(periodKey === "2026-10" ? periodUnavailable : { json: payload({
+      periodKey, rankingBasis, productType: "all", dataStatus: "READY", scopeMode: "AUTHORIZED",
+      totals: amounts, list: [{ storeId: "s1", storeName: "十一月门店", rank: 1, ...amounts }],
+      total: 1, page: 1, pageSize: 20,
+    }, "settlement", id) });
     return true;
   });
-  await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-  await page.getByText(periodNotice, { exact: true }).waitFor();
-  await page.getByLabel("账期", { exact: true }).click();
-  await page.getByRole("option", { name: "2026-09", exact: true }).click();
-  await page.locator("tbody").getByText("已出账授权门店", { exact: true }).waitFor();
-  assert.equal(await page.getByText(periodNotice, { exact: true }).count(), 0);
-  await assertPublicSettlementPage(page);
-  await page.getByLabel("账期", { exact: true }).click();
-  await page.getByRole("option", { name: "2026-10", exact: true }).click();
-  await page.getByText(periodNotice, { exact: true }).waitFor();
-  assert.equal(await page.locator("tbody tr").count(), 0);
+  await page.goto(`${baseUrl}/ranking?periodKey=2026-11&periodType=CUMULATIVE&rankingBasis=VERIFIED_AMOUNT_CUMULATIVE`);
+  await page.locator("tbody").getByText("十一月门店", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("rankingBasis"), "VERIFIED_BASE_MONTH");
+  assert.equal(new URL(page.url()).searchParams.has("periodType"), false);
+  assert.deepEqual(await page.locator("thead th").allTextContents(),
+    ["排名", "门店", "分佣销售基数", "分佣核销基数", "当期推广服务费"]);
+  for (const [index, value] of ["456.78", "234.56", "123.45"].entries()) {
+    assert.ok((await page.locator(".metric-card__value").nth(index).textContent()).endsWith(value));
+    assert.ok((await page.locator("tbody td").nth(index + 2).textContent()).endsWith(value));
+  }
+  await choose(page, "账期", "2026-10");
+  await page.getByText("本账期分佣数据尚未准备完成，可切换账期查看。", { exact: true }).waitFor();
+  assert.deepEqual(await page.locator(".metric-card__value").allTextContents(), ["—", "—", "—"]);
+  assert.equal(await page.getByText("十一月门店", { exact: true }).count(), 0);
+  await choose(page, "账期", "2026-11");
+  await page.locator("tbody").getByText("十一月门店", { exact: true }).waitFor();
+
+  const filterReads = requests.filter((url) => url.pathname.endsWith("/publications/settlement/filters"));
+  assert.equal(filterReads.length, 3);
+  assert.ok(filterReads.every((url) => url.searchParams.get("includeCommissionRanking") === "true"));
+  const rankingReads = requests.filter((url) => url.pathname.endsWith(endpoint));
+  assert.deepEqual(rankingReads.map((url) => url.searchParams.get("periodKey")), ["2026-11", "2026-10", "2026-11"]);
+  assert.ok(rankingReads.every((url) => url.searchParams.get("rankingBasis") === "VERIFIED_BASE_MONTH"
+    && url.searchParams.get("publication_id") === "commission-month1"
+    && !url.searchParams.has("periodType")));
+}));
+
+test("monthly commission ranking recovers a stale product bookmark and keeps filters usable", async () => withPage(async ({ page, requests, handle }) => {
+  const endpoint = "/dashboard/store-ranking/commission";
+  const allowed = ["all", "养车服务", "其他服务"];
+  handle(async (route, url) => {
+    const id = url.searchParams.get("publication_id") ?? "commission-bookmark";
+    if (url.pathname.endsWith("/publications/settlement/filters")) {
+      await route.fulfill({ json: payload({
+        ...filterMeta, defaultProductType: "养车服务",
+        commissionRankingProductTypes: allowed,
+        commissionRankingMonths: ["2026-11", "2026-10"],
+      }, "settlement", id) });
+      return true;
+    }
+    if (!url.pathname.endsWith(endpoint)) return false;
+    const q = url.searchParams.get("q") ?? "";
+    const valid = allowed.includes(url.searchParams.get("productType")) && [...q].length <= 255;
+    const data = commissionRankingData(url, q ? {
+      list: [], total: 0,
+      totals: { salesCommissionBaseCent: 0, verifiedCommissionBaseCent: 0, promotionMonthFeeCent: 0 },
+    } : {});
+    await route.fulfill(valid ? { json: payload(data, "settlement", id) }
+      : { status: 422, json: { detail: { message: "invalid filter" } } });
+    return true;
+  });
+
+  const bookmark = new URL("/ranking", baseUrl);
+  bookmark.searchParams.set("periodKey", "2026-11");
+  bookmark.searchParams.set("product_type", "失效类型");
+  bookmark.searchParams.set("q", "门".repeat(270));
+  await page.goto(bookmark.href);
+  await page.locator("tbody").getByText("当前筛选下没有门店结果。", { exact: true }).waitFor();
+  await page.getByText("原商品类型当前不可用，已切换为养车服务。", { exact: true }).waitFor();
+  assert.equal(await page.getByLabel("商品类型", { exact: true }).textContent(), "养车服务");
+  assert.equal(new URL(page.url()).searchParams.get("productType"), "养车服务");
+  assert.equal(new URL(page.url()).searchParams.has("product_type"), false);
+  const search = page.getByLabel("搜索门店", { exact: true });
+  assert.equal(await search.getAttribute("maxlength"), "255");
+  assert.equal((await search.inputValue()).length, 255);
+
+  let read = page.waitForResponse((response) => response.url().includes(endpoint + "?") && !new URL(response.url()).searchParams.has("q"));
+  await search.fill("");
+  await read;
+  await choose(page, "商品类型", "其他服务");
+  await page.locator("tbody").getByText("完整账期门店", { exact: true }).waitFor();
+  await choose(page, "账期", "2026-10");
+  await page.locator("tbody").getByText("完整账期门店", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.has("q"), false);
+  const rankingReads = requests.filter((url) => url.pathname.endsWith(endpoint));
+  assert.deepEqual(rankingReads.map((url) => url.searchParams.get("productType")), ["养车服务", "养车服务", "其他服务", "其他服务"]);
+  assert.ok(rankingReads.every((url) => url.searchParams.get("publication_id") === "commission-bookmark"));
+}));
+
+test("monthly commission ranking keeps store search editable while filters reload", async () => withPage(async ({ page, handle }) => {
+  let filterReads = 0;
+  handle(async (route, url) => {
+    if (url.pathname.endsWith("/publications/settlement/filters")) {
+      if (++filterReads > 1) await new Promise((resolve) => setTimeout(resolve, 300));
+      await route.fulfill({ json: payload(filterMeta, "settlement", "commission-keyboard") });
+      return true;
+    }
+    if (!url.pathname.endsWith("/dashboard/store-ranking/commission")) return false;
+    await route.fulfill({ json: payload(commissionRankingData(url), "settlement", "commission-keyboard") });
+    return true;
+  });
+  await page.goto(baseUrl + "/ranking?periodKey=2026-11");
+  await page.locator("tbody").getByText("完整账期门店", { exact: true }).waitFor();
+  const search = page.getByLabel("搜索门店", { exact: true });
+  const response = page.waitForResponse((receipt) => new URL(receipt.url()).searchParams.get("q") === "shop");
+  await search.pressSequentially("shop", { delay: 40 });
+  assert.equal(await search.inputValue(), "shop");
+  await response;
 }));
 
 test("monthly progress never exposes candidate metadata from a mismatched data version", async () => withPage(async ({ page, handle }) => {
@@ -1474,8 +1593,8 @@ test("monthly progress never exposes candidate metadata from a mismatched data v
     if (url.pathname.endsWith("/publications/settlement/filters")) {
       await route.fulfill({ json: payload(monthlyProgressFilters(), "settlement", "expected-progress") }); return true;
     }
-    if (!url.pathname.endsWith("/dashboard/store-ranking")) return false;
-    await route.fulfill({ json: payload(monthlyProgressRows, "settlement", "wrong-progress") }); return true;
+    if (!url.pathname.endsWith("/dashboard/store-ranking/commission")) return false;
+    await route.fulfill({ json: payload(commissionRankingData(url), "settlement", "wrong-progress") }); return true;
   });
   await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
   await page.locator(".resource-notice--error").getByText("榜单暂不可用", { exact: false }).waitFor();
@@ -1484,18 +1603,16 @@ test("monthly progress never exposes candidate metadata from a mismatched data v
 }));
 
 
-for (const routeName of ["ranking", "settlement"]) {
-  test(`monthly progress ${routeName} retains incomplete-prefix cumulative notice after this month completes`, async () => withPage(async ({ page, handle }) => {
-    installMonthlyProgress(handle, {
-      close: { status: "complete", publishedStoreCount: 1, blockedStoreCount: 0, scopeUnresolved: false },
-      ready: true, incompleteMonths: ["2026-09"],
-    });
-    await page.goto(`${baseUrl}${routeName === "ranking" ? "/ranking?periodKey=2026-10" : "/settlement?storeId=s1&month=2026-10"}`);
-    await page.getByText("本月数据已完整", { exact: false }).waitFor();
-    assert.match(await page.getByText("本月数据已完整", { exact: false }).innerText(), /2026-09 尚未完成/);
-    await assertPublicSettlementPage(page);
-  }));
-}
+test("monthly progress settlement retains incomplete-prefix cumulative notice after this month completes", async () => withPage(async ({ page, handle }) => {
+  installMonthlyProgress(handle, {
+    close: { status: "complete", publishedStoreCount: 1, blockedStoreCount: 0, scopeUnresolved: false },
+    ready: true, incompleteMonths: ["2026-09"],
+  });
+  await page.goto(`${baseUrl}/settlement?storeId=s1&month=2026-10`);
+  await page.getByText("本月数据已完整", { exact: false }).waitFor();
+  assert.match(await page.getByText("本月数据已完整", { exact: false }).innerText(), /2026-09 尚未完成/);
+  await assertPublicSettlementPage(page);
+}));
 
 for (const failure of ["network", "publication"]) {
   test(`monthly progress fresh failure ${failure} is never replaced by an earlier unavailable-period error`, async () => withPage(async ({ page, handle }) => {
@@ -1505,7 +1622,7 @@ for (const failure of ["network", "publication"]) {
       if (url.pathname.endsWith("/publications/settlement/filters")) {
         await route.fulfill({ json: payload(monthlyProgressFilters(), "settlement", id) }); return true;
       }
-      if (!url.pathname.endsWith("/dashboard/store-ranking")) return false;
+      if (!url.pathname.endsWith("/dashboard/store-ranking/commission")) return false;
       if (!failed) {
         await route.fulfill(periodUnavailable);
       } else if (failure === "network") {
@@ -1516,12 +1633,12 @@ for (const failure of ["network", "publication"]) {
       return true;
     });
     await page.goto(`${baseUrl}/ranking?periodKey=2026-10`);
-    await page.getByText(periodNotice, { exact: true }).waitFor();
+    await page.getByText(rankingPeriodNotice, { exact: true }).waitFor();
     failed = true;
     await page.getByRole("button", { name: "读取最新结果", exact: true }).click();
     await page.locator(".resource-notice--error").getByText(failure === "network" ? "榜单暂不可用" : "分析结果尚未发布", { exact: false }).waitFor();
     await assertPublicSettlementPage(page);
-    assert.equal(await page.getByText(periodNotice, { exact: true }).count(), 0);
+    assert.equal(await page.getByText(rankingPeriodNotice, { exact: true }).count(), 0);
     assert.equal(await page.locator(".metric-card").count(), 0);
   }));
 }

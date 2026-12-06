@@ -85,7 +85,7 @@ def snapshot_source_tables(module: str) -> tuple[str, ...]:
 MODULE_CONTRACT_VERSIONS = {
     "sales": "product-type-v2",
     "clue-overview": "product-type-v2",
-    "settlement": "commission-product-type-v4-trial",
+    "settlement": "commission-product-type-v5-monthly-ranking",
 }
 TASK_METRICS_CONTRACT_VERSIONS = {"clue-overview": "clue-task-v3", "douyin-ranking": "clue-task-v1"}
 

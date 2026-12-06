@@ -9,24 +9,24 @@ def read_source(relative_path: str) -> str:
     return (WEB_SRC / relative_path).read_text(encoding="utf-8")
 
 
-def test_ranking_uses_uat_basis_selector_and_cumulative_sales_metrics() -> None:
+def test_ranking_selects_three_monthly_commission_metrics() -> None:
     page = read_source("pages/StoreRankingPage.tsx")
 
     assert "RankingBasis" in page
     assert 'label="排行依据"' in page
-    assert "销售金额（累计）" in page
-    assert "核销金额（累计）" in page
-    assert "累计推广服务费" in page
+    assert "销售金额（累计）" not in page
+    assert "核销金额（累计）" not in page
+    assert "累计推广服务费" not in page
     assert 'title: "销售订单"' not in page
     assert 'title: "核销订单"' not in page
     assert 'label="排序指标"' not in page
     assert 'label="排序方向"' not in page
     assert "rankingBasis," in page
     assert "comparisonResource" not in page
-    assert "salesAmountCumulativeCent" in page
-    assert "verifiedAmountCumulativeCent" in page
+    assert "salesCommissionBaseCent" in page
+    assert "verifiedCommissionBaseCent" in page
     assert "promotionMonthFeeCent" in page
-    assert "promotionCumulativeFeeCent" in page
+    assert "promotionCumulativeFeeCent" not in page
 
 
 def test_settlement_embeds_two_fee_detail_tabs_and_safe_dispute_intake() -> None:

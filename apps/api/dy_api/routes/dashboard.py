@@ -541,6 +541,38 @@ def store_ranking(
     )
 
 
+@router.get("/dashboard/store-ranking/commission")
+def store_commission_ranking(
+    request: Request,
+    period_key: str = Query(alias="periodKey"),
+    product_type: str = Query(default="all", alias="productType"),
+    ranking_basis: str = Query(default="PROMOTION_FEE_MONTH", alias="rankingBasis"),
+    q: str | None = Query(default=None, max_length=255),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50, alias="pageSize"),
+    publication_id: str | None = Query(default=None, max_length=64),
+    current_user: AuthContext = Depends(get_current_user),
+    store=Depends(get_data_store),
+):
+    from apps.api.dy_api.dashboard_publications import commission_monthly
+
+    _validate_month(period_key, "periodKey", request)
+    ranking_basis = ranking_basis.upper()
+    _validate_enum(ranking_basis, commission_monthly.BASIS_COLUMNS.keys(), "rankingBasis", request)
+    scope = None if current_user.has_global_data_access else current_user.store_ids
+    include_calculated = _can_read_calculated_promotion(current_user)
+    session = _billing_session(store, request)
+    with publication_read(session, "settlement", publication_id) as publication:
+        data = commission_monthly.read(session, publication.id, month=period_key, product_type=product_type,
+            ranking_basis=ranking_basis, q=(q or "").strip() or None, page=page, page_size=page_size,
+            scope_store_ids=scope, include_calculated=include_calculated)
+        if product_type != "all":
+            choices = commission_monthly.choices(session, publication.id,
+                scope_store_ids=scope, include_calculated=include_calculated)
+            _validate_product_choices({}, choices["commission_ranking_product_types"], "all", product_type, request)
+    return attach_publication(_reporting_success(request, data), publication)
+
+
 @router.get("/dashboard/douyin-ranking")
 def douyin_ranking(
     request: Request,

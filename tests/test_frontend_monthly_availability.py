@@ -31,7 +31,7 @@ from dy_api.models import (
     SettlementRankingOverlay, SettlementStatement,
 )
 from dy_api.routes._data import get_session_dependency
-from apps.api.dy_api.dashboard_publications import finance
+from apps.api.dy_api.dashboard_publications import commission_monthly, finance
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +73,22 @@ def availability_api(request, tmp_path_factory):
             evidence = ready_periods_fixture(session, cutoff)
             evidence["months"]["2026-08"]["ready"] = complete
             with patch.object(finance.period_readiness, "capture", return_value=evidence):
-                return finance.build_settlement(session, publication_id, cutoff)
+                stats = finance.build_settlement(session, publication_id, cutoff)
+            session.execute(commission_monthly.rows.insert(), [
+                {
+                    "publication_id": publication_id,
+                    "month": "2026-09",
+                    "store_id": store_id,
+                    "store_name": store_id,
+                    "product_type": "养车服务",
+                    "is_formal": True,
+                    "sales_commission_base_cent": amount * 11,
+                    "verified_commission_base_cent": amount * 10,
+                    "promotion_month_fee_cent": amount,
+                }
+                for store_id, amount in stores
+            ])
+            return stats
 
         publication = publish_fixture(session, "settlement", builder=build_with_evidence)
     previous = os.environ.get("DY_API_CORS_ORIGINS")
@@ -135,36 +150,42 @@ def metric(page, label):
 
 @pytest.mark.parametrize("availability_api", ["mixed"], indirect=True)
 @pytest.mark.parametrize("viewport", [(390, 844), (768, 1024), (1440, 1000)])
-def test_month_ready_pages_show_fees_nulls_and_keep_billing_actions(
-    browser, availability_web, availability_api, tmp_path, viewport,
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_month_ready_pages_show_monthly_commission_and_keep_billing_actions(
+    browser, availability_web, availability_api, tmp_path, viewport, theme,
 ):
     context = browser.new_context(viewport={"width": viewport[0], "height": viewport[1]})
+    context.add_init_script(f"localStorage.setItem('dydata.theme.preference', '{theme}')")
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     try:
-        with page.expect_response(lambda r: "/store-ranking?" in r.url) as response:
+        with page.expect_response(lambda r: "/store-ranking/commission?" in r.url) as response:
             page.goto(f"{availability_web}/ranking?periodKey=2026-09")
         assert response.value.status == 200
         data = response.value.json()["data"]
-        assert data["periodAvailability"] == {
-            "monthlyReady": True, "cumulativeReady": False, "incompleteMonths": ["2026-08"],
+        assert data["dataStatus"] == "READY"
+        assert data["totals"] == {
+            "salesCommissionBaseCent": 135795,
+            "verifiedCommissionBaseCent": 123450,
+            "promotionMonthFeeCent": 12345,
         }
-        assert data["totals"]["promotionMonthFeeCent"] == 12345
-        assert data["totals"]["promotionCumulativeFeeCent"] is None
+        expect(metric(page, "分佣销售基数")).to_contain_text("1,357.95")
+        expect(metric(page, "分佣核销基数")).to_contain_text("1,234.50")
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
-        expect(metric(page, "累计推广服务费")).to_contain_text("暂不可用")
-        expect(metric(page, "销售金额（累计）")).to_contain_text("暂不可用")
-        expect(metric(page, "销售金额（累计）")).not_to_contain_text("0.00")
-        expect(page.get_by_role("status").filter(has_text="本月数据已完整")).to_contain_text("2026-08")
-        expect(page.locator("tbody tr").filter(has_text="fee-store")).to_contain_text("暂不可用")
+        expect(page.locator(".metric-card")).to_have_count(3)
+        expect(page.locator("main")).not_to_contain_text("累计")
+        expect(page.locator("html")).to_have_attribute("data-theme", theme)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert page.locator("th").first.evaluate("node => getComputedStyle(node).position") == "sticky"
+        assert page.locator("tbody td").first.evaluate("node => getComputedStyle(node).position") == "sticky"
         page.get_by_role("button", name="排行依据", exact=True).click()
-        expect(page.get_by_role("option", name="累计推广服务费", exact=True)).to_be_disabled()
         expect(page.get_by_role("option", name="当期推广服务费", exact=True)).to_be_enabled()
+        expect(page.get_by_role("option", name="分佣核销基数", exact=True)).to_be_enabled()
         page.keyboard.press("Escape")
         expect(page.get_by_role("button", name="统计方式", exact=True)).to_have_count(0)
-        assert "periodType=MONTHLY" in response.value.url
-        page.screenshot(path=str(tmp_path / "monthly-ranking-partial-cumulative.png"))
+        assert "periodType" not in response.value.url
+        page.screenshot(path=str(tmp_path / f"monthly-ranking-{theme}.png"))
 
         with page.expect_response(lambda r: "/monthly-settlement?" in r.url) as response:
             page.goto(f"{availability_web}/settlement?storeId=fee-store&month=2026-09")
@@ -186,26 +207,18 @@ def test_month_ready_pages_show_fees_nulls_and_keep_billing_actions(
 
 
 @pytest.mark.parametrize("availability_api", ["mixed"], indirect=True)
-def test_unsupported_cumulative_deep_link_recovers_to_monthly_on_same_publication(
+def test_cumulative_deep_link_opens_corresponding_monthly_basis_on_same_publication(
     browser, availability_web, availability_api,
 ):
     context = browser.new_context()
     page = context.new_page()
     try:
-        with page.expect_response(lambda r: "/store-ranking?" in r.url) as response:
+        with page.expect_response(lambda r: "/store-ranking/commission?" in r.url) as response:
             page.goto(f"{availability_web}/ranking?periodKey=2026-09&rankingBasis=PROMOTION_FEE_CUMULATIVE")
-        assert response.value.status == 503
-        assert response.value.json()["detail"]["code"] == "PUBLICATION_PERIOD_NOT_READY"
-        expect(page.get_by_text("当前排行依据暂不可用，可切换为当期推广服务费。", exact=True)).to_be_visible()
-        expect(page.get_by_text("PUBLICATION_PERIOD_NOT_READY", exact=False)).to_have_count(0)
-        basis = page.get_by_role("button", name="排行依据", exact=True)
-        expect(basis).to_be_enabled()
-        basis.click()
-        with page.expect_response(lambda r: "/store-ranking?" in r.url and "periodType=MONTHLY" in r.url) as response:
-            page.get_by_role("option", name="当期推广服务费", exact=True).click()
         assert response.value.status == 200
         assert response.value.json()["meta"]["publication"]["id"] == availability_api[1]
         assert "rankingBasis=PROMOTION_FEE_MONTH" in response.value.url
+        assert "rankingBasis=PROMOTION_FEE_MONTH" in page.url
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
         expect(page.get_by_role("button", name="统计方式", exact=True)).to_have_count(0)
         expect(page.get_by_role("alert")).to_have_count(0)
@@ -214,26 +227,23 @@ def test_unsupported_cumulative_deep_link_recovers_to_monthly_on_same_publicatio
 
 
 @pytest.mark.parametrize("availability_api", ["complete"], indirect=True)
-def test_complete_prefix_keeps_numeric_zero_and_monthly_period_during_cumulative_sort(browser, availability_web):
+def test_monthly_sort_keeps_numeric_zero_and_period(browser, availability_web):
     context = browser.new_context()
     page = context.new_page()
     try:
         page.goto(f"{availability_web}/ranking?periodKey=2026-09")
-        expect(metric(page, "累计推广服务费")).to_contain_text("246.90")
         expect(page.locator("tbody tr").filter(has_text="zero-store")).to_contain_text("0.00")
-        expect(page.get_by_text("暂不可用", exact=True)).to_have_count(0)
         page.get_by_role("button", name="排行依据", exact=True).click()
-        with page.expect_response(lambda r: "/store-ranking?" in r.url and "periodType=MONTHLY" in r.url) as response:
-            page.get_by_role("option", name="累计推广服务费", exact=True).click()
+        with page.expect_response(lambda r: "/store-ranking/commission?" in r.url
+                                  and "rankingBasis=VERIFIED_BASE_MONTH" in r.url) as response:
+            page.get_by_role("option", name="分佣核销基数", exact=True).click()
         assert response.value.status == 200
         data = response.value.json()["data"]
-        assert data["periodType"] == "MONTHLY"
-        assert data["totals"]["promotionNetFeeCent"] == data["totals"]["promotionMonthFeeCent"] == 12345
-        assert data["totals"]["promotionCumulativeFeeCent"] == 24690
+        assert data["periodKey"] == "2026-09"
+        assert data["totals"]["verifiedCommissionBaseCent"] == 123450
         assert data["list"][0]["promotionMonthFeeCent"] == 12345
-        assert data["list"][0]["promotionCumulativeFeeCent"] == 24690
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
-        expect(metric(page, "累计推广服务费")).to_contain_text("246.90")
+        expect(page.locator(".metric-card")).to_have_count(3)
         page.goto(f"{availability_web}/settlement?storeId=zero-store&month=2026-09")
         expect(metric(page, "累计推广服务费")).to_contain_text("0.00")
         expect(metric(page, "累计管理服务费")).to_contain_text("0.00")
@@ -250,19 +260,19 @@ def test_legacy_cumulative_url_is_normalized_without_using_stored_cumulative_fil
     page = context.new_page()
     context.add_init_script("localStorage.setItem('ranking', JSON.stringify({periodType:'CUMULATIVE',rankingBasis:'PROMOTION_FEE_CUMULATIVE'}))")
     responses = []
-    page.on("response", lambda response: responses.append(response) if "/store-ranking?" in response.url else None)
+    page.on("response", lambda response: responses.append(response) if "/store-ranking/commission?" in response.url else None)
     try:
         page.goto(f"{availability_web}/ranking?periodKey=2026-09&periodType=CUMULATIVE&rankingBasis=PROMOTION_FEE_CUMULATIVE&sortBy=SALES_AMOUNT")
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
         assert responses
-        assert all("periodType=MONTHLY" in response.url for response in responses)
+        assert all("periodType" not in response.url for response in responses)
         assert all("rankingBasis=PROMOTION_FEE_MONTH" in response.url for response in responses)
-        assert "periodType=MONTHLY" in page.url
+        assert "periodType" not in page.url
         assert "rankingBasis=PROMOTION_FEE_MONTH" in page.url
         expect(page.get_by_role("button", name="统计方式", exact=True)).to_have_count(0)
         page.reload()
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
-        assert all("periodType=MONTHLY" in response.url for response in responses)
+        assert all("periodType" not in response.url for response in responses)
     finally:
         context.close()
 
@@ -272,24 +282,24 @@ def test_monthly_ranking_pagination_search_and_drilldown_share_period(browser, a
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
     responses = []
-    page.on("response", lambda response: responses.append(response) if "/store-ranking?" in response.url else None)
+    page.on("response", lambda response: responses.append(response) if "/store-ranking/commission?" in response.url else None)
     try:
-        with page.expect_response(lambda response: "/store-ranking?" in response.url) as initial:
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url) as initial:
             page.goto(f"{availability_web}/ranking?periodKey=2026-09&periodType=CUMULATIVE")
         assert initial.value.status == 200
         assert initial.value.json()["data"]["total"] == 24
         expect(page.get_by_role("navigation", name="表格分页")).to_contain_text("共 24 条")
-        with page.expect_response(lambda response: "/store-ranking?" in response.url and "page=2" in response.url) as second:
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url and "page=2" in response.url) as second:
             page.get_by_role("button", name="下一页", exact=True).click()
         assert second.value.status == 200
         assert second.value.json()["data"]["page"] == 2
         assert second.value.json()["data"]["totals"]["promotionMonthFeeCent"] == 12345
         expect(page.get_by_role("navigation", name="表格分页")).to_contain_text("显示 21-24")
-        with page.expect_response(lambda response: "/store-ranking?" in response.url and "q=fee-store" in response.url) as searched:
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url and "q=fee-store" in response.url) as searched:
             page.get_by_label("搜索门店", exact=True).fill("fee-store")
         assert searched.value.json()["data"]["page"] == 1
         assert searched.value.json()["data"]["total"] == 1
-        assert all("periodType=MONTHLY" in response.url for response in responses)
+        assert all("periodType" not in response.url for response in responses)
         link = page.locator('tbody tr[role="link"]').filter(has_text="fee-store")
         with page.expect_response(lambda response: "/monthly-settlement?" in response.url) as drilled:
             link.click()
@@ -312,7 +322,7 @@ def test_menu_default_month_and_legacy_scope_are_read_only_in_real_api(
             if request.method not in {"GET", "HEAD", "OPTIONS"} else None)
     try:
         page.clock.install(time=datetime.fromisoformat("2026-10-01T00:00:00+08:00"))
-        with page.expect_response(lambda response: "/store-ranking?" in response.url) as read:
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url) as read:
             page.goto(f"{availability_web}/ranking?productScope=obsolete&product_scope=obsolete")
         assert read.value.status == 200
         assert "periodKey=2026-09" in read.value.url
@@ -320,12 +330,22 @@ def test_menu_default_month_and_legacy_scope_are_read_only_in_real_api(
         assert "product_scope=" not in read.value.url
         expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
         assert "productScope=" not in page.url
-        with page.expect_response(lambda response: "/store-ranking?" in response.url) as unready:
+
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url) as normalized:
+            page.goto(f"{availability_web}/ranking?periodKey=2026-09&product_type=obsolete&q={'x' * 270}")
+        assert normalized.value.status == 200
+        assert normalized.value.json()["data"]["productType"] == "all"
+        assert f"q={'x' * 255}&" in normalized.value.url
+        expect(page.get_by_text("原商品类型当前不可用，已切换为全部商品。", exact=True)).to_be_visible()
+        page.get_by_label("搜索门店", exact=True).fill("")
+        expect(metric(page, "当期推广服务费")).to_contain_text("123.45")
+
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url) as unready:
             page.goto(f"{availability_web}/ranking?periodKey=2026-08")
         assert unready.value.status == 503
-        expect(page.get_by_text("本账期账单尚未发布，可切换账期查看。", exact=True)).to_be_visible()
-        expect(page.locator(".metric-card__value")).to_have_text(["—"] * 4)
-        with page.expect_response(lambda response: "/store-ranking?" in response.url) as refreshed:
+        expect(page.get_by_text("本账期分佣数据尚未准备完成，可切换账期查看。", exact=True)).to_be_visible()
+        expect(page.locator(".metric-card__value")).to_have_text(["—"] * 3)
+        with page.expect_response(lambda response: "/store-ranking/commission?" in response.url) as refreshed:
             page.reload()
         assert refreshed.value.status == 503
         assert "periodKey=2026-08" in refreshed.value.url

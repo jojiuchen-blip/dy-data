@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from itertools import chain
 from typing import Any
 
@@ -20,8 +21,11 @@ COMMISSION_SALE_CHANNELS = frozenset({"live", "short_video"})
 
 
 def order_sale_channel_source(order: dict) -> str | None:
-    for path in ORDER_SALE_CHANNEL_PATHS:
-        value = get_path(order, path)
+    return first_order_sale_channel(get_path(order, path) for path in ORDER_SALE_CHANNEL_PATHS)
+
+
+def first_order_sale_channel(values: Iterable[object]) -> str | None:
+    for value in values:
         if value is None:
             continue
         if not isinstance(value, str):

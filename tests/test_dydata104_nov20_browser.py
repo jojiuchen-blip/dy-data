@@ -22,7 +22,7 @@ import test_visual_smoke as live_fixture
 from publication_fixture_helpers import publish_fixture
 from test_finance_download_localization_browser import localized_api, localized_web  # noqa: F401
 from test_visual_smoke import browser  # noqa: F401
-from apps.api.dy_api.dashboard_publications import finance
+from apps.api.dy_api.dashboard_publications import commission_monthly, finance
 from apps.api.dy_api.models import DimSkuProductRule, SettlementStatement
 
 
@@ -82,7 +82,22 @@ def nov20_api(localized_api):
             "revision": "nov20-synthetic-full-source-with-pending-ownership",
         }
         session.execute(update(finance.dimensions).where(readiness_row).values(value=readiness))
-        session.execute(insert(fee_trial.rows), trial_facts(publication_id))
+        facts = trial_facts(publication_id)
+        session.execute(insert(fee_trial.rows), facts)
+        session.execute(insert(commission_monthly.rows), [
+            {
+                "publication_id": publication_id,
+                "month": MONTH,
+                "store_id": row["store_id"],
+                "store_name": row["store_name"],
+                "product_type": row["product_type"],
+                "is_formal": False,
+                "sales_commission_base_cent": row["base_amount_cent"],
+                "verified_commission_base_cent": row["base_amount_cent"],
+                "promotion_month_fee_cent": row["fee_amount_cent"],
+            }
+            for row in facts if row["fee_direction"] == 1 and row["record_status"] == "CALCULATED"
+        ])
         session.execute(insert(finance.dimensions).values(
             publication_id=publication_id, kind="fee_trial", key=MONTH,
             value={
@@ -315,49 +330,49 @@ def test_internal_trial_api_and_export_enforce_scoped_admin_and_store_role(
         context.close()
 
 
-def test_ranking_keeps_monthly_layout_and_reads_calculated_fees_on_one_version(
+def test_ranking_keeps_monthly_basis_and_reads_partial_fees_on_one_version(
     browser, nov20_api, nov20_web,
 ):
     context = browser.new_context(viewport={"width": 1440, "height": 1000})
     page = context.new_page()
     requests = observe_requests(page)
     try:
-        layout = ["排名", "门店", "销售金额（累计）", "核销金额（累计）", "当期推广服务费", "累计推广服务费"]
-        with page.expect_response(lambda response: "/dashboard/store-ranking?" in response.url) as historical:
+        layout = ["排名", "门店", "分佣销售基数", "分佣核销基数", "当期推广服务费"]
+        with page.expect_response(lambda response: "/dashboard/store-ranking/commission?" in response.url) as historical:
             page.goto(f"{nov20_web}/ranking?periodKey=2026-08")
         assert historical.value.status == 200
-        assert "feeSource" not in historical.value.json()["data"]
+        assert historical.value.json()["data"]["dataStatus"] == "READY"
         expect(page.get_by_role("columnheader")).to_have_text(layout)
 
         basis = page.get_by_role("button", name="排行依据", exact=True)
         basis.click()
-        with page.expect_response(lambda response: "/dashboard/store-ranking?" in response.url
-                                  and "rankingBasis=VERIFIED_AMOUNT_CUMULATIVE" in response.url):
-            page.get_by_role("option", name="核销金额（累计）", exact=True).click()
-        expect(basis).to_have_text("核销金额（累计）")
+        with page.expect_response(lambda response: "/dashboard/store-ranking/commission?" in response.url
+                                  and "rankingBasis=VERIFIED_BASE_MONTH" in response.url):
+            page.get_by_role("option", name="分佣核销基数", exact=True).click()
+        expect(basis).to_have_text("分佣核销基数")
 
         month = page.get_by_role("button", name="账期", exact=True)
         month.click()
-        with page.expect_response(lambda response: "/dashboard/store-ranking?" in response.url
+        with page.expect_response(lambda response: "/dashboard/store-ranking/commission?" in response.url
                                   and f"periodKey={MONTH}" in response.url
-                                  and "rankingBasis=PROMOTION_FEE_MONTH" in response.url) as ranking:
+                                  and "rankingBasis=VERIFIED_BASE_MONTH" in response.url) as ranking:
             page.get_by_role("option", name=MONTH, exact=True).click()
         assert ranking.value.status == 200
         payload = ranking.value.json()
         assert payload["meta"]["publication"]["id"] == nov20_api[1]
-        assert payload["data"]["feeSource"] == "CALCULATED"
-        assert payload["data"]["periodAvailability"]["monthlyReady"] is False
+        assert payload["data"]["dataStatus"] == "PARTIAL"
+        assert payload["data"]["totals"]["verifiedCommissionBaseCent"] == 130450
         assert payload["data"]["totals"]["promotionMonthFeeCent"] == 13045
         assert [row["storeId"] for row in payload["data"]["list"]] == ["store-1", "store-2"]
-        expect(basis).to_have_text("当期推广服务费")
+        expect(basis).to_have_text("分佣核销基数")
         expect(page.get_by_role("columnheader")).to_have_text(layout)
         expect(page.locator(".store-summary-metrics")).to_contain_text("130.45")
         expect(page.locator("tbody tr", has_text="深圳临港认证服务店")).to_contain_text("123.45")
-        expect(page.get_by_text("本账期账单尚未发布。", exact=True)).to_be_visible()
+        expect(page.get_by_text("本账期数据尚未齐全，当前显示可用结果。", exact=True)).to_be_visible()
         assert_no_trial_exposure(page, requests)
 
-        with page.expect_response(lambda response: "/dashboard/store-ranking?" in response.url
-                                  and "rankingBasis=PROMOTION_FEE_MONTH" in response.url
+        with page.expect_response(lambda response: "/dashboard/store-ranking/commission?" in response.url
+                                  and "rankingBasis=VERIFIED_BASE_MONTH" in response.url
                                   and parse_qs(urlsplit(response.url).query).get("q") == ["深圳临港"]) as filtered_ranking:
             page.get_by_placeholder("输入门店名称", exact=True).fill("深圳临港")
         filtered_payload = filtered_ranking.value.json()
@@ -394,7 +409,7 @@ def test_store_trial_summary_download_matches_coupon_facts_and_keeps_unknown_sco
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     try:
-        path, endpoint = (f"/ranking?periodKey={MONTH}", "/dashboard/store-ranking?") if entry == "headquarters" else (
+        path, endpoint = (f"/ranking?periodKey={MONTH}", "/dashboard/store-ranking/commission?") if entry == "headquarters" else (
             f"/finance/{direction.lower()}?month={MONTH}", "/admin/finance/summary?",
         )
         with page.expect_response(lambda response: endpoint in response.url):
@@ -471,7 +486,7 @@ def test_store_trial_summary_download_matches_coupon_facts_and_keeps_unknown_sco
     ("2026-12-31T16:30:00+00:00", "2026-12"),
 ])
 @pytest.mark.parametrize("path,endpoint,month_key,label", [
-    ("/ranking", "/dashboard/store-ranking?", "periodKey", "账期"),
+    ("/ranking", "/dashboard/store-ranking/commission?", "periodKey", "账期"),
     ("/settlement?storeId=store-1", "/monthly-settlement?", "month", "账期"),
     ("/finance/promotion?view=billing", "/admin/finance/summary?", "month", "筛选账期"),
     ("/finance/management", "/admin/finance/summary?", "month", "筛选账期"),

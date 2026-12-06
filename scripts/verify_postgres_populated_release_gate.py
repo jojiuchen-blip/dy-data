@@ -10,7 +10,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 
-EXPECTED_HEAD = "20261126_0076"
+EXPECTED_HEAD = "20261206_0077"
 
 
 def _run_alembic(database_url: str, revision: str) -> None:
