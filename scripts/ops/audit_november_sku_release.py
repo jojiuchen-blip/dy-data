@@ -20,7 +20,8 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStore, DimStorePoiMapping, RawDouyinOrderCoupon, RawDouyinVerifyRecord, SettlementFeeResult,
+    DataQualityIssue, DimStore, DimStorePoiMapping, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    SettlementFeeAdjustment, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
     SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
 )
@@ -275,7 +276,9 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
     candidate_reasons = Counter()
     candidate_voids = Counter()
+    remaining_cancellation = Counter()
     mapping_evidence = Counter()
+    unmapped_identities = Counter()
     candidates = load_candidate()
     reader = candidates.get("apps.worker.account_qualification")
     candidate_digest = {}
@@ -294,6 +297,21 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 method = getattr(cancellation_reader, "_unbooked_same_month_cancellation", None)
                 proven = current_verify is not None and method is not None and method(session, current_verify, month)
                 candidate_voids["confirmed_unbooked_void" if proven else "still_unproven"] += 1
+                if not proven and current_verify is not None:
+                    alternate = session.scalar(select(RawDouyinVerifyRecord.verify_id).where(
+                        RawDouyinVerifyRecord.coupon_id == coupon_id,
+                        RawDouyinVerifyRecord.verify_id != current_verify.verify_id,
+                        RawDouyinVerifyRecord.verify_time < version.cutoff_at,
+                    ).limit(1))
+                    history = session.scalar(select(SettlementFeeResult.fee_result_id).where(
+                        SettlementFeeResult.coupon_id == coupon_id,
+                    ).limit(1))
+                    adjustment = session.scalar(select(SettlementFeeAdjustment.adjustment_id).where(
+                        SettlementFeeAdjustment.coupon_id == coupon_id,
+                    ).limit(1))
+                    remaining_cancellation["alternate_verification_exists"] += bool(alternate)
+                    remaining_cancellation["any_fee_history_exists"] += bool(history)
+                    remaining_cancellation["any_adjustment_exists"] += bool(adjustment)
             if "dual_fee_monthend_account_qualification" not in reasons:
                 continue
             coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
@@ -319,6 +337,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                     traits = set()
                     for row in rows:
                         traits.add("account_type:" + row["account_type"])
+                        unmapped_identities[(row["account_id"], row["douyin_id"], row.get("poi_id"))] += 1
                         poi = row.get("poi_id")
                         if poi:
                             traits.add("has_frozen_poi")
@@ -420,7 +439,12 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "cancellation_workbook_keys": sorted(cancellation_workbook_keys),
         "candidate_sale_qualification": dict(candidate_reasons),
         "candidate_same_month_cancellation": dict(candidate_voids),
+        "candidate_cancellation_remaining_evidence": dict(remaining_cancellation),
         "candidate_unmapped_store_evidence": dict(mapping_evidence),
+        "candidate_regions_for_local_authority_comparison": [
+            {"account_id": account, "douyin_id": handle, "poi_id": poi, "direction_count": count}
+            for (account, handle, poi), count in unmapped_identities.items()
+        ],
         "candidate_input_digest": candidate_digest,
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
         "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))

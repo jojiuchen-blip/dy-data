@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 12
     env:
       TARGET_SHA: e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0
-      CANDIDATE_SHA: 2f273b3f85b21aa813677f606dec8cad1d5c76db
+      CANDIDATE_SHA: 804e07beda1709600947943f925baec4892a3c05
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
