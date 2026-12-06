@@ -249,7 +249,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         and any((bill.statement_id, d) not in confirmed_directions for d in (1, 2))
     }
     linked = select(UserStoreScope.user_id).where(UserStoreScope.store_id.in_(pending_store_ids))
-    users = session.scalars(select(User).options(load_only(
+    has_configured_password = User.password_hash.is_not(None) & (User.password_hash != "")
+    users = session.execute(select(User, has_configured_password).options(load_only(
         User.user_id, User.role, User.store_scope_mode, User.org_scope, User.status, User.is_initialized,
     )).where(
         User.role == "store",
@@ -260,11 +261,11 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     stores_with_account = set()
     stores_with_active_account = set()
     stores_with_eligible_accounts = set()
-    for user in users:
+    for user, can_log_in in users:
         scope = pending_store_ids if user.store_scope_mode == "all" else set(user_store_ids(session, user.user_id))
         covered = pending_store_ids & scope
         stores_with_account.update(covered)
-        if user.status != "active" or not user.is_initialized or not covered:
+        if user.status != "active" or not user.is_initialized or not can_log_in or not covered:
             continue
         stores_with_active_account.update(covered)
         if set(pages).intersection(effective_page_keys(session, user)):
@@ -495,7 +496,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "visible_stores_with_unconfirmed_direction": len(pending_store_ids),
         "visible_pending_stores_with_an_active_permitted_store_account": len(stores_with_eligible_accounts),
         "visible_pending_stores_without_a_scoped_store_account": len(pending_store_ids - stores_with_account),
-        "visible_pending_stores_without_an_active_initialized_store_account": len(stores_with_account - stores_with_active_account),
+        "visible_pending_stores_without_a_login_ready_store_account": len(stores_with_account - stores_with_active_account),
         "visible_pending_stores_without_confirmation_page_permission": len(stores_with_active_account - stores_with_eligible_accounts),
         "confirmed_exclusion_issue_rows": dict(exclusions),
         "unlocated_reasons": dict(unlocated_reasons),
