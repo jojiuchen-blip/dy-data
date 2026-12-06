@@ -5,21 +5,22 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, runtime, candidate, same-month-precheck, account-export-status]
+        options: [live, runtime, candidate, same-month-precheck, account-export-status, release-tested-runtime]
         default: live
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume'
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt != 'release-tested-runtime'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime') && '2da474eeffcf334b893750bb37b26ecdbb81992a' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: 2da474eeffcf334b893750bb37b26ecdbb81992a
+      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime') && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -128,3 +129,259 @@ jobs:
           path: ${{ runner.temp }}/november-receipt.der
           if-no-files-found: error
           retention-days: 1
+
+  verify-test-only-release:
+    name: Verify release with Linux fixture isolation
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'release-tested-runtime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      PYTHON_VERSION: '3.12'
+      NODE_VERSION: '22'
+      PRIOR_SHA: 2da474eeffcf334b893750bb37b26ecdbb81992a
+      RELEASE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
+      PRIOR_RUN: '47626420935'
+    steps:
+    - name: Check out the exact release source
+      uses: actions/checkout@v4
+      with:
+        ref: 825f90ad35391a1dbd857c126db33acfdf46108f
+        persist-credentials: false
+    - name: Validate original CI results and exact test-only delta
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+        git fetch --no-tags origin "$PRIOR_SHA"
+        test "$(git rev-parse FETCH_HEAD)" = "$PRIOR_SHA"
+        test "$(git diff --name-only "$PRIOR_SHA" "$RELEASE_SHA")" = 'tests/test_monthly_sale_identity.py'
+        mkdir -p "$RUNNER_TEMP/prior-verification"
+        gh run view "$PRIOR_RUN" --json headSha,workflowName,status,conclusion,jobs > "$RUNNER_TEMP/prior-run.json"
+        gh run view "$PRIOR_RUN" --log-failed > "$RUNNER_TEMP/prior-test.log"
+        gh run download "$PRIOR_RUN" -n "dydata104-verification-verify-$PRIOR_SHA" -D "$RUNNER_TEMP/prior-verification"
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import re
+        from xml.etree import ElementTree
+
+        root = Path(os.environ["RUNNER_TEMP"])
+        run = json.loads((root / "prior-run.json").read_text(encoding="utf-8"))
+        assert run["headSha"] == os.environ["PRIOR_SHA"] and run["workflowName"] == "Tencent Lighthouse Deploy"
+        assert run["status"] == "completed" and run["conclusion"] == "failure"
+        verify = next(job for job in run["jobs"] if job["name"] == "Verify")
+        assert verify["conclusion"] == "failure"
+        assert [step["name"] for step in verify["steps"] if step["conclusion"] == "failure"] == ["Run tests"]
+        prior_steps = verify["steps"][:next(i for i, step in enumerate(verify["steps"]) if step["name"] == "Run tests")]
+        assert prior_steps and all(step["conclusion"] in {"success", "skipped"} for step in prior_steps)
+        assert {step["name"] for step in prior_steps if step["conclusion"] == "success"} >= {
+            "Run project governance gates",
+            "Verify static dashboard publications on PostgreSQL",
+            "Verify DYDATA-104 financial operations and month-end evidence on PostgreSQL",
+            "Verify DYDATA-104 financial preview and operation buttons in Chromium",
+        }
+        logs = (root / "prior-test.log").read_text(encoding="utf-8", errors="replace")
+        assert "short test summary info" in logs
+        summary = logs.rsplit("short test summary info", 1)[1]
+        failed = re.findall(r"(?:FAILED|ERROR) tests/[^\r\n]+", summary)
+        assert failed == [
+            "FAILED tests/test_monthly_sale_identity.py::test_daily_roster_retains_sale_name_and_uses_later_month_end_store"
+            " - PermissionError: [Errno 13] Permission denied: '/run/browser'",
+        ]
+        assert "1 failed, 6268 passed, 636 skipped" in summary
+        for name, count in {
+            "dashboard-publications-postgres.xml": 146,
+            "dydata104-postgres.xml": 583,
+            "dydata104-finance-browser.xml": 83,
+        }.items():
+            sources = list((root / "prior-verification").rglob(name))
+            assert len(sources) == 1
+            suites = list(ElementTree.parse(sources[0]).getroot().iter("testsuite"))
+            assert sum(int(suite.get("tests", 0)) for suite in suites) == count
+            assert not any(int(suite.get(key, 0)) for suite in suites for key in ("errors", "failures", "skipped"))
+        print("Verified the same runtime and all completed original release checks.")
+        PY
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: pip
+        cache-dependency-path: requirements.txt
+    - name: Install Python dependencies
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: npm
+        cache-dependency-path: apps/web/package-lock.json
+    - name: Re-run daily account export fixture on Linux
+      run: |
+        mkdir -p logs/ci
+        python -m pytest -q tests/test_monthly_sale_identity.py tests/test_backend_aweme_export_job.py tests/test_backend_aweme_login_recovery.py --junitxml=logs/ci/release-roster-fixture.xml
+        python - <<'PY'
+        import xml.etree.ElementTree as E
+
+        suites = list(E.parse("logs/ci/release-roster-fixture.xml").getroot().iter("testsuite"))
+        assert suites and all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors"))
+        executed = [c for s in suites for c in s.findall("testcase")]
+        assert any(c.get("name") == "test_daily_roster_retains_sale_name_and_uses_later_month_end_store" for c in executed)
+        PY
+    - name: Install frontend dependencies
+      working-directory: apps/web
+      run: npm ci
+    - name: Build frontend
+      working-directory: apps/web
+      run: npm run build
+    - name: Build API Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/api/Dockerfile -t dy-dashboard-api:ci .
+    - name: Build Worker Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/worker/Dockerfile -t dy-dashboard-worker:ci .
+    - name: Build Browser Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f deploy/browser/Dockerfile -t dy-dashboard-browser:ci .
+    - name: Verify browser image dependency compatibility
+      timeout-minutes: 5
+      run: |
+        mkdir -p logs/ci
+        docker run --rm --network none --entrypoint python3 dy-dashboard-browser:ci -c 'from importlib.metadata import version; from pathlib import Path; import PIL; from PIL import Image; assert PIL.__version__ == version("Pillow") == "13.0.0"; assert all(Path(module.__file__).resolve().is_relative_to("/usr/local/lib") for module in (PIL, Image))'
+        docker run --rm --network none --entrypoint python3 -v "$PWD/tests/test_browser_image_dependency_compat.py:/tmp/test_browser_image_dependency_compat.py:ro" -v "$PWD/logs/ci:/verification" dy-dashboard-browser:ci -m pytest -q -ra -p no:cacheprovider /tmp/test_browser_image_dependency_compat.py --junitxml=/verification/dydata104-browser-image.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser image gate must execute exactly three tests"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser image gate must not skip or fail selected tests"'
+        python -c 'import xml.etree.ElementTree as E; cases = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testcase")); executed = {c.get("name", "") for c in cases if c.get("classname", "").endswith("test_browser_image_dependency_compat") and not any(c.find(status) is not None for status in ("skipped", "failure", "error"))}; image_required = {"test_browser_pillow_rgb_image_round_trip[PNG]", "test_browser_pillow_rgb_image_round_trip[TIFF]", "test_browser_requests_urllib3_pool_handles_regular_and_chunked_responses"}; assert image_required <= executed, "browser image compatibility cases were not executed successfully"'
+    - name: Verify browser process recovery in the built image
+      timeout-minutes: 10
+      env:
+        DY_BROWSER_RECOVERY_IMAGE: dy-dashboard-browser:ci
+      run: |
+        mkdir -p logs/ci
+        python -m pytest -q -ra tests/test_browser_process_recovery_image.py --junitxml=logs/ci/dydata104-browser-recovery.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-recovery.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser recovery gate must execute three real process recovery cases"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser recovery gate must not skip or fail selected tests"'
+    - name: Build Web Docker image
+      run: docker build -f apps/web/Dockerfile -t dy-dashboard-web:ci apps/web
+    - name: Upload release validation receipts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: equivalent-release-verification-825f90ad35391a1dbd857c126db33acfdf46108f
+        path: |-
+          logs/ci/release-roster-fixture.xml
+          logs/ci/dydata104-browser-image.xml
+          logs/ci/dydata104-browser-recovery.xml
+        if-no-files-found: error
+  release-test-only-candidate:
+    name: Deploy Tencent Lighthouse
+    runs-on: ubuntu-latest
+    needs: verify-test-only-release
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'release-tested-runtime'
+    timeout-minutes: 90
+    env:
+      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+      TENCENT_APT_MIRROR: ${{ vars.TENCENT_APT_MIRROR }}
+      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
+      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
+      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+      RELEASE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
+    steps:
+    - name: Check out the exact release source
+      uses: actions/checkout@v4
+      with:
+        ref: 825f90ad35391a1dbd857c126db33acfdf46108f
+        persist-credentials: false
+    - name: Check required Tencent deployment settings
+      run: |
+        required=(
+          TENCENT_HOST
+          TENCENT_SSH_USER
+          DY_WEB_BASE_URL
+          TENCENT_START_WORKER
+          TENCENT_SSH_KEY
+          TENCENT_KNOWN_HOSTS
+        )
+        for name in "${required[@]}"; do
+          if [ -z "${!name}" ]; then
+            echo "::error::$name is not configured"
+            exit 1
+          fi
+        done
+        if [ "$TENCENT_START_WORKER" != "true" ]; then
+          echo "::error::TENCENT_START_WORKER must be true for recoverable finance detection jobs"
+          exit 1
+        fi
+    - name: Configure SSH
+      run: |
+        install -m 700 -d ~/.ssh
+        printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
+        chmod 600 ~/.ssh/tencent_lighthouse
+        printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
+        chmod 600 ~/.ssh/known_hosts
+    - name: Deploy on server
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+        export GITHUB_SHA="$RELEASE_SHA"
+        port="${TENCENT_SSH_PORT:-22}"
+        archive="/tmp/dy-dashboard-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
+
+        git archive --format=tar "$GITHUB_SHA" | gzip > /tmp/dy-dashboard-source.tar.gz
+        archive_hash="$(sha256sum /tmp/dy-dashboard-source.tar.gz | cut -d' ' -f1)"
+        scp -i ~/.ssh/tencent_lighthouse \
+          -P "$port" \
+          -o BatchMode=yes \
+          -o IdentitiesOnly=yes \
+          -o ServerAliveInterval=30 \
+          -o ServerAliveCountMax=20 \
+          /tmp/dy-dashboard-source.tar.gz \
+          "$TENCENT_SSH_USER@$TENCENT_HOST:$archive"
+
+        cat > /tmp/tencent-deploy-bootstrap.sh <<'REMOTE'
+        set -euo pipefail
+        target_sha="$1"
+        archive_path="$2"
+        web_base_url="$3"
+        start_worker="$4"
+        expected_hash="$5"
+        app_dir="/opt/dy-dashboard/repo"
+        parent="/opt/dy-dashboard"
+        log_dir="$parent/logs"
+        apt_mirror="${TENCENT_APT_MIRROR:-http://mirrors.tencentyun.com}"
+        test "$(id -u)" = 0
+        test "$(readlink -f "$parent")" = "$parent"
+        test ! -L "$archive_path"
+        test -f "$archive_path"
+        test "$(sha256sum "$archive_path" | cut -d' ' -f1)" = "$expected_hash"
+        exec 9>/run/dy-dashboard-release.lock
+        flock -n 9
+        if pgrep -af '[b]ash deploy/tencent/deploy.sh'; then
+          echo 'Existing deployment is active; refusing overlap'
+          exit 1
+        fi
+        # Keep the immutable source archive beside the source trees. The
+        # helper rejects symlinks, traversal, identity drift and low capacity.
+        staged_archive="$parent/$(basename "$archive_path")"
+        test ! -e "$staged_archive" && test ! -L "$staged_archive"
+        mv -T -- "$archive_path" "$staged_archive"
+        helper="$(mktemp /tmp/dy-source-stager.XXXXXX.py)"
+        trap 'rm -f -- "$helper" "$staged_archive"' EXIT
+        tar -xOf "$staged_archive" scripts/stage_deploy_source.py > "$helper"
+        python3 "$helper" --app-dir "$app_dir" --archive "$staged_archive" --sha256 "$expected_hash"
+        test ! -L "$log_dir"
+        mkdir -p "$log_dir"
+        cd "$app_dir"
+        # Retain the original backup, migration, publication and health gates.
+        SKIP_GIT_SYNC=true APT_MIRROR="$apt_mirror" DY_WEB_BASE_URL="$web_base_url" TENCENT_START_WORKER="$start_worker" bash deploy/tencent/deploy.sh "$target_sha"
+        REMOTE
+        ssh -i ~/.ssh/tencent_lighthouse \
+          -p "$port" \
+          -o BatchMode=yes \
+          -o IdentitiesOnly=yes \
+          -o ServerAliveInterval=30 \
+          -o ServerAliveCountMax=20 \
+          "$TENCENT_SSH_USER@$TENCENT_HOST" \
+          "sudo -n bash -s -- '$GITHUB_SHA' '$archive' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER' '$archive_hash'" < /tmp/tencent-deploy-bootstrap.sh
