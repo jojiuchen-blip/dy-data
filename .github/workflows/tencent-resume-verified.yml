@@ -8,81 +8,71 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  inspect-verified-candidate:
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 8
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
+      TARGET_SHA: e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0
+      VERIFIED_RUN: "47298732509"
       GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: Confirm verification of the exact SKU candidate
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" --jq '.head_sha')" = "$TARGET_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN/jobs" --jq '[.jobs[] | select(.name == "Verify" and .conclusion == "success")] | length')" = 1
+      - name: Read production publication readiness and timing
         run: |
           set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
           install -m 700 -d ~/.ssh
+          umask 077
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -s' <<'REMOTE'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
+          if pgrep -f '[b]ash deploy/tencent/deploy.sh' >/dev/null; then
+            echo 'Existing deployment is active'
             exit 1
           fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          cd /opt/dy-dashboard/repo
+          python3 - <<'PY'
+          import json
+          import shutil
+          from pathlib import Path
+          receipt = json.loads(Path("/opt/dy-dashboard/logs/last-deploy.json").read_text())
+          print(json.dumps({field: receipt.get(field) for field in ("sha", "ts", "worker_started")}))
+          capacity = shutil.disk_usage(Path.cwd())
+          print(f"release_disk_available_gib={capacity.free / 1024**3:.2f}")
+          print(f"release_disk_available_percent={100 * capacity.free / capacity.total:.2f}")
+          PY
+          docker ps --filter label=com.docker.compose.project=dy-dashboard \
+            --format '{{.Label "com.docker.compose.service"}} {{.Status}}'
+          sha256sum apps/worker/settlement.py apps/worker/monthly_close_scope.py deploy/tencent/deploy.sh
+          timeout 25s docker exec dy-dashboard-publication-worker-1 \
+            python -m apps.worker.dashboard_publications --check-ready
+          timeout 20s docker exec -i dy-dashboard-postgres-1 \
+            sh -c 'psql -X -v ON_ERROR_STOP=1 -A -t -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+          BEGIN TRANSACTION READ ONLY;
+          SET LOCAL statement_timeout = '8s';
+          SET LOCAL lock_timeout = '1s';
+          SELECT 'head', h.module, r.status, r.stats_json->>'contract_version', r.published_at,
+                 extract(epoch FROM r.published_at - r.created_at)::integer
+          FROM dashboard_publication_heads h JOIN dashboard_publication_runs r ON r.id = h.publication_id
+          ORDER BY h.module;
+          SELECT 'ranking_run', status, coalesce(error_code, ''), created_at, published_at,
+                 extract(epoch FROM published_at - created_at)::integer
+          FROM dashboard_publication_runs WHERE module = 'douyin-ranking'
+          ORDER BY created_at DESC LIMIT 12;
+          ROLLBACK;
+          SQL
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
