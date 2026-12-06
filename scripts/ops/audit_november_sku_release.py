@@ -524,6 +524,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
 
 
 def runtime_state(session, month: str) -> dict:
+    from apps.api.dy_api.models import JobAttempt, JobStageRun
     from apps.worker.priority_scheduler import (
         _day_state, _live_heavy_job, _priority_rows_for_day, _resolve_daily_target_date,
         is_priority_cutoff_open, local_shanghai_now, priority_business_date,
@@ -559,9 +560,26 @@ def runtime_state(session, month: str) -> dict:
     daily_rows = _priority_rows_for_day(session, target_day)
     day_state = _day_state(target_day, daily_rows)
     parent = day_state.parent
-    failed_children = [job_state(row) | {"kind": row.job_kind, "error_detail": (row.error_summary or row.error_message or "")[:400]}
-                       for row in daily_rows if parent is not None and row.parent_job_id == parent.job_id
-                       and row.status == "failed"]
+    daily_children = [row for row in daily_rows if parent is not None and row.parent_job_id == parent.job_id]
+    failed_children = []
+    for row in daily_children:
+        if row.status != "failed":
+            continue
+        attempts = session.scalars(select(JobAttempt).where(
+            JobAttempt.job_id == row.job_id,
+        ).order_by(JobAttempt.attempt_number)).all()
+        stages = session.execute(select(JobStageRun.stage_name, JobStageRun.status).where(
+            JobStageRun.job_id == row.job_id,
+        )).all()
+        failed_children.append(job_state(row) | {
+            "kind": row.job_kind,
+            "error_detail": (row.error_summary or row.error_message or "")[-7600:],
+            "attempt_budget": [row.attempt_count, row.max_attempts],
+            "attempts": [{"number": attempt.attempt_number, "type": attempt.exit_type,
+                          "error_code": attempt.error_code, "error_summary": (attempt.error_summary or "")[-7600:]}
+                         for attempt in attempts],
+            "stage_statuses": dict(stages),
+        })
     heavy = _live_heavy_job(session, local_now)
     heavy_scope = or_(JobRun.execution_slot == "heavy_sync", JobRun.job_name == "settlement_rebuild")
     cooldowns = list(session.scalars(select(JobRun).where(
@@ -597,6 +615,8 @@ def runtime_state(session, month: str) -> dict:
                            "cutoff_open": is_priority_cutoff_open(local_now),
                            "day_job_statuses": dict(Counter(row.status for row in day_state.rows)),
                            "parent": job_state(parent) if parent is not None else None,
+                           "original_child_statuses": dict(Counter((row.job_kind or "") + ":" + row.status for row in daily_children)),
+                           "recovery_generations": len((parent.metadata_json or {}).get("recovery_generations", [])) if parent else None,
                            "failed_children": failed_children,
                            "running_heavy_job": job_state(heavy) if heavy is not None else None},
         "month_receipt": ({"job_id": current.source_job_id, "is_complete": current.is_complete,
