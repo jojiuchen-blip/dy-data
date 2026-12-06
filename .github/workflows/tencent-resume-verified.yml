@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, reclaim-deploy-build-cache]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, reclaim-deploy-build-cache, pin-pre-0077-rollback]
         default: live
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "reclaim-deploy-build-cache"]'), inputs.receipt)
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "reclaim-deploy-build-cache", "pin-pre-0077-rollback"]'), inputs.receipt)
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
@@ -562,7 +562,7 @@ jobs:
 
   observe-release:
     name: Read production deployment progress
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && (inputs.receipt == 'deployment-progress' || inputs.receipt == 'reclaim-deploy-build-cache')
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && (inputs.receipt == 'deployment-progress' || inputs.receipt == 'reclaim-deploy-build-cache' || inputs.receipt == 'pin-pre-0077-rollback')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -621,7 +621,7 @@ jobs:
         PY
         docker_root="$(docker info --format '{{.DockerRootDir}}')"
         df -PB1 /opt/dy-dashboard/logs "$docker_root"
-        if [[ "$1" == reclaim-deploy-build-cache ]]; then
+        if [[ "$1" == reclaim-deploy-build-cache || "$1" == pin-pre-0077-rollback ]]; then
           exec 9>/run/dy-dashboard-release.lock
           flock -n 9
           test "$(id -u)" = 0
@@ -638,10 +638,28 @@ jobs:
         assert deployed["sha"] == "9433138164147b8057963b9fad844d6cf26d6bb6"
         assert deployed["worker_started"] is True
         PY
-          docker system df
-          timeout --signal=TERM --kill-after=15s 90s docker builder prune --force
-          df -PB1 /opt/dy-dashboard/logs "$docker_root"
-          docker system df
+          if [[ "$1" == reclaim-deploy-build-cache ]]; then
+            docker system df
+            timeout --signal=TERM --kill-after=15s 90s docker builder prune --force
+            df -PB1 /opt/dy-dashboard/logs "$docker_root"
+            docker system df
+          else
+            backup_dir=/opt/dy-dashboard/logs/backups
+            test "$(readlink -f "$backup_dir")" = "$backup_dir"
+            backup="$backup_dir/pre-migrate-20261206T180829Z.dump"
+            test -f "$backup" && test ! -L "$backup"
+            test "$(stat -c '%s' "$backup")" = 2745328422
+            original="$(stat -c '%d:%i:%s:%Y' "$backup")"
+            timeout 30s docker exec -i dy-dashboard-postgres-1 pg_restore --list < "$backup" > /dev/null
+            test "$(stat -c '%d:%i:%s:%Y' "$backup")" = "$original"
+            marker="$backup.pin"
+            if [[ -e "$marker" || -L "$marker" ]]; then
+              test -f "$marker" && test ! -L "$marker"
+            else
+              (umask 077; set -o noclobber; printf 'Pre-0077 rollback archive; catalog verified.\n' > "$marker")
+            fi
+            printf '{"pre_migration_backup_pinned":"%s","bytes":2745328422}\n' "$(basename "$backup")"
+          fi
         fi
         docker ps --filter 'label=com.docker.compose.project=dy-dashboard' \
           --format '{{.Names}} {{.Label "com.docker.compose.service"}} {{.Status}}'
