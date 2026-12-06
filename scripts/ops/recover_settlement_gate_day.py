@@ -12,7 +12,7 @@ from apps.api.dy_api.models import (
 from apps.worker.daily_task import _materialization_scope
 from apps.worker.day_recovery import plan_day_recovery, recovery_generations
 from apps.worker.priority_scheduler import _day_state, _priority_rows_for_day, priority_business_date
-from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY, heavy_sync_rate_limit_cooldown_active
+from apps.worker.repositories import heavy_sync_rate_limit_cooldown_active
 
 
 DAY = date(2026, 12, 5)
@@ -88,8 +88,6 @@ def main(factory, *, apply):
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         session.execute(text("SET LOCAL statement_timeout = '18s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
-        if apply and not session.scalar(select(func.pg_try_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY))):
-            return {"outcome": "deferred", "reason": "heavy claim lock is busy"}
         root, report = inspect_day(session, now)
         if not apply:
             return report
@@ -101,6 +99,8 @@ def main(factory, *, apply):
         if (report["recoveries"] != 0 or report["attempts"] != 3 or report["work_item_lease_failures"] != 3
                 or report["stages"] != {"collect": "success", "materialize": "failed"}):
             return report | {"outcome": "deferred", "reason": "the original failure or recovery ledger changed"}
+        # This records a new generation only. The resident scheduler will
+        # acquire the shared heavy lock when it actually claims a child.
         plan, replayed = plan_day_recovery(
             session, parent=root, request_key=REQUEST_KEY, reason=REASON, actor="dydata-103-ops", now=now,
         )
@@ -109,4 +109,7 @@ def main(factory, *, apply):
 
 if __name__ == "__main__":
     signal.alarm(90)
-    print(json.dumps(main(get_session_factory(), apply=globals().get("queue_recovery", False)), sort_keys=True))
+    factory = get_session_factory()
+    apply = globals().get("queue_recovery", False)
+    result = main(factory, apply=apply)
+    print(json.dumps(result, sort_keys=True))
