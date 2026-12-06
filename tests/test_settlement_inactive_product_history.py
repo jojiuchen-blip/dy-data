@@ -181,8 +181,7 @@ def test_delisted_product_keeps_all_downstream_identity_and_basis_gates(
         account.binding_status = "inactive"
         account.store_id = None
     elif mutation == "unknown_channel":
-        order.sale_channel = "affiliate"
-        order.sale_channel_normalized = "other"
+        order.raw_payload = {**order.raw_payload, "sale_channel": "affiliate"}
     elif mutation == "missing_scope":
         db_session.execute(delete(SettlementScopeRule))
     elif mutation == "missing_receipt":
