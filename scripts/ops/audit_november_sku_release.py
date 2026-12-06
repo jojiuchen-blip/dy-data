@@ -528,6 +528,8 @@ def runtime_state(session, month: str) -> dict:
         _day_state, _live_heavy_job, _priority_rows_for_day, _resolve_daily_target_date,
         is_priority_cutoff_open, local_shanghai_now, priority_business_date,
     )
+    from apps.worker.repositories import DOUYIN_RATE_LIMIT_ERROR_CODE, heavy_sync_rate_limit_cooldown_active
+
 
     roster = AccountQualificationObservation
     last_daily = session.scalar(select(roster).where(
@@ -560,6 +562,14 @@ def runtime_state(session, month: str) -> dict:
                        for row in daily_rows if parent is not None and row.parent_job_id == parent.job_id
                        and row.status == "failed"]
     heavy = _live_heavy_job(session, local_now)
+    heavy_scope = or_(JobRun.execution_slot == "heavy_sync", JobRun.job_name == "settlement_rebuild")
+    cooldowns = list(session.scalars(select(JobRun).where(
+        heavy_scope, JobRun.status == "retry_wait", JobRun.error_code == DOUYIN_RATE_LIMIT_ERROR_CODE,
+        JobRun.next_retry_at > datetime.now(timezone.utc),
+    ).order_by(JobRun.next_retry_at.desc()).limit(3)))
+    other_active_claims = list(session.scalars(select(JobRun).where(
+        heavy_scope, JobRun.status == "running",
+    ).limit(5)))
     samples = session.scalars(select(ComponentHeartbeat).where(
         ComponentHeartbeat.component_type == "worker",
         ComponentHeartbeat.last_heartbeat_at > datetime.now(timezone.utc) - timedelta(seconds=30),
@@ -568,6 +578,11 @@ def runtime_state(session, month: str) -> dict:
     guard_fields = ("state", "reasons", "allow_daily", "allow_history", "duration_seconds", "recovery_condition")
     return {
         "monthly_enabled": monthly_settlement_enabled(),
+        "heavy_claim_gate": {"global_rate_limit_cooldown": heavy_sync_rate_limit_cooldown_active(session),
+                             "cooldown_rows": [job_state(job) | {"retry_at": job.next_retry_at.isoformat()}
+                                               for job in cooldowns],
+                             "running_rows": [job_state(job) for job in other_active_claims],
+                             "month_attempts": [jobs[0].attempt_count, jobs[0].max_attempts] if jobs else None},
         "resource_guard_samples": [{key: row.activity_json["resource_guard"].get(key) for key in guard_fields}
                                    for row in samples],
         "priority_daily": {"target_day": target_day.isoformat(), "state": day_state.state,
