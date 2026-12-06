@@ -29,7 +29,7 @@ from apps.api.dy_api.models import (
 from apps.worker.collectors.normalizers import get_path, text as source_text
 from apps.worker.sale_identity import (
     DAILY_ROSTER_SOURCE, VERIFIED_ID_PATHS, SaleIdentityError, VerifiedSeller,
-    daily_roster_seller, order_seller, paired_order_seller, same_order_clue_seller,
+    daily_roster_seller, order_seller, paired_order_seller, same_order_clue_seller, uses_reviewed_craftsman_identity,
 )
 
 POLICY_VERSION = "settlement-monthend-cn-v2"
@@ -468,10 +468,14 @@ def _qualified_sale_source(
     session: Session, *, version: Version, order,
 ) -> tuple[list[dict], str, str, VerifiedSeller | None]:
     try:
-        seller = order_seller(order)
         cutoff = getattr(version, "cutoff_at", None)
-        if seller is None and cutoff is not None:
-            seller = paired_order_seller(session, order, cutoff_at=cutoff)
+        # A declared craftsman uses the existing independent binding review.
+        # The order fields alone do not serve as that review's two sources.
+        seller = None
+        if not uses_reviewed_craftsman_identity(order):
+            seller = order_seller(order)
+            if seller is None and cutoff is not None:
+                seller = paired_order_seller(session, order, cutoff_at=cutoff)
         if seller is None:
             source_field, name = order_sale_name(order)
             if cutoff is not None:
