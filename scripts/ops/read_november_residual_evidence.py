@@ -17,6 +17,7 @@ from apps.worker.monthly_close_scope import _exact_issue_stores, _is_confirmed_e
 
 
 MONTH = "2026-11"
+KNOWN_CHANNEL_LABELS = {"live", "short_video", "other", "unknown", "线下扫码", "offline_scan", "线下"}
 
 
 def fingerprint(*parts):
@@ -73,6 +74,9 @@ def read(session):
             continue
         if issue.issue_type == "dual_fee_monthend_account_qualification":
             raw = order.raw_payload or {}
+            raw_channel = source_text(first(raw, "sale_channel", "sale_info.channel", "order_sale_info.sale_channel"))
+            source_sales_info = raw.get("order_sale_info") or raw.get("sale_info") or {}
+            source_code = source_sales_info.get("order_source") if isinstance(source_sales_info, dict) else None
             output["seller"].append({
                 "order_key":fingerprint(order.order_id), "source_role":order.sale_role,
                 "owner_uid":fingerprint(order.owner_account_id) if order.owner_account_id else None,
@@ -82,6 +86,10 @@ def read(session):
                 "source_anchor_present":source_text(raw.get("anchor_id")) not in (None, "0"),
                 "source_content_present":source_text(first(raw, "sale_info.aweme_id", "order_sale_info.aweme_id")) not in (None, "0"),
                 "source_channel": order.sale_channel_normalized,
+                "raw_sale_channel": raw_channel if raw_channel in KNOWN_CHANNEL_LABELS else None,
+                "raw_sale_channel_present": bool(raw_channel),
+                "raw_sale_channel_equals_stored": raw_channel == order.sale_channel,
+                "order_source_code": source_code if isinstance(source_code, int) else None,
                 "reason":detail.get("reason_code"),
             })
         else:
