@@ -29,6 +29,8 @@ from apps.api.dy_api.dashboard_publications.sources import (
 from apps.api.dy_api.db import get_session_factory
 
 logger = logging.getLogger(__name__)
+READY_RETRY_SECONDS = 5
+READY_RETRY_RESULTS = frozenset({"unchanged_or_busy", "PUBLICATION_SOURCE_BUSY", "PUBLICATION_SYNC_PENDING"})
 BUILDER_SPECS = {
     "douyin-ranking": ("apps.api.dy_api.dashboard_publications.ranking", "build"),
     "sales": ("apps.api.dy_api.dashboard_publications.sales", "build"),
@@ -144,6 +146,27 @@ def check_ready(factory: SessionFactory, modules: tuple[str, ...]) -> bool:
     return True
 
 
+def _run_once(
+    factory: SessionFactory, registry: Mapping[str, Builder], modules: tuple[str, ...], *,
+    yield_to_sync: bool, ready_wait_seconds: int,
+) -> int:
+    deadline = time.monotonic() + ready_wait_seconds
+    while True:
+        results = run_tick(factory, registry, snapshot=True, yield_to_sync=yield_to_sync)
+        ready = check_ready(factory, modules)
+        if any(result != "published" and result not in READY_RETRY_RESULTS for result in results.values()):
+            return 1
+        if ready:
+            return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not READY_RETRY_RESULTS.intersection(results.values()):
+            return 1
+        logger.info("publication_warmup_deferred modules=%s remaining_seconds=%d", ",".join(modules), remaining)
+        time.sleep(min(READY_RETRY_SECONDS, remaining))
+        if time.monotonic() >= deadline:
+            return 1
+
+
 def supervise(modules: tuple[str, ...], stop: Event) -> None:
     """Fair bounded subprocess polling; wall limits include Python hydration."""
     poll_seconds = _bounded_int("PUBLICATION_POLL_SECONDS", 15, 5, 300)
@@ -190,10 +213,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yield-to-sync", action="store_true", help="Defer a background build for runnable required collection")
     parser.add_argument("--check-ready", action="store_true", help="Read only: require schema and all selected successful heads")
     parser.add_argument("--require-ready", action="store_true", help="With --once, fail unless every selected module has a readable head")
+    parser.add_argument("--ready-wait-seconds", type=int, default=0,
+                        help="With --require-ready, retry temporarily deferred builds until this budget is exhausted")
     parser.add_argument("--module", choices=tuple(BUILDER_SPECS))
     arguments = parser.parse_args(argv)
     if arguments.require_ready and not arguments.once:
         parser.error("--require-ready requires --once")
+    if not 0 <= arguments.ready_wait_seconds <= 900:
+        parser.error("--ready-wait-seconds must be between 0 and 900")
+    if arguments.ready_wait_seconds and (not arguments.require_ready or arguments.check_ready):
+        parser.error("--ready-wait-seconds requires --once --require-ready")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     modules = (arguments.module,) if arguments.module else tuple(BUILDER_SPECS)
     if arguments.once or arguments.check_ready:
@@ -213,12 +242,9 @@ def main(argv: list[str] | None = None) -> int:
             registry[module] = builder
         if arguments.check_ready:
             return int(failed or not check_ready(factory, modules))
-        for module, builder in registry.items():
-            results = run_tick(factory, {module: builder}, snapshot=True, yield_to_sync=arguments.yield_to_sync)
-            failed = failed or any(value not in {"published", "unchanged_or_busy", "PUBLICATION_SOURCE_BUSY", "PUBLICATION_SYNC_PENDING"}
-                                   for value in results.values())
-        ready = check_ready(factory, modules)
-        return int(failed or not ready)
+        result = _run_once(factory, registry, modules, yield_to_sync=arguments.yield_to_sync,
+                           ready_wait_seconds=0 if failed else arguments.ready_wait_seconds)
+        return int(failed or result)
     stop = Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())

@@ -492,7 +492,8 @@ warm_dashboard_publications() {
       sudo APT_MIRROR="$APT_MIRROR" DY_WEB_BASE_URL="$DY_WEB_BASE_URL" \
       docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" \
       run --rm --no-deps --name "$container_name" publication-worker \
-      python -m apps.worker.dashboard_publications --once --require-ready --module "$module"; then
+      python -m apps.worker.dashboard_publications --once --require-ready --module "$module" \
+      --ready-wait-seconds "$warm_timeout"; then
       # Killing docker compose alone does not guarantee its one-off container
       # exits. Remove precisely this disposable build, releasing DB locks too.
       sudo docker rm -f "$container_name" >/dev/null 2>&1 || true
