@@ -22,7 +22,7 @@
 生产只读凭据及授权页面核验。暂时缺少用户授权会话时明确记录实际验证边界。
 
 **Evidence**
-[DYDATA-131](https://linear.app/keith-lim/issue/DYDATA-131) 与仓库发布记录。
+[DYDATA-131](https://linear.app/keith-lim/issue/DYDATA-131) · [生产发布与 11 月核对](../../verification/20261207-dydata-125-131-joint-release.md)。
 
 **Failure Handling**
 保留上一完整发布及对应账期、权限和真实原因。禁止将未知金额显示为正式零。
@@ -34,4 +34,4 @@
 
 **前置**：T1.1、T1.2。
 
-**状态**：进行中
+**状态**：进行中。生产技术核对已通过，待负责人验收。

@@ -20,7 +20,7 @@
 
 **Verification Method**：合成冲突与变更测试、真实源覆盖及月账单核验。
 
-**Evidence**：[DYDATA-125](https://linear.app/keith-lim/issue/DYDATA-125) 与发布记录。
+**Evidence**：[DYDATA-125](https://linear.app/keith-lim/issue/DYDATA-125) · [生产发布与 11 月核对](../../verification/20261207-dydata-125-131-joint-release.md)。
 
 **Failure Handling**：结构化记录待核依据与实际影响。保持锁账版本。
 

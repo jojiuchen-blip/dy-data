@@ -1,14 +1,14 @@
-# 当前执行 DYDATA-131 全国门店月榜（2026-12-06）
-
-- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-131.md)、[任务看板](delivery-plans/task-kanban-dydata-131.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-131-T1.3-production-acceptance.md)。
-
-S4 / T1.3 进行中。按选定月发布分佣销售基数、分佣核销基数和当期推广服务费。11 月生产实数为验收样本。[DYDATA-131](https://linear.app/keith-lim/issue/DYDATA-131)
-
-# 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-06）
+# 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-07）
 
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-125.md)、[任务看板](delivery-plans/task-kanban-dydata-125.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-125-T1.2-sale-identity.md)。
 
-S4 / T1.2 进行中。SKU 排除已上线，成交起算线与已知渠道的前置排除通过定向回归。继续验证销售身份证据、冻结归属和发布。[DYDATA-125](https://linear.app/keith-lim/issue/DYDATA-125)
+S4 / T1.2 已切换生产。首份来客日名册、11 月正式账单和区域号财务补录按现场回执跟踪。[生产发布与核对](../verification/20261207-dydata-125-131-joint-release.md)[DYDATA-125](https://linear.app/keith-lim/issue/DYDATA-125)
+
+# 当前执行 DYDATA-131 全国门店月榜（2026-12-07）
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-131.md)、[任务看板](delivery-plans/task-kanban-dydata-131.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-131-T1.3-production-acceptance.md)。
+
+S4 / T1.3 已上线，11 月生产月榜、正式账单和门店确认权限已核对，待负责人验收。[生产发布与核对](../verification/20261207-dydata-125-131-joint-release.md)[DYDATA-131](https://linear.app/keith-lim/issue/DYDATA-131)
 
 # 当前执行 DYDATA-128 SKU 分账资格修复（2026-12-04）
 
