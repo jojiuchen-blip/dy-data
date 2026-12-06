@@ -3,9 +3,9 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
     inputs:
       receipt:
-        description: Production read-only receipt
+        description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt != 'release-tested-runtime' && inputs.receipt != 'deployment-progress'
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress"]'), inputs.receipt)
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
@@ -290,11 +290,114 @@ jobs:
           logs/ci/dydata104-browser-image.xml
           logs/ci/dydata104-browser-recovery.xml
         if-no-files-found: error
+  verify-offline-release:
+    name: Verify exact offline-checkout release CI
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'offline-verified-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      RELEASE_SHA: 9433138164147b8057963b9fad844d6cf26d6bb6
+      PREDECESSOR_SHA: 4ed04978f9621c43d52b24e5deba7cf846389eca
+      CI_RUN: '47647125280'
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: dydata_release
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dydata_release"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: 9433138164147b8057963b9fad844d6cf26d6bb6
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Verify completed CI for the exact release source
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+        test "$(git rev-parse HEAD^)" = "$PREDECESSOR_SHA"
+        git diff --exit-code "$PREDECESSOR_SHA" "$RELEASE_SHA" -- .github/workflows deploy scripts/stage_deploy_source.py
+        gh run view "$CI_RUN" --json headSha,headBranch,event,workflowName,status,conclusion,jobs > "$RUNNER_TEMP/exact-release-ci.json"
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        receipt = json.loads((Path(os.environ["RUNNER_TEMP"]) / "exact-release-ci.json").read_text())
+        assert receipt["headSha"] == os.environ["RELEASE_SHA"]
+        assert receipt["headBranch"] == "codex/dydata-125-offline-scan"
+        assert receipt["workflowName"] == "CI/CD" and receipt["event"] == "workflow_dispatch"
+        assert receipt["status"] == "completed" and receipt["conclusion"] == "success"
+        verify = next(job for job in receipt["jobs"] if job["name"] == "Verify")
+        assert verify["conclusion"] == "success"
+        required = {
+            "Run project governance gates",
+            "Run real PostgreSQL release gate",
+            "Verify settlement maintenance, shared claims and day recovery on PostgreSQL",
+            "Verify repeated compaction provenance on PostgreSQL",
+            "Verify clue state transitions on PostgreSQL",
+            "Verify static dashboard publications on PostgreSQL",
+            "Verify DYDATA-104 financial operations and month-end evidence on PostgreSQL",
+            "Verify DYDATA-104 financial preview and operation buttons in Chromium",
+            "Run tests",
+            "Build frontend",
+            "Build API Docker image",
+            "Build Worker Docker image",
+            "Build Browser Docker image",
+            "Verify browser process recovery in the built image",
+            "Build Web Docker image",
+        }
+        missing = required - {step["name"] for step in verify["steps"] if step["conclusion"] == "success"}
+        assert not missing, f"Missing release checks: {sorted(missing)}"
+        print(f'Verified all required successful checks on CI run {os.environ["CI_RUN"]}.')
+        PY
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: requirements.txt
+    - name: Install Python dependencies
+      run: python -m pip install -r requirements.txt
+    - name: Run remaining Tencent PostgreSQL release cases
+      env:
+        DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
+      run: |
+        set -euo pipefail
+        for suite in settlement_rebuild priority_budget_pause shop_poi; do
+          python -m pytest -q "tests/test_${suite}_postgres.py" --junitxml="$RUNNER_TEMP/${suite}.xml"
+        done
+        python - <<'PY'
+        import os
+        from pathlib import Path
+        from xml.etree import ElementTree
+
+        for name in ("settlement_rebuild", "priority_budget_pause", "shop_poi"):
+            report = Path(os.environ["RUNNER_TEMP"]) / f"{name}.xml"
+            cases = list(ElementTree.parse(report).iter("testcase"))
+            assert cases and not any(
+                case.find(state) is not None
+                for case in cases for state in ("skipped", "failure", "error")
+            ), f"Incomplete PostgreSQL release cases in {name}"
+        PY
+
   release-test-only-candidate:
     name: Deploy Tencent Lighthouse
     runs-on: ubuntu-latest
-    needs: verify-test-only-release
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'release-tested-runtime'
+    needs: [verify-test-only-release, verify-offline-release]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/codex/dydata-128-production-resume' &&
+      ((inputs.receipt == 'release-tested-runtime' && needs.verify-test-only-release.result == 'success') ||
+      (inputs.receipt == 'offline-verified-release' && needs.verify-offline-release.result == 'success'))
     timeout-minutes: 90
     env:
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -305,12 +408,13 @@ jobs:
       DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
-      RELEASE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
+      RELEASE_SHA: ${{ inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      PREDECESSOR_SHA: ${{ inputs.receipt == 'offline-verified-release' && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '' }}
     steps:
     - name: Check out the exact release source
       uses: actions/checkout@v4
       with:
-        ref: 825f90ad35391a1dbd857c126db33acfdf46108f
+        ref: ${{ env.RELEASE_SHA }}
         persist-credentials: false
     - name: Check required Tencent deployment settings
       run: |
@@ -365,6 +469,7 @@ jobs:
         web_base_url="$3"
         start_worker="$4"
         expected_hash="$5"
+        predecessor_sha="$6"
         app_dir="/opt/dy-dashboard/repo"
         parent="/opt/dy-dashboard"
         log_dir="$parent/logs"
@@ -379,6 +484,15 @@ jobs:
         if pgrep -af '[b]ash deploy/tencent/deploy.sh'; then
           echo 'Existing deployment is active; refusing overlap'
           exit 1
+        fi
+        if [ -n "$predecessor_sha" ]; then
+          python3 - "$log_dir/last-deploy.json" "$predecessor_sha" <<'PY'
+        import json
+        from pathlib import Path
+        import sys
+        last_deploy = json.loads(Path(sys.argv[1]).read_text())
+        assert last_deploy.get("sha") == sys.argv[2] and last_deploy.get("worker_started") is True, "Expected live predecessor has not completed"
+        PY
         fi
         # Keep the immutable source archive beside the source trees. The
         # helper rejects symlinks, traversal, identity drift and low capacity.
@@ -402,7 +516,7 @@ jobs:
           -o ServerAliveInterval=30 \
           -o ServerAliveCountMax=20 \
           "$TENCENT_SSH_USER@$TENCENT_HOST" \
-          "sudo -n bash -s -- '$GITHUB_SHA' '$archive' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER' '$archive_hash'" < /tmp/tencent-deploy-bootstrap.sh
+          "sudo -n bash -s -- '$GITHUB_SHA' '$archive' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER' '$archive_hash' '$PREDECESSOR_SHA'" < /tmp/tencent-deploy-bootstrap.sh
 
   observe-release:
     name: Read production deployment progress
