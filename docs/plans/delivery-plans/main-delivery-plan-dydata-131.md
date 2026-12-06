@@ -45,7 +45,7 @@
 |---|---|---|
 | T1.1 | [月度分佣发布与读取](sub-delivery-plan-dydata-131-T1.1-commission-ranking-facts.md) | 待验收 |
 | T1.2 | [月榜页面与旧链接](sub-delivery-plan-dydata-131-T1.2-commission-ranking-page.md) | 待验收 |
-| T1.3 | [十一月上线与对平](sub-delivery-plan-dydata-131-T1.3-production-acceptance.md) | 进行中 |
+| T1.3 | [十一月上线与对平](sub-delivery-plan-dydata-131-T1.3-production-acceptance.md) | 进行中，待负责人验收 |
 
 ## 4. 任务看板
 

@@ -1,3 +1,5 @@
+> **2026-12-07 当前交付**　DYDATA-125 / DYDATA-131 保持 S4。月结账号历史留存及门店单月分佣榜单已发布到生产，运行源码 `b8c0d70f`，数据库 `20261206_0077`。生产对账、门店确认与名册留档状态见[发布验证](docs/verification/20261207-dydata-125-131-joint-release.md)及[执行计划](docs/plans/execution-plan.md)。
+
 <!-- DYDATA-104 current increment: 2026-11-20 -->
 > **2026-11-20 当前交付**　DYDATA-104 / S4 / T3.1 已发布十月销售归属冻结和内部试算查询。生产源码为 `28f0a81d`，数据库为 `20261120_0073`。生产页面、中文下载、固定归档回查、切月刷新及发票详情技术验收已完成，负责人业务验收待确认。逐店范围与待补依据在受控工单跟踪，本轮补录验收文档。[发布验证](docs/verification/20261120-october-trial-release.md) · [真实浏览器证据](https://linear.app/keith-lim/issue/DYDATA-104#comment-f8ee7c84-3a94-4696-9b71-a5863bbf84f9)
 
