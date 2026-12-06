@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, reclaim-deploy-build-cache, pin-pre-0077-rollback]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, commission-after, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
         default: live
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read-november-after-release:
-    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "reclaim-deploy-build-cache", "pin-pre-0077-rollback"]'), inputs.receipt)
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && !contains(fromJSON('["release-tested-runtime", "offline-verified-release", "deployment-progress", "reclaim-deploy-build-cache", "pin-pre-0077-rollback", "bounded-warmup-verified"]'), inputs.receipt)
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
@@ -432,14 +432,170 @@ jobs:
             ), f"Incomplete PostgreSQL release cases in {name}"
         PY
 
+  verify-warmup-invoice-replay:
+    name: Verify the exact warmup source and replay the invoice timing case
+    if: github.ref == 'refs/heads/codex/dydata-128-production-resume' && inputs.receipt == 'bounded-warmup-verified'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+      RELEASE_SHA: b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a
+      BASELINE_SHA: 334d2c23b150f087eda656161a8a42aac6fd7c63
+      FLAKE_RUN: '47687384476'
+      BASELINE_RUN: '47675147963'
+    steps:
+    - name: Check out the exact guarded candidate
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ env.RELEASE_SHA }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Confirm both verification records and the single isolated failure
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+        test "$(git rev-parse HEAD^)" = "$BASELINE_SHA"
+        git diff --name-only "$BASELINE_SHA" "$RELEASE_SHA" > "$RUNNER_TEMP/warmup-diff.txt"
+        gh run view "$BASELINE_RUN" --attempt 1 --json headSha,status,jobs > "$RUNNER_TEMP/baseline.json"
+        gh run view "$FLAKE_RUN" --json headSha,headBranch,workflowName,status,conclusion,jobs > "$RUNNER_TEMP/exact.json"
+        gh run view "$FLAKE_RUN" --log-failed > "$RUNNER_TEMP/exact-failure.log"
+        gh run download "$FLAKE_RUN" -n "dydata104-verification-verify-$RELEASE_SHA" -D "$RUNNER_TEMP/original-specialized"
+        python - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+        import re
+        from xml.etree import ElementTree
+
+        root = Path(os.environ["RUNNER_TEMP"])
+        expected_diff = {
+            "CHANGELOG.md", "apps/worker/dashboard_publications.py", "deploy/tencent/deploy.sh", "docs/runbook.md",
+            "tests/test_dashboard_publications.py", "tests/test_deploy_publications.py",
+        }
+        assert set((root / "warmup-diff.txt").read_text().splitlines()) == expected_diff
+        base = json.loads((root / "baseline.json").read_text())
+        assert base["headSha"] == os.environ["BASELINE_SHA"] and base["status"] == "completed"
+        assert next(job for job in base["jobs"] if job["name"] == "Verify")["conclusion"] == "success"
+        exact = json.loads((root / "exact.json").read_text())
+        assert exact["headSha"] == os.environ["RELEASE_SHA"]
+        assert exact["headBranch"] == "codex/dydata-131-monthly-commission"
+        assert exact["workflowName"] == "Tencent Lighthouse Deploy" and exact["status"] == "completed"
+        assert exact["conclusion"] == "failure"
+        assert next(job for job in exact["jobs"] if job["name"] == "Deploy Tencent Lighthouse")["conclusion"] == "skipped"
+        steps = {step["name"]: step["conclusion"] for step in next(job for job in exact["jobs"] if job["name"] == "Verify")["steps"]}
+        required = {
+            "Run project governance gates", "Run real PostgreSQL release gate",
+            "Verify repeated compaction provenance on PostgreSQL", "Verify clue state transitions on PostgreSQL",
+            "Verify static dashboard publications on PostgreSQL",
+            "Verify DYDATA-104 financial operations and month-end evidence on PostgreSQL",
+            "Verify product management and store clue workflows in Chromium",
+            "Verify DYDATA-104 financial preview and operation buttons in Chromium",
+        }
+        assert all(steps.get(name) == "success" for name in required)
+        assert {name for name, status in steps.items() if status == "failure"} == {"Run tests"}
+        log = (root / "exact-failure.log").read_text(encoding="utf-8")
+        file = "tests/test_dydata104_oct30_invoice_browser.py"
+        case = "test_default_ignores_unfinished_latest_metadata_month"
+        assert set(re.findall(r"\bFAILED (tests/[^\s]+) -", log)) == {f"{file}::{case}"}
+        assert "6301 passed, 639 skipped" in log and "正在读取账单金额" in log and "timeout 5000ms" in log
+        receipt, = (root / "original-specialized").rglob("dydata104-finance-browser.xml")
+        cases = list(ElementTree.parse(receipt).iter("testcase"))
+        assert len(cases) == 83 and all(
+            not any(row.find(status) is not None for status in ("skipped", "failure", "error")) for row in cases
+        )
+        assert any(row.get("name") == case and row.get("classname", "").endswith("test_dydata104_oct30_invoice_browser") for row in cases)
+        print("The only timing case in the full run passed the original dedicated Chromium gate.")
+        PY
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: requirements.txt
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: npm
+        cache-dependency-path: apps/web/package-lock.json
+    - name: Install candidate dependencies
+      run: |
+        python -m pip install -r requirements.txt
+        npm --prefix apps/web ci
+        timeout 10m python -m playwright install chromium --with-deps
+    - name: Replay the invoice cases and guarded deployment tests on the exact source
+      run: |
+        mkdir -p logs/ci
+        python -m pytest -q -ra tests/test_dydata104_oct30_invoice_browser.py tests/test_dashboard_publications.py tests/test_deploy_publications.py tests/test_deploy_compose_config.py --junitxml=logs/ci/warmup-invoice-replay.xml
+        python - <<'PY'
+        from xml.etree import ElementTree
+
+        cases = list(ElementTree.parse("logs/ci/warmup-invoice-replay.xml").iter("testcase"))
+        assert cases and all(not any(case.find(status) is not None for status in ("skipped", "failure", "error")) for case in cases)
+        assert any(case.get("name") == "test_default_ignores_unfinished_latest_metadata_month" for case in cases)
+        print(f"{len(cases)} exact-source replay cases passed.")
+        PY
+    - name: Upload the isolated verification receipt
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: warmup-invoice-replay-${{ env.RELEASE_SHA }}
+        path: logs/ci/warmup-invoice-replay.xml
+        if-no-files-found: warn
+    - name: Build frontend
+      working-directory: apps/web
+      run: npm run build
+
+    - name: Build API Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/api/Dockerfile -t dy-dashboard-api:ci .
+
+    - name: Build Worker Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f apps/worker/Dockerfile -t dy-dashboard-worker:ci .
+
+    - name: Build Browser Docker image
+      run: docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -f deploy/browser/Dockerfile -t dy-dashboard-browser:ci .
+
+    - name: Verify browser image dependency compatibility
+      timeout-minutes: 5
+      run: |
+        mkdir -p logs/ci
+        docker run --rm --network none --entrypoint python3 dy-dashboard-browser:ci -c 'from importlib.metadata import version; from pathlib import Path; import PIL; from PIL import Image; assert PIL.__version__ == version("Pillow") == "13.0.0"; assert all(Path(module.__file__).resolve().is_relative_to("/usr/local/lib") for module in (PIL, Image))'
+        docker run --rm --network none --entrypoint python3 -v "$PWD/tests/test_browser_image_dependency_compat.py:/tmp/test_browser_image_dependency_compat.py:ro" -v "$PWD/logs/ci:/verification" dy-dashboard-browser:ci -m pytest -q -ra -p no:cacheprovider /tmp/test_browser_image_dependency_compat.py --junitxml=/verification/dydata104-browser-image.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser image gate must execute exactly three tests"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser image gate must not skip or fail selected tests"'
+        python -c 'import xml.etree.ElementTree as E; cases = list(E.parse("logs/ci/dydata104-browser-image.xml").getroot().iter("testcase")); executed = {c.get("name", "") for c in cases if c.get("classname", "").endswith("test_browser_image_dependency_compat") and not any(c.find(status) is not None for status in ("skipped", "failure", "error"))}; image_required = {"test_browser_pillow_rgb_image_round_trip[PNG]", "test_browser_pillow_rgb_image_round_trip[TIFF]", "test_browser_requests_urllib3_pool_handles_regular_and_chunked_responses"}; assert image_required <= executed, "browser image compatibility cases were not executed successfully"'
+
+    - name: Verify browser process recovery in the built image
+      timeout-minutes: 10
+      env:
+        DY_BROWSER_RECOVERY_IMAGE: dy-dashboard-browser:ci
+      run: |
+        mkdir -p logs/ci
+        python -m pytest -q -ra tests/test_browser_process_recovery_image.py --junitxml=logs/ci/dydata104-browser-recovery.xml
+        python -c 'import xml.etree.ElementTree as E; suites = list(E.parse("logs/ci/dydata104-browser-recovery.xml").getroot().iter("testsuite")); assert suites and sum(int(s.get("tests", 0)) for s in suites) == 3, "browser recovery gate must execute three real process recovery cases"; assert all(int(s.get(k, 0)) == 0 for s in suites for k in ("skipped", "failures", "errors")), "browser recovery gate must not skip or fail selected tests"'
+
+    - name: Upload DYDATA-104 browser image verification receipt
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: dydata104-browser-image-${{ github.job }}-${{ github.sha }}
+        path: |
+          logs/ci/dydata104-browser-image.xml
+          logs/ci/dydata104-browser-recovery.xml
+        if-no-files-found: warn
+
+    - name: Build Web Docker image
+      run: docker build -f apps/web/Dockerfile -t dy-dashboard-web:ci apps/web
+
+
   release-test-only-candidate:
     name: Deploy Tencent Lighthouse
     runs-on: ubuntu-latest
-    needs: [verify-test-only-release, verify-offline-release]
+    needs: [verify-test-only-release, verify-offline-release, verify-warmup-invoice-replay]
     if: >-
       always() && !cancelled() && github.ref == 'refs/heads/codex/dydata-128-production-resume' &&
       ((inputs.receipt == 'release-tested-runtime' && needs.verify-test-only-release.result == 'success') ||
-      (inputs.receipt == 'offline-verified-release' && needs.verify-offline-release.result == 'success'))
+      (inputs.receipt == 'offline-verified-release' && needs.verify-offline-release.result == 'success') ||
+      (inputs.receipt == 'bounded-warmup-verified' && needs.verify-warmup-invoice-replay.result == 'success'))
     timeout-minutes: 90
     env:
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -450,8 +606,8 @@ jobs:
       DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
-      RELEASE_SHA: ${{ inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
-      PREDECESSOR_SHA: ${{ inputs.receipt == 'offline-verified-release' && '825f90ad35391a1dbd857c126db33acfdf46108f' || '' }}
+      RELEASE_SHA: ${{ inputs.receipt == 'bounded-warmup-verified' && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      PREDECESSOR_SHA: ${{ inputs.receipt == 'bounded-warmup-verified' && '9433138164147b8057963b9fad844d6cf26d6bb6' || inputs.receipt == 'offline-verified-release' && '825f90ad35391a1dbd857c126db33acfdf46108f' || '' }}
     steps:
     - name: Check out the exact release source
       uses: actions/checkout@v4
