@@ -11,8 +11,7 @@ def reconcile_november_authority(session, cutoff, published_fingerprint, ranking
         COMMISSION_SALE_CHANNELS, ORDER_SALE_CHANNEL_PATHS, first_order_sale_channel, normalize_sale_channel,
     )
 
-    if source_fingerprint(session, "settlement", now=cutoff) != published_fingerprint:
-        return {"status": "sources_advanced_since_publication"}
+    sources_match = source_fingerprint(session, "settlement", now=cutoff) == published_fingerprint
 
     _, months, _ = finance._source_context(session, cutoff)
     months = tuple(month for month in months if month >= period_readiness.FORMAL_START)
@@ -51,12 +50,16 @@ def reconcile_november_authority(session, cutoff, published_fingerprint, ranking
             channel_amounts[channel].update(november_amounts)
             store_amounts[row["store_id"]].update(november_amounts)
 
-    assert store_amounts.keys() == ranking_amounts.keys(), "November source and ranking stores differ"
-    assert all(store_amounts[store_id] == amounts for store_id, amounts in ranking_amounts.items()), (
-        "November authority amounts differ from the same-version ranking"
-    )
+    if store_amounts != ranking_amounts:
+        assert not sources_match, "November authority amounts differ from the same-version ranking"
+        changed_stores = sum(
+            store_amounts.get(store_id) != ranking_amounts.get(store_id)
+            for store_id in store_amounts.keys() | ranking_amounts.keys()
+        )
+        return {"status": "awaiting_new_publication_for_current_rows", "changed_store_rows": changed_stores}
     return {
         "status": "reconciled",
+        "source_fingerprint_matches": sources_match,
         "eligible_authority_rows_by_channel": dict(eligible_rows),
         "excluded_authority_rows_by_channel": dict(excluded_rows),
         "reconciled_store_rows": len(store_amounts),
