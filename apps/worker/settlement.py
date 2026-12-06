@@ -4612,9 +4612,13 @@ def _materialize_direction_verify_cancellation(
                 event_month = _business_month(cancelled.cancel_time)
                 if event_month > accounting_month or _outside_standalone_month(session, event_month):
                     return 0
-            if original is None and _unbooked_same_month_cancellation(session, cancelled, accounting_month):
-                _record_unbooked_cancellation(session, calculation_run_id, coupon, cancelled, (direction,))
-                return 0
+            if original is None:
+                retained, _ = _monthly_verify_for_close(session, coupon.coupon_id, accounting_month)
+                if _unbooked_same_month_cancellation(session, cancelled, accounting_month, retained_verify=retained):
+                    _record_unbooked_cancellation(
+                        session, calculation_run_id, coupon, cancelled, (direction,), retained_verify=retained,
+                    )
+                    return 0
             if (original is None or not _same_qualifying_verification(original, cancelled)
                     or cancelled.cancel_time is None or cancelled.verify_time is None
                     or _as_utc(cancelled.cancel_time) < _as_utc(cancelled.verify_time)):
@@ -7248,8 +7252,10 @@ def _cancelled_record_has_verified_basis(session: Session, record: RawDouyinVeri
     return False
 
 
-def _unbooked_same_month_cancellation(session: Session, record: RawDouyinVerifyRecord, month: str) -> bool:
-    """Certify zero for a sole verification voided in its own month before any fee."""
+def _unbooked_same_month_cancellation(
+    session: Session, record: RawDouyinVerifyRecord, month: str, *, retained_verify: RawDouyinVerifyRecord | None = None,
+) -> bool:
+    """Certify zero for the unbooked event, preserving a proven later redemption."""
     from apps.worker.collectors.normalizers import first, source_datetime, text as source_text
 
     start, end = _accounting_month_bounds(month)
@@ -7264,32 +7270,40 @@ def _unbooked_same_month_cancellation(session: Session, record: RawDouyinVerifyR
             or source_datetime(raw.get("verify_time")) != verify_time
             or source_datetime(raw.get("cancel_time")) != cancel_time):
         return False
-    alternate_verify = select(RawDouyinVerifyRecord.verify_id).where(
+    alternate_query = select(RawDouyinVerifyRecord.verify_id).where(
         RawDouyinVerifyRecord.coupon_id == record.coupon_id,
         RawDouyinVerifyRecord.verify_id != record.verify_id,
         RawDouyinVerifyRecord.verify_time < end,
-    ).exists()
+    )
+    if (retained_verify is not None and retained_verify.coupon_id == record.coupon_id
+            and retained_verify.verify_time is not None and retained_verify.cancel_time is None
+            and _normalized(retained_verify.verify_status) in VALID_VERIFY_STATUSES
+            and cancel_time < _as_utc(retained_verify.verify_time) < end):
+        alternate_query = alternate_query.where(RawDouyinVerifyRecord.verify_id != retained_verify.verify_id)
     original_fee = select(SettlementFeeResult.fee_result_id).where(
         SettlementFeeResult.coupon_id == record.coupon_id,
     ).exists()
     fee_adjustment = select(SettlementFeeAdjustment.adjustment_id).where(
         SettlementFeeAdjustment.coupon_id == record.coupon_id,
     ).exists()
-    return not session.scalar(select(or_(alternate_verify, original_fee, fee_adjustment)))
+    return not session.scalar(select(or_(alternate_query.exists(), original_fee, fee_adjustment)))
 
 
 def _record_unbooked_cancellation(
     session: Session, run_id: str, coupon: RawDouyinOrderCoupon, record: RawDouyinVerifyRecord,
-    directions: tuple[int, ...],
+    directions: tuple[int, ...], *, retained_verify: RawDouyinVerifyRecord | None = None,
 ) -> None:
+    context = {
+        "verify_id": record.verify_id, "verify_poi_id": record.poi_id,
+        "verify_time": _as_utc(record.verify_time).isoformat(),
+        "cancel_time": _as_utc(record.cancel_time).isoformat(),
+    }
+    if retained_verify is not None and retained_verify.verify_id != record.verify_id:
+        context["retained_verify_id"] = retained_verify.verify_id
     _block_dual_fee(
         session, run_id, coupon, None, SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
         "核销和撤核发生在同一账期且从未入账，该券本期不计费用。",
-        directions=directions, severity="info", context={
-            "verify_id": record.verify_id, "verify_poi_id": record.poi_id,
-            "verify_time": _as_utc(record.verify_time).isoformat(),
-            "cancel_time": _as_utc(record.cancel_time).isoformat(),
-        },
+        directions=directions, severity="info", context=context,
     )
 
 
