@@ -467,6 +467,7 @@ def qualified_records(session: Session, *, version: Version, order) -> list[dict
 def _qualified_sale_source(
     session: Session, *, version: Version, order,
 ) -> tuple[list[dict], str, str, VerifiedSeller | None]:
+    craftsman_handle = None
     try:
         cutoff = getattr(version, "cutoff_at", None)
         # A declared craftsman uses the existing independent binding review.
@@ -485,7 +486,12 @@ def _qualified_sale_source(
                 except SaleIdentityError as exc:
                     if str(exc) != "qualification_identity_ambiguous":
                         raise
-                    seller = same_order_clue_seller(session, order, sale_name=name, cutoff_at=cutoff)
+                    try:
+                        seller = same_order_clue_seller(session, order, sale_name=name, cutoff_at=cutoff)
+                    except SaleIdentityError as clue_error:
+                        ids = (exc.douyin_ids | clue_error.douyin_ids
+                               if exc.douyin_ids and clue_error.douyin_ids else ())
+                        raise SaleIdentityError(str(clue_error), douyin_ids=ids) from clue_error
                     if seller is None:
                         raise
             if seller is None:
@@ -508,7 +514,8 @@ def _qualified_sale_source(
             raise SaleIdentityError("qualification_identity_source_conflict",
                                     douyin_ids=(craftsman_handle, seller.douyin_id))
     except SaleIdentityError as exc:
-        raise _sale_identity_scope_error(session, version=version, error=exc) from exc
+        raise _sale_identity_scope_error(session, version=version, error=exc,
+                                         additional_id=craftsman_handle) from exc
 
     handles = _frozen_roster_index(session, version)[3]
     candidates = handles.get(seller.douyin_id, ())
@@ -612,14 +619,15 @@ def _candidate_store_ids(session: Session, candidates: list[dict], *, evidence=N
 
 
 def _sale_identity_scope_error(
-    session: Session, *, version: Version, error: SaleIdentityError,
+    session: Session, *, version: Version, error: SaleIdentityError, additional_id: str | None = None,
 ) -> AccountQualificationError:
     """Keep an identity conflict local only when every possible store is proven."""
     if not error.douyin_ids or None in error.douyin_ids:
         return AccountQualificationError(str(error))
     handles = _frozen_roster_index(session, version)[3]
     candidates = []
-    for handle in error.douyin_ids:
+    douyin_ids = error.douyin_ids | ({additional_id} if additional_id else set())
+    for handle in douyin_ids:
         eligible = [row for row in handles.get(handle, ()) if row.get("account_id")
                     and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"]
         if not eligible:

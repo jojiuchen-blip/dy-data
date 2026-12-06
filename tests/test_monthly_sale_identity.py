@@ -124,6 +124,12 @@ def test_same_order_clue_with_exact_author_name_disambiguates_frozen_nickname(db
         "store-sale", "store-other",
     }
 
+    order.owner_douyin_uid = "craftsman-outside-roster"
+    order.raw_payload["sale_info"] = {"role": "职人", "transfer_douyin_uid": order.owner_douyin_uid}
+    assert qualification.frozen_sale_candidate_stores(db_session, version=version, order=order) is None
+
+    order.owner_douyin_uid = None
+    order.raw_payload.pop("sale_info")
     db_session.add(_clue("unknown-author", order_id="exact-order", handle="not-in-roster"))
     db_session.flush()
     assert qualification.frozen_sale_candidate_stores(db_session, version=version, order=order) is None
