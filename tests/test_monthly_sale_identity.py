@@ -5,7 +5,8 @@ import pytest
 from sqlalchemy import select
 
 from apps.api.dy_api.models import (
-    AccountQualificationObservation, RawDouyinClue, RawDouyinOrder, RawDouyinVerifyRecord, SettlementFeeResult,
+    AccountQualificationObservation, AccountQualificationSnapshot, RawDouyinClue, RawDouyinOrder,
+    RawDouyinVerifyRecord, SettlementFeeResult,
 )
 from apps.worker import account_qualification as qualification, sale_identity, settlement
 from apps.worker.browser_exports import active_marker, backend_aweme
@@ -170,7 +171,7 @@ def test_daily_roster_retains_sale_name_and_uses_later_month_end_store(db_sessio
     month = "2026-11"
     # Capture on the last day, outside the final two hours.
     now = qualification.month_bounds(month)[1] - timedelta(hours=3)
-    export = _certified_workbook(now, [binding(nickname="Before Rename")])
+    export = _certified_workbook(now, [binding(nickname="Before Rename.0")])
     monkeypatch.setattr(backend_aweme, "export_backend_aweme_records_via_browser", lambda **_: export)
 
     class Clock:
@@ -190,12 +191,153 @@ def test_daily_roster_retains_sale_name_and_uses_later_month_end_store(db_sessio
     version = seed_month_qualification(
         db_session, month=month, records=[binding(nickname="After Rename", poi="poi-other")],
     )
-    order = sale_order("Before Rename")
+    order = sale_order("Before Rename.0")
     order.pay_time = now
     match = qualification.qualified_sale_match(db_session, version=version, order=order)
     assert (match.douyin_id, match.store_id, match.source_field) == (
         "dy-owner", "store-other", "daily_roster.douyin_id",
     )
+
+
+def test_daily_roster_preserves_complete_source_and_compares_successful_days(db_session):
+    first_at = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    original = binding(nickname="Before Rename")
+    changed = binding(nickname="After Rename", poi="poi-new", status="绑定已拒绝")
+    before_id_change = binding(account="regional", douyin="before-id", nickname="Regional")
+    after_id_change = binding(account="regional", douyin="after-id", nickname="Regional")
+    for record in (before_id_change, after_id_change):
+        record["raw_payload"]["douyin_uid"] = "stable-source-uid"
+    without_handle = binding(account="personal", douyin=None, kind="个人号", nickname="Personal")
+    first = _certified_workbook(first_at, [original, before_id_change, without_handle])
+    first_id = sale_identity.capture_daily_roster(
+        db_session, records=first, source_run_id="first", captured_at=first_at,
+    )
+    assert first_id == "sale-identity-roster-2026-11-12"
+    first_observation = db_session.get(AccountQualificationObservation, first_id)
+    assert first_observation.proof_json["changes"] == []
+
+    missed_at = first_at + timedelta(days=1)
+    incomplete = _certified_workbook(missed_at, [changed])
+    incomplete.proof["complete"] = False
+    assert sale_identity.capture_daily_roster(
+        db_session, records=incomplete, source_run_id="incomplete", captured_at=missed_at,
+    ) is None
+
+    current_at = first_at + timedelta(days=2)
+    current = _certified_workbook(current_at, [changed, after_id_change, without_handle])
+    current_id = sale_identity.capture_daily_roster(
+        db_session, records=current, source_run_id="after-gap", captured_at=current_at,
+    )
+    db_session.expire_all()
+    observation = db_session.get(AccountQualificationObservation, current_id)
+    name_index = db_session.get(AccountQualificationSnapshot, observation.content_sha256)
+    assert name_index.policy_version == "settlement-daily-sale-identity-v1"
+    assert name_index.records_json == [
+        {"nickname": "After Rename", "douyin_id": "dy-owner"},
+        {"nickname": "Personal", "douyin_id": None},
+        {"nickname": "Regional", "douyin_id": "after-id"},
+    ]
+    snapshot = db_session.get(AccountQualificationSnapshot, observation.proof_json["full_content_sha256"])
+    rows = {row["douyin_nickname"]: row for row in snapshot.records_json}
+    assert snapshot.record_count == observation.proof_json["record_count"] == 3
+    assert rows["Personal"]["douyin_id"] is None
+    assert rows["Regional"]["douyin_uid"] == "stable-source-uid"
+    assert rows["After Rename"]["raw_payload"] == changed["raw_payload"]
+    assert (rows["After Rename"]["poi_id"], rows["After Rename"]["qualification_status"]) == (
+        "poi-new", "ineligible",
+    )
+    assert observation.proof_json["previous_observation_id"] == first_id
+    changes = {entry["identity"]: entry for entry in observation.proof_json["changes"]}
+    assert set(changes) == {"dy-owner", "stable-source-uid"}
+    rebind = changes["dy-owner"]
+    assert (rebind["identity_field"], rebind["first_observed_on"]) == ("douyin_id", "2026-11-14")
+    assert rebind["before"][0]["douyin_nickname"] == "Before Rename"
+    assert rebind["after"][0]["poi_id"] == "poi-new"
+    assert rebind["after"][0]["qualification_status"] == "ineligible"
+    handle_change = changes["stable-source-uid"]
+    assert handle_change["identity_field"] == "douyin_uid"
+    assert handle_change["before"][0]["douyin_id"] == "before-id"
+    assert handle_change["after"][0]["douyin_id"] == "after-id"
+
+
+def test_daily_roster_keeps_rows_without_verified_qualification(db_session):
+    observed_at = datetime(2026, 11, 10, 12, tzinfo=UTC)
+    record = binding(nickname="Source Name")
+    record["account_name"] = "Merchant Account"
+    record["certified_subject_name"] = "Merchant Subject"
+    del record["raw_payload"]["抖音号绑定状态"]
+    export = _certified_workbook(observed_at, [record])
+
+    with pytest.raises(qualification.AccountQualificationError, match="unknown_type_or_certification_contract"):
+        qualification.canonical_records(export)
+    observation_id = sale_identity.capture_daily_roster(
+        db_session, records=export, source_run_id="complete-unknown-qualification", captured_at=observed_at,
+    )
+
+    assert observation_id == "sale-identity-roster-2026-11-10"
+    observation = db_session.get(AccountQualificationObservation, observation_id)
+    snapshot = db_session.get(AccountQualificationSnapshot, observation.proof_json["full_content_sha256"])
+    row, = snapshot.records_json
+    assert row["account_name"] == "Merchant Account"
+    assert row["certified_subject_name"] == "Merchant Subject"
+    assert row["qualification_status"] == "unknown"
+    assert "unknown_type_or_certification_contract" in row["reason_codes"]
+    assert sale_identity.daily_roster_names(db_session, observation.content_sha256) == {"Source Name": {"dy-owner"}}
+
+
+def test_daily_roster_groups_same_handle_when_source_uid_is_temporarily_missing(db_session):
+    first_at = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    first = binding(nickname="Before Rename")
+    first["raw_payload"]["douyin_uid"] = "stable-source-uid"
+    sale_identity.capture_daily_roster(
+        db_session, records=_certified_workbook(first_at, [first]), source_run_id="first", captured_at=first_at,
+    )
+    current_at = first_at + timedelta(days=1)
+    current_id = sale_identity.capture_daily_roster(
+        db_session, records=_certified_workbook(current_at, [binding(nickname="After Rename")]),
+        source_run_id="second", captured_at=current_at,
+    )
+    observation = db_session.get(AccountQualificationObservation, current_id)
+    change, = observation.proof_json["changes"]
+    assert (change["identity_field"], change["identity"]) == ("douyin_id", "dy-owner")
+    assert change["before"][0]["douyin_uid"] == "stable-source-uid"
+    assert change["after"][0]["douyin_uid"] is None
+
+
+def test_daily_roster_reads_legacy_name_and_compares_only_known_fields(db_session):
+    legacy_at = datetime(2026, 11, 10, 12, tzinfo=UTC)
+    legacy_id = sale_identity.daily_roster_id(legacy_at.date())
+    legacy_records = [{"nickname": "Legacy Name", "douyin_id": "dy-owner"}]
+    legacy_policy = "settlement-daily-sale-identity-v1"
+    legacy_hash = qualification.digest({"policy": legacy_policy, "records": legacy_records})
+    db_session.add(AccountQualificationSnapshot(
+        content_sha256=legacy_hash, records_json=legacy_records, record_count=1, policy_version=legacy_policy,
+    ))
+    db_session.flush()
+    db_session.add(AccountQualificationObservation(
+        observation_id=legacy_id, source_run_id="legacy-daily", source_type="daily_sale_identity",
+        started_at=legacy_at, ended_at=legacy_at, state="success", complete=True,
+        content_sha256=legacy_hash, proof_json={},
+    ))
+    db_session.flush()
+
+    current_at = legacy_at + timedelta(days=1)
+    order = sale_order("Legacy Name")
+    order.pay_time = legacy_at
+    seller = sale_identity.daily_roster_seller(db_session, order, sale_name="Legacy Name", cutoff_at=current_at)
+    assert seller.douyin_id == "dy-owner"
+
+    export = _certified_workbook(current_at, [binding(nickname="New Daily Name", poi="other-poi")])
+    current_id = sale_identity.capture_daily_roster(
+        db_session, records=export, source_run_id="full-daily", captured_at=current_at,
+    )
+    current_observation = db_session.get(AccountQualificationObservation, current_id)
+    assert current_observation.proof_json["previous_observation_id"] == legacy_id
+    assert current_observation.proof_json["changes"] == [{
+        "identity_field": "douyin_id", "identity": "dy-owner", "first_observed_on": "2026-11-11",
+        "before": [{"douyin_id": "dy-owner", "douyin_nickname": "Legacy Name"}],
+        "after": [{"douyin_id": "dy-owner", "douyin_nickname": "New Daily Name"}],
+    }]
 
 
 def _certified_workbook(at, records):

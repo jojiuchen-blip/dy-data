@@ -330,7 +330,9 @@ def test_postgres_reviewed_batch_representative_budget_receipt(pg_engine, tmp_pa
         at = datetime(2026, 9, 5, 2, tzinfo=timezone.utc)
         orders = [dict(order_id=f"perf-order-{index}", order_status_normalized="paid", sku_id="sku-dual",
                        sale_time=at, pay_time=at, owner_account_id="owner-dual", owner_account_name="Owner Dual",
-                       sale_channel_normalized="short_video", raw_payload={}) for index in range(coupon_count)]
+                       sale_channel_normalized="short_video",
+                       raw_payload={"order_sale_info": {"sale_channel": "short_video"}})
+                  for index in range(coupon_count)]
         session.execute(m.RawDouyinOrder.__table__.insert(), orders)
         order_rows = list(session.execute(select(m.RawDouyinOrder.id, m.RawDouyinOrder.order_id).order_by(m.RawDouyinOrder.order_id)))
         coupons = [dict(coupon_id=f"perf-coupon-{index}", order_id=row.order_id, raw_order_id=row.id,

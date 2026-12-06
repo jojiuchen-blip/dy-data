@@ -288,6 +288,7 @@ def test_postgres_repeated_cancellation_keeps_coupon_history(postgres_engine, so
         ("payment_before_start", None),
         ("noncommission_channel", "AFFILIATE"),
         ("noncommission_channel", "线下扫码"),
+        ("noncommission_channel", "搜索"),
     ),
 )
 def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
@@ -304,8 +305,8 @@ def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
             order.pay_time = datetime(2026, 7, 31, 15, 59, 59, tzinfo=timezone.utc)
             order.sale_time = datetime(2026, 7, 31, 16, tzinfo=timezone.utc)
         else:
-            order.sale_channel = source_channel
-            order.sale_channel_normalized = "other"
+            order.raw_payload["order_sale_info"] = {"sale_channel": source_channel}
+            order.sale_channel_normalized = "short_video"
     _close(factory)
     with factory() as reader:
         scope = reader.get(SettlementMonthClose, MONTH)
@@ -320,7 +321,7 @@ def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
         assert {issue.raw_context_json["reason_code"] for issue in issues} == {exclusion}
 
 
-@pytest.mark.parametrize("unverified_channel", (None, "unrecognized_source_value"))
+@pytest.mark.parametrize("unverified_channel", (None, "unknown"))
 def test_unproven_sale_channel_still_holds_the_affected_store_fees(
     bootstrap_session, monkeypatch, unverified_channel,
 ):
@@ -329,8 +330,8 @@ def test_unproven_sale_channel_still_holds_the_affected_store_fees(
     _quiet_sqlite_progress(monkeypatch, bootstrap_session)
     with factory.begin() as writer:
         order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
-        order.sale_channel = unverified_channel
-        order.sale_channel_normalized = "other" if unverified_channel else "unknown"
+        order.sale_channel = order.sale_channel_raw = unverified_channel
+        order.sale_channel_normalized = "short_video"
     _close(factory)
     with factory() as reader:
         scope = reader.get(SettlementMonthClose, MONTH)
@@ -341,6 +342,22 @@ def test_unproven_sale_channel_still_holds_the_affected_store_fees(
         assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
         assert {issue.severity for issue in issues} == {"error"}
         assert {issue.issue_type for issue in issues} == {"dual_fee_unknown_or_out_of_scope_channel"}
+
+
+def test_original_eligible_channel_wins_over_stale_projection(bootstrap_session, monkeypatch):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        order = writer.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+        order.raw_payload = {**order.raw_payload, "sale_info": {"channel": "short_video"}}
+        order.sale_channel = order.sale_channel_raw = "affiliate"
+        order.sale_channel_normalized = "other"
+    _close(factory)
+    with factory() as reader:
+        fees = list(reader.scalars(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle")))
+        assert {fee.fee_direction for fee in fees} == {1, 2}
+        assert {fee.sale_channel_normalized for fee in fees} == {"short_video"}
 
 
 def test_ambiguous_accounts_with_proven_store_impact_do_not_block_other_stores(bootstrap_session, monkeypatch):
@@ -456,8 +473,21 @@ def test_confirmed_channel_rules_change_the_open_month_calculation_input(db_sess
     revisions = month_close.published_days_revisions(db_session, MONTH)
     first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
     monkeypatch.setattr(
-        month_close, "KNOWN_NONCOMMISSION_CHANNELS", settlement.KNOWN_NONCOMMISSION_CHANNELS - {"线下扫码"},
+        month_close, "COMMISSION_SALE_CHANNELS", settlement.COMMISSION_SALE_CHANNELS - {"live"},
     )
+
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
+
+
+def test_original_channel_is_part_of_the_open_month_calculation_input(db_session):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    revisions = month_close.published_days_revisions(db_session, MONTH)
+    first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
+
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+    order.raw_payload = {**order.raw_payload, "sale_info": {"channel": "affiliate"}}
+    db_session.flush()
 
     assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
 

@@ -390,3 +390,17 @@
 | 目标 foundation 文件及章节 | `foundation-api-dy-data/settlement-authority.md` §1、`foundation-schema-dy-data/account-qualification.md` §6 |
 | 严重度 | 建议 |
 | 状态 | 待评审 |
+
+## S4-FCR-022 日名册完整留档与订单渠道依据
+
+| 字段 | 内容 |
+|---|---|
+| ID | `S4-FCR-022` |
+| 来源 Task | `DYDATA-125 / T1.1、T1.2` |
+| 分类 | DRIFT |
+| 改动项 | 一份成功观察同时关联兼容昵称索引和完整名册证据。凭据记录完整名册摘要、相邻成功观察、可核实的变更及发现日期。月结取原始成交渠道，同时把原字段纳入复算指纹。 |
+| 原因 | 当前基础文档只描述两列日快照。实际实现已有完整名册留档、变更和原始渠道依据。 |
+| 指向代码块 | `apps/worker/sale_identity.py::capture_daily_roster`、`apps/worker/month_close.py::_calculation_inputs_digest`、`apps/worker/settlement.py::_materialize_dual_fee_direction` |
+| 目标 foundation 文件及章节 | `docs/prd/foundation/foundation-schema-dy-data/account-qualification.md` §5、§6 |
+| 严重度 | 建议 |
+| 状态 | 待评审 |

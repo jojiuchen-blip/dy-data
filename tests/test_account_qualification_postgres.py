@@ -9,9 +9,10 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
-from apps.worker import account_qualification as q
+from apps.worker import account_qualification as q, sale_identity
 from apps.worker.browser_exports import active_marker, backend_aweme as backend
 from test_dashboard_publication_migration import full_pg_stack
+from test_monthly_sale_identity import _certified_workbook
 from account_qualification_fixtures import binding, observe
 
 
@@ -82,6 +83,32 @@ def test_real_postgres_migration_atomicity_immutability_and_concurrent_freeze(fu
         november = list(session.scalars(select(q.Observation).where(
             q.Observation.started_at >= next_cutoff-q.MAX_AGE, q.Observation.started_at < next_cutoff)))
         assert len(november) == q.MAX_AUTOMATIC_MONTH_ATTEMPTS+1
+    # Both formats of daily evidence commit with exactly one observation.
+    daily_at = next_cutoff + timedelta(hours=12)
+
+    def capture_daily(index):
+        with factory.begin() as session:
+            return sale_identity.capture_daily_roster(
+                session, records=_certified_workbook(daily_at, [binding(nickname=f"Daily {index}")]),
+                source_run_id=f"daily-concurrency-{index}", captured_at=daily_at,
+            )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        observation_ids = list(pool.map(capture_daily, range(4)))
+    assert len(set(observation_ids)) == 1 and observation_ids[0] is not None
+    with factory() as session:
+        daily = session.get(q.Observation, observation_ids[0])
+        daily_snapshots = list(session.scalars(
+            select(q.Snapshot).where(q.Snapshot.policy_version.in_(
+                (sale_identity.DAILY_ROSTER_POLICY, sale_identity.LEGACY_DAILY_ROSTER_POLICY),
+            )),
+        ))
+        assert len(daily_snapshots) == 2
+        assert {snapshot.content_sha256 for snapshot in daily_snapshots} == {
+            daily.content_sha256, daily.proof_json["full_content_sha256"],
+        }
+        saved_name = f"Daily {daily.source_run_id.rsplit('-', 1)[-1]}"
+        assert sale_identity.daily_roster_names(session, daily.content_sha256) == {saved_name: {"dy-owner"}}
     # A populated evidence migration is explicitly forward-only.
     with pytest.raises(RuntimeError, match="preserved"):
         command.downgrade(config, "20261023_0065")

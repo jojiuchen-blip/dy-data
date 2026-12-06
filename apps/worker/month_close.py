@@ -55,7 +55,9 @@ from apps.worker.account_qualification import (
     AccountQualificationError, freeze_month, frozen_version,
     month_bounds, _store_evidence,
 )
-from apps.worker.collectors.orders import ORDER_DOUYIN_ID_PATHS, ORDER_SALE_ROLE_PATHS
+from apps.worker.collectors.orders import (
+    COMMISSION_SALE_CHANNELS, ORDER_DOUYIN_ID_PATHS, ORDER_SALE_CHANNEL_PATHS, ORDER_SALE_ROLE_PATHS,
+)
 from apps.worker.priority_scheduler import _day_state, _priority_rows_for_day
 from apps.worker.repositories import upsert_data_quality_issue
 from apps.worker.sale_identity import (
@@ -63,7 +65,7 @@ from apps.worker.sale_identity import (
     daily_roster_id, daily_roster_names, paired_order_scope, shanghai_day,
 )
 from apps.worker.settlement import (
-    FORMAL_SETTLEMENT_START, KNOWN_NONCOMMISSION_CHANNELS,
+    FORMAL_SETTLEMENT_START,
     _canonical_fingerprint_value, _moved_verification_impact_condition,
 )
 from apps.worker.settlement_rebuild import (
@@ -470,7 +472,7 @@ def _calculation_inputs_digest(
         # the source records and the frozen billing contract are identical.
         digest.update(b"\0unbooked_cancellation_rule_v2")
         digest.update(json.dumps(
-            {"excluded_sale_channels": sorted(KNOWN_NONCOMMISSION_CHANNELS)}, separators=(",", ":"),
+            {"commission_sale_channels": sorted(COMMISSION_SALE_CHANNELS)}, separators=(",", ":"),
         ).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
@@ -505,11 +507,11 @@ def _calculation_inputs_digest(
             rows.close()
 
     feed(RawDouyinOrder, order_scope_condition,
-         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_normalized"),
+         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_raw"),
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
-          *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS))))
+          *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS, *ORDER_SALE_CHANNEL_PATHS))))
     feed(RawDouyinOrderCoupon, in_ids(RawDouyinOrderCoupon.order_id, orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
     feed(RawDouyinVerifyRecord, verify_scope_condition,

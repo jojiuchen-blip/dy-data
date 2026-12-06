@@ -132,8 +132,12 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+def canonical_bytes(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
 def digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
 def month_bounds(month: str) -> tuple[datetime, datetime]:
@@ -149,9 +153,13 @@ def _insert_once(session: Session, model, values: dict, key: str) -> None:
     session.execute(insert(model).values(**values).on_conflict_do_nothing(index_elements=[key]))
 
 
-def start_observation(session: Session, *, source_run_id: str, started_at: datetime | None = None, proof: dict | None = None) -> str:
+def lock_observation_writes(session: Session) -> None:
     if session.get_bind().dialect.name == "postgresql":
         session.execute(text("SELECT pg_advisory_xact_lock(7462180066)"))
+
+
+def start_observation(session: Session, *, source_run_id: str, started_at: datetime | None = None, proof: dict | None = None) -> str:
+    lock_observation_writes(session)
     identity = "account-observation-" + uuid4().hex
     session.add(Observation(observation_id=identity, source_run_id=source_run_id,
                             source_type="backend_export", started_at=utc(started_at or datetime.now(UTC)),
@@ -181,8 +189,7 @@ def begin_automatic_observation(session: Session, *, source_run_id: str, started
     current = utc(started_at)
     month = current.astimezone(SHANGHAI).strftime("%Y-%m")
     _, cutoff = month_bounds(month)
-    if session.get_bind().dialect.name == "postgresql":
-        session.execute(text("SELECT pg_advisory_xact_lock(7462180066)"))
+    lock_observation_writes(session)
     marker_id = "account-observation-budget-" + month
     exhausted = session.get(Observation, marker_id)
     count = session.scalar(select(func.count()).select_from(Observation).where(
@@ -204,15 +211,23 @@ def begin_automatic_observation(session: Session, *, source_run_id: str, started
     return CaptureAdmission(observation_id=identity)
 
 
-def canonical_records(records: list) -> list[dict]:
+def canonical_records(records: list, *, allow_unverified_qualification: bool = False) -> list[dict]:
     result = []
     seen_records = set()
     for record in records:
         payload = record.get("raw_payload") or {}
+        source_errors = set()
+
+        def invalid_source(reason: str) -> None:
+            if not allow_unverified_qualification:
+                raise AccountQualificationError(reason)
+            source_errors.add(reason)
+
         def field(*keys):
             values = {str(payload[key]).strip() for key in keys if payload.get(key) not in (None, "")}
             if len(values) > 1:
-                raise AccountQualificationError("conflicting_source_fields")
+                invalid_source("conflicting_source_fields")
+                return None
             return next(iter(values), None)
         kind = field("账号类型", "账户类型", "account_type")
         status = field("抖音号绑定状态", "绑定状态", "binding_status")
@@ -225,7 +240,7 @@ def canonical_records(records: list) -> list[dict]:
                 or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", kind)
                 or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", status)
                 or (not chinese_columns and (kind not in ELIGIBLE_TYPES or status != "认证成功"))):
-            raise AccountQualificationError("unknown_type_or_certification_contract")
+            invalid_source("unknown_type_or_certification_contract")
         reasons = []
         if kind not in ELIGIBLE_TYPES:
             reasons.append("account_type_not_eligible")
@@ -234,7 +249,8 @@ def canonical_records(records: list) -> list[dict]:
         account = field("账户所属id", "账户所属ID", "所属账户id", "所属账户ID", "account_id")
         parsed_account = str(record.get("account_id") or "").strip() or None
         if account != parsed_account or (not account and not reasons):
-            raise AccountQualificationError("source_account_identity_missing_or_conflicting")
+            invalid_source("source_account_identity_missing_or_conflicting")
+            account = None
         if account is None:
             reasons.append("nonqualifying_record_without_account_id")
         row = {"account_id": account, "douyin_id": record.get("douyin_id"),
@@ -243,6 +259,10 @@ def canonical_records(records: list) -> list[dict]:
                "douyin_uid": field("douyin_uid"), "poi_id": record.get("poi_id"),
                "account_type": kind, "binding_status": status, "raw_payload": payload,
                "qualification_status": "ineligible" if reasons else "eligible", "reason_codes": reasons}
+        if allow_unverified_qualification:
+            row = {**record, **row}
+        if source_errors:
+            row.update(qualification_status="unknown", reason_codes=[*sorted(source_errors), *reasons])
         # Identical exported rows may be repeated. Distinct rows remain in the
         # evidence so a name conflict affects its own scope at calculation time.
         fingerprint = digest(row)
@@ -254,8 +274,7 @@ def canonical_records(records: list) -> list[dict]:
 
 
 def complete_observation(session: Session, observation_id: str, records: list, *, ended_at: datetime | None = None) -> None:
-    if session.get_bind().dialect.name == "postgresql":
-        session.execute(text("SELECT pg_advisory_xact_lock(7462180066)"))
+    lock_observation_writes(session)
     observation = session.get(Observation, observation_id)
     if observation is None or observation.state != "running":
         raise AccountQualificationError("observation_not_running")
@@ -272,7 +291,7 @@ def complete_observation(session: Session, observation_id: str, records: list, *
         observation.state, observation.complete, observation.error_code = "failed", False, str(exc)
         session.flush()
         return
-    encoded = json.dumps({"policy": POLICY_VERSION, "records": normalized}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    encoded = canonical_bytes({"policy": POLICY_VERSION, "records": normalized})
     if len(encoded) > MAX_SNAPSHOT_BYTES:
         observation.state, observation.complete = "failed", False
         observation.error_code = "qualification_snapshot_size_limit"
@@ -308,8 +327,7 @@ def freeze_month(session: Session, month: str, *, now: datetime | None = None) -
         raise AccountQualificationError("month_not_finished")
     # Serialize publication with collection starts/results. Short DB transactions
     # only: the browser request is never made while holding this lock.
-    if session.get_bind().dialect.name == "postgresql":
-        session.execute(text("SELECT pg_advisory_xact_lock(7462180066)"))
+    lock_observation_writes(session)
     existing = session.scalar(select(Version).where(Version.business_month == month))
     if existing is not None:
         return existing
