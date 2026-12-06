@@ -528,7 +528,8 @@ def runtime_state(session, month: str) -> dict:
         _day_state, _live_heavy_job, _priority_rows_for_day, _resolve_daily_target_date,
         is_priority_cutoff_open, local_shanghai_now, priority_business_date,
     )
-    from apps.worker.repositories import DOUYIN_RATE_LIMIT_ERROR_CODE, heavy_sync_rate_limit_cooldown_active
+    from apps.worker.repositories import DOUYIN_RATE_LIMIT_ERROR_CODE, HEAVY_SYNC_CLAIM_LOCK_KEY, heavy_sync_rate_limit_cooldown_active
+    from apps.worker.settlement_rebuild import SETTLEMENT_REBUILD_CLAIM_LOCK_KEY
 
 
     roster = AccountQualificationObservation
@@ -570,6 +571,12 @@ def runtime_state(session, month: str) -> dict:
     other_active_claims = list(session.scalars(select(JobRun).where(
         heavy_scope, JobRun.status == "running",
     ).limit(5)))
+    lock_counts = {}
+    for name, key in (("heavy", HEAVY_SYNC_CLAIM_LOCK_KEY), ("settlement", SETTLEMENT_REBUILD_CLAIM_LOCK_KEY)):
+        lock_counts[name] = session.scalar(text(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
+            "AND classid::bigint = :upper AND objid::bigint = :lower AND objsubid = 1"
+        ), {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF})
     samples = session.scalars(select(ComponentHeartbeat).where(
         ComponentHeartbeat.component_type == "worker",
         ComponentHeartbeat.last_heartbeat_at > datetime.now(timezone.utc) - timedelta(seconds=30),
@@ -582,6 +589,7 @@ def runtime_state(session, month: str) -> dict:
                              "cooldown_rows": [job_state(job) | {"retry_at": job.next_retry_at.isoformat()}
                                                for job in cooldowns],
                              "running_rows": [job_state(job) for job in other_active_claims],
+                             "observed_claim_locks": lock_counts,
                              "month_attempts": [jobs[0].attempt_count, jobs[0].max_attempts] if jobs else None},
         "resource_guard_samples": [{key: row.activity_json["resource_guard"].get(key) for key in guard_fields}
                                    for row in samples],
