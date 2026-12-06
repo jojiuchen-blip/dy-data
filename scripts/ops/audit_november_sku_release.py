@@ -20,7 +20,7 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DataQualityIssue, RawDouyinOrderCoupon, RawDouyinVerifyRecord, SettlementFeeResult,
+    DataQualityIssue, DimStore, DimStorePoiMapping, RawDouyinOrderCoupon, RawDouyinVerifyRecord, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
     SettlementStatementConfirmation, SettlementStatementVisibility, User, UserStoreScope,
 )
@@ -274,6 +274,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             digest_error = type(error).__name__
 
     candidate_reasons = Counter()
+    candidate_voids = Counter()
+    mapping_evidence = Counter()
     candidates = load_candidate()
     reader = candidates.get("apps.worker.account_qualification")
     candidate_digest = {}
@@ -281,9 +283,17 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         # The deployed reader filled its own roster index first. A fresh
         # candidate process has an empty Session cache.
         session.info.pop("account_qualification_name_indexes", None)
+        cancellation_reader = candidates.get("apps.worker.settlement")
         authorized_channels = {"live", "short_video"}
         explicit_exclusions = {"affiliate", "分销", "product_card", "商品卡"}
         for (coupon_id, _direction), reasons in remaining.items():
+            if cancellation_reader is not None and any(item.startswith("dual_fee_cancelled_verify_") for item in reasons):
+                context = remaining_evidence[coupon_id, _direction]
+                verify_id = context.get("verify_id")
+                current_verify = session.get(RawDouyinVerifyRecord, verify_id) if verify_id else None
+                method = getattr(cancellation_reader, "_unbooked_same_month_cancellation", None)
+                proven = current_verify is not None and method is not None and method(session, current_verify, month)
+                candidate_voids["confirmed_unbooked_void" if proven else "still_unproven"] += 1
             if "dual_fee_monthend_account_qualification" not in reasons:
                 continue
             coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
@@ -304,6 +314,22 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                 match = reader.qualified_sale_match(session, version=version, order=order)
             except reader.AccountQualificationError as error:
                 candidate_reasons[str(error)] += 1
+                if str(error) == "qualification_name_store_unmapped":
+                    rows, _, _, _ = reader._qualified_sale_source(session, version=version, order=order)
+                    traits = set()
+                    for row in rows:
+                        traits.add("account_type:" + row["account_type"])
+                        poi = row.get("poi_id")
+                        if poi:
+                            traits.add("has_frozen_poi")
+                            for mapping in session.scalars(select(DimStorePoiMapping).where(DimStorePoiMapping.poi_id == poi)):
+                                traits.add("current_poi_map_present")
+                                if mapping.source_observed_at and reader.utc(mapping.source_observed_at) < reader.utc(version.cutoff_at):
+                                    traits.add("poi_map_observed_before_cutoff")
+                        store = session.get(DimStore, row["account_id"])
+                        if store is not None and reader.utc(store.created_at) < reader.utc(version.cutoff_at):
+                            traits.add("exact_account_store_existed_at_cutoff")
+                    mapping_evidence.update(traits)
             else:
                 candidate_reasons["candidate_store_resolved:" + match.source_field] += 1
         if (candidate_month := candidates.get("apps.worker.month_close")) is not None:
@@ -324,7 +350,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             event.listen(connection, "after_cursor_execute", after_query)
             try:
                 with session.begin_nested():
-                    session.execute(text("SET LOCAL statement_timeout = '18s'"))
+                    session.execute(text("SET LOCAL statement_timeout = '65s'"))
                     revisions = candidate_month.published_days_revisions(session, month)
                     result = (candidate_month._calculation_inputs_digest(session, month, revisions, monthly=True)
                               if revisions else None)
@@ -393,6 +419,8 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "unlocated_cancellation_evidence": dict(cancellation_findings),
         "cancellation_workbook_keys": sorted(cancellation_workbook_keys),
         "candidate_sale_qualification": dict(candidate_reasons),
+        "candidate_same_month_cancellation": dict(candidate_voids),
+        "candidate_unmapped_store_evidence": dict(mapping_evidence),
         "candidate_input_digest": candidate_digest,
         "additional_unlocated_without_error_match": after.unscoped_issue_count - len(remaining),
         "database_revision": (session.scalar(text("SELECT version_num FROM alembic_version"))
