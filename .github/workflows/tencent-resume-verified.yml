@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime]
         default: live
 permissions:
   contents: read
@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: ${{ startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      TARGET_SHA: ${{ (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime') && 'c094b7a86029deca6f7e793129a5d22d5f2795bd' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: ${{ startsWith(inputs.receipt, 'roster-') && 'c094b7a86029deca6f7e793129a5d22d5f2795bd' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -69,6 +69,10 @@ jobs:
           CERTIFICATE
           git fetch --no-tags origin "$CANDIDATE_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE_SHA"
+          if [[ "$RECEIPT" == roster-before ]]; then
+            git fetch --no-tags origin "$TARGET_SHA"
+            test "$(git rev-parse FETCH_HEAD)" = "$TARGET_SHA"
+          fi
           {
             cat <<'REMOTE'
           set -euo pipefail
@@ -95,7 +99,22 @@ jobs:
           docker exec dy-dashboard-worker-1 python -c 'from apps.worker import settlement; assert settlement.SKU_HAS_NO_EFFECTIVE_FEE_RULE == "sku_has_no_effective_fee_rule"'
           docker exec -i dy-dashboard-worker-1 python - <<'RECEIPT'
           REMOTE
-            if [[ "$RECEIPT" == same-month-precheck ]]; then
+            if [[ "$RECEIPT" == roster-before || "$RECEIPT" == roster-after || "$RECEIPT" == roster-runtime ]]; then
+              printf 'expected_worker_hashes = {}\n'
+              for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
+                hash="$(git show "$TARGET_SHA:$module.py" | sha256sum | cut -d ' ' -f 1)"
+                printf "expected_worker_hashes['%s'] = '%s'\n" "${module//\//.}" "$hash"
+              done
+              if [[ "$RECEIPT" == roster-runtime ]]; then
+                printf 'runtime_only = True\n'
+              else
+                printf "roster_channel_source = __import__('base64').b64decode('"
+                git show "$CANDIDATE_SHA:apps/worker/collectors/orders.py" | base64 --wrap=0
+                printf "')\n"
+                cat scripts/ops/audit_roster_channels.py
+              fi
+              cat scripts/ops/audit_november_sku_release.py
+            elif [[ "$RECEIPT" == same-month-precheck ]]; then
               cat scripts/ops/audit_november_cancellations.py
             elif [[ "$RECEIPT" == account-export-status ]]; then
               cat scripts/ops/audit_account_export_status.py

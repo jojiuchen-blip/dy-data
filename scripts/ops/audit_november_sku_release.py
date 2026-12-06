@@ -512,7 +512,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             detail = issue.raw_context_json or {}
             reason = detail.get("reason_code") or issue.issue_type
             exclusions[reason] += 1
-            if reason == "noncommission_channel" and detail.get("sale_channel") in settlement.KNOWN_NONCOMMISSION_CHANNELS:
+            if reason == "noncommission_channel" and detail.get("sale_channel"):
                 confirmed_channel_directions[detail["sale_channel"]] += 1
     return {
         "observed_utc": datetime.now(timezone.utc).isoformat(),
@@ -700,7 +700,9 @@ def runtime_state(session, month: str) -> dict:
                            "updated_at": current.updated_at.isoformat(),
                            "unscoped_issue_count": current.unscoped_issue_count,
                            "blocked_store_count": len(current.blocked_store_ids)} if current is not None else None),
-        "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count")}
+        "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count"),
+                               "full_snapshot_saved": bool(last_daily.proof_json.get("full_content_sha256")),
+                               "observed_change_count": len(last_daily.proof_json.get("changes", []))}
                               if last_daily is not None else None),
         "monthly_jobs": [job_state(job) for job in jobs],
         "recent_account_exports": [job_state(job) for job in export_jobs],
@@ -723,6 +725,8 @@ if __name__ == "__main__":
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
         report = {} if globals().get("runtime_only") else audit(session, "2026-11", compare_digest=False)
+        if "roster_channel_source" in globals():
+            report["channel_check"] = audit_roster_channels(session, roster_channel_source)
         report["verified_worker_source_modules"] = sorted(worker_hashes)
         try:
             with session.begin_nested():
