@@ -494,17 +494,50 @@ def runtime_state(session, month: str) -> dict:
     ).order_by(roster.ended_at.desc()).limit(1))
     jobs = list(session.scalars(select(JobRun).where(
         JobRun.job_id.startswith("settlement-month-close-" + month + "-"),
-    ).order_by(JobRun.created_at.desc(), JobRun.job_id.desc()).limit(5)))
+    ).order_by(JobRun.started_at.desc(), JobRun.job_id.desc()).limit(5)))
     return {
         "monthly_enabled": monthly_settlement_enabled(),
         "last_daily_roster": ({"ended_at": last_daily.ended_at.isoformat(), "record_count": last_daily.proof_json.get("record_count")}
                               if last_daily is not None else None),
         "monthly_jobs": [
             {"job_id": job.job_id, "status": job.status, "current_stage": job.current_stage,
-             "created_at": job.created_at.isoformat(), "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
+             "started_at": job.started_at.isoformat(), "outcome": (job.metadata_json or {}).get("monthly_close_outcome")}
             for job in jobs
         ],
     }
+
+
+def verify_residual_orders_with_platform(order_ids: list[str]) -> dict:
+    """Read a bounded list of exact orders through the normal quota-managed OpenAPI client."""
+    from apps.worker.pipeline import build_douyin_client_from_env
+    from apps.worker.collectors.orders import order_douyin_id_source, order_owner_account_source
+    from src.dy_data.douyin_client import ORDER_QUERY_URL
+
+    if len(order_ids) > 20:
+        return {"status": "scope_limit", "requested_orders": len(order_ids)}
+    findings = Counter()
+    try:
+        client = build_douyin_client_from_env()
+    except Exception as error:
+        return {"status": type(error).__name__, "requested_orders": len(order_ids)}
+    for order_id in order_ids:
+        try:
+            payload = client._get_json(ORDER_QUERY_URL, {"account_id": client.credentials.account_id, "order_id": order_id})
+        except Exception as error:
+            # A provider or quota exception ends this optional probe.
+            return {"status": type(error).__name__, "requested_orders": len(order_ids), **dict(findings)}
+        data = payload.get("data") or {}
+        orders = data.get("orders") or data.get("list") or ()
+        matched = [order for order in orders if isinstance(order, dict) and str(order.get("order_id")) == order_id]
+        if len(matched) != 1:
+            findings["order_missing_or_ambiguous"] += 1
+            continue
+        findings["exact_order_returned"] += 1
+        source = matched[0]
+        field, handle = order_douyin_id_source(source)
+        findings["official_seller_handle_returned"] += bool(field and field.startswith(("sale_info.", "order_sale_info.")) and handle)
+        findings["owner_uid_returned"] += bool(order_owner_account_source(source)[1])
+    return {"status": "complete", "requested_orders": len(order_ids), **dict(findings)}
 
 
 if __name__ == "__main__":
@@ -518,6 +551,12 @@ if __name__ == "__main__":
         session.execute(text("SET LOCAL statement_timeout = '22s'"))
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
         report = audit(session, "2026-11", compare_digest=False)
-        report["runtime"] = runtime_state(session, "2026-11")
+        try:
+            with session.begin_nested():
+                report["runtime"] = runtime_state(session, "2026-11")
+        except Exception as error:
+            report["runtime"] = {"error_type": type(error).__name__}
         session.rollback()
+    if order_ids := report.pop("candidate_unmatched_order_ids_for_private_review", ()):
+        report["residual_platform_order_lookup"] = verify_residual_orders_with_platform(order_ids)
     print(json.dumps(report, ensure_ascii=True, sort_keys=True))
