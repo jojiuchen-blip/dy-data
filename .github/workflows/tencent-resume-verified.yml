@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ inputs.receipt == 'commission-after' && 'f2f9a3081802250840d375d20186b7678417bcc4' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
-      CANDIDATE_SHA: ${{ inputs.receipt == 'commission-after' && 'f2f9a3081802250840d375d20186b7678417bcc4' || startsWith(inputs.receipt, 'roster-') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      TARGET_SHA: ${{ inputs.receipt == 'commission-after' && 'c967b875aa24e451eaca3a5e40d26ba67a076317' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue", "account-export-status"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      CANDIDATE_SHA: ${{ inputs.receipt == 'commission-after' && 'c967b875aa24e451eaca3a5e40d26ba67a076317' || startsWith(inputs.receipt, 'roster-') && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
@@ -333,9 +333,9 @@ jobs:
     timeout-minutes: 12
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && 'f2f9a3081802250840d375d20186b7678417bcc4' || '9433138164147b8057963b9fad844d6cf26d6bb6' }}
+      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && 'c967b875aa24e451eaca3a5e40d26ba67a076317' || '9433138164147b8057963b9fad844d6cf26d6bb6' }}
       PREDECESSOR_SHA: ${{ inputs.receipt == 'commission-verified-release' && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || '4ed04978f9621c43d52b24e5deba7cf846389eca' }}
-      CI_RUN: ${{ inputs.receipt == 'commission-verified-release' && '47668906939' || '47647125280' }}
+      CI_RUN: ${{ inputs.receipt == 'commission-verified-release' && '47670175790' || '47647125280' }}
       EARLIER_RELEASE_RUN: ${{ inputs.receipt == 'commission-verified-release' && '47667568010' || '47645522444' }}
       APP_BRANCH: ${{ inputs.receipt == 'commission-verified-release' && 'codex/dydata-131-monthly-commission' || 'codex/dydata-125-offline-scan' }}
       RECEIPT: ${{ inputs.receipt }}
@@ -366,7 +366,7 @@ jobs:
         test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
         if [[ "$RECEIPT" == commission-verified-release ]]; then
           git merge-base --is-ancestor "$PREDECESSOR_SHA" "$RELEASE_SHA"
-          test "$(git rev-list --count "$PREDECESSOR_SHA..$RELEASE_SHA")" = 2
+          test "$(git rev-list --count "$PREDECESSOR_SHA..$RELEASE_SHA")" = 3
         else
           test "$(git rev-parse HEAD^)" = "$PREDECESSOR_SHA"
         fi
@@ -461,7 +461,7 @@ jobs:
       DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
-      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && 'f2f9a3081802250840d375d20186b7678417bcc4' || inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
+      RELEASE_SHA: ${{ inputs.receipt == 'commission-verified-release' && 'c967b875aa24e451eaca3a5e40d26ba67a076317' || inputs.receipt == 'offline-verified-release' && '9433138164147b8057963b9fad844d6cf26d6bb6' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       PREDECESSOR_SHA: ${{ inputs.receipt == 'commission-verified-release' && '3695175125a3b15bf7871c8aa3b528bb8f7418c8' || inputs.receipt == 'offline-verified-release' && '825f90ad35391a1dbd857c126db33acfdf46108f' || '' }}
     steps:
     - name: Check out the exact release source
