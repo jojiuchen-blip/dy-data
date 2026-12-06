@@ -54,6 +54,22 @@ def test_conflicting_order_handles_cannot_fall_back_to_a_matching_nickname(db_se
         qualification.qualified_sale_match(db_session, version=version, order=order)
 
 
+@pytest.mark.parametrize("nickname,reason", (
+    ("Outside Roster", "account_id_absent_from_frozen_month"),
+    ("Owner Dual", "qualification_identity_source_conflict"),
+))
+def test_known_id_outside_complete_roster_checks_for_conflicting_certified_name(db_session, nickname, reason):
+    stores(db_session)
+    version = seed_month_qualification(db_session)
+    order = sale_order(nickname)
+    order.order_id = "known-original-seller"
+    order.owner_douyin_uid = "outside-roster"
+    order.raw_payload["order_sale_info"]["transfer_douyin_uid"] = "outside-roster"
+
+    with pytest.raises(qualification.AccountQualificationError, match=reason):
+        qualification.qualified_sale_match(db_session, version=version, order=order)
+
+
 def test_official_same_uid_pair_resolves_missing_handle_without_using_merchant_account_id(db_session):
     stores(db_session)
     version = seed_month_qualification(db_session, records=[binding(nickname="New Name")])

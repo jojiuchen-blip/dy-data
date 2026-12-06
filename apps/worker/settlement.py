@@ -120,6 +120,7 @@ MISSING_SKU_FEE_RULE_ISSUE = "dual_fee_missing_fee_rule"
 SKU_HAS_NO_EFFECTIVE_FEE_RULE = "sku_has_no_effective_fee_rule"
 SALE_BEFORE_START_ISSUE = "dual_fee_sale_before_formal_start"
 UNKNOWN_OR_EXCLUDED_SALE_CHANNEL_ISSUE = "dual_fee_unknown_or_out_of_scope_channel"
+SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE = "dual_fee_unbooked_same_month_cancellation"
 KNOWN_NONCOMMISSION_CHANNELS = {"affiliate", "分销", "product_card", "商品卡"}
 ACTIVE_FEE_RESULT = 1
 SUPERSEDED_FEE_RESULT = 2
@@ -3297,6 +3298,11 @@ def rebuild_dual_fee_results(
                     )
                     continue
             if unproven_verify is not None and _business_month(unproven_verify.verify_time) == accounting_month:
+                if _unbooked_same_month_cancellation(session, unproven_verify, accounting_month):
+                    _record_unbooked_cancellation(
+                        session, calculation_run_id, coupon, unproven_verify, directions,
+                    )
+                    continue
                 blocked_count += _block_dual_fee(
                     session, calculation_run_id, coupon, order, "dual_fee_cancelled_verify_basis_unproven",
                     "撤销核销记录缺少原核销状态或撤销时间的权威证据，暂不冻结该门店金额。",
@@ -3655,7 +3661,8 @@ def _materialize_dual_fee_direction(
     if verify_month is not None and verify_month >= "2026-10":
         from apps.worker.account_qualification import (
             frozen_version, qualification_version, qualified_sale_match,
-            AccountQualificationError,
+            AccountQualificationError, SELLER_ABSENT_FROM_FROZEN_MONTH,
+            digest as qualification_digest,
         )
         try:
             qualification = frozen_version(session, verify_month) if quote_only else qualification_version(
@@ -3671,21 +3678,33 @@ def _materialize_dual_fee_direction(
             sale_account_match_json = frozen_sale.as_context()
         except AccountQualificationError as exc:
             reason_code = str(exc)
+            seller_outside_roster = reason_code == SELLER_ABSENT_FROM_FROZEN_MONTH and exc.verified_seller is not None
             message = ("账期账号缺少可核验的身份关联。"
                        if reason_code == "qualification_identity_unresolved" else
                        "账期账号身份来源存在冲突。" if reason_code in {
                            "qualification_identity_ambiguous", "qualification_identity_source_conflict"} else
                        "账期月末账号资格未就绪或不合格。")
+            seller_context = {}
+            if seller_outside_roster:
+                seller = exc.verified_seller
+                message = "已核实的销售抖音号未出现在核销月冻结名单，该券不参与分账。"
+                seller_context = {
+                    "qualification_version_id": qualification_version_id,
+                    "seller_source_field": seller.source_field,
+                    "seller_source_sha256": qualification_digest((seller.douyin_id, seller.source_field, seller.source_ids)),
+                }
             reject_or_block(
                 session, calculation_run_id, coupon, order,
                 "dual_fee_monthend_account_qualification", message,
+                severity="info" if seller_outside_roster else "error",
                 directions=(direction,), context={
                     "business_month": verify_month, "reason_code": reason_code,
                     "candidate_store_ids": (sorted(exc.candidate_store_ids)
                                             if exc.candidate_store_ids is not None else None),
+                    **seller_context,
                 },
             )
-            return False
+            return seller_outside_roster
     if frozen_sale is not None:
         sale_account = OwnerAccountMatch(
             account_id=frozen_sale.account_id, store_id=frozen_sale.store_id,
@@ -4593,6 +4612,9 @@ def _materialize_direction_verify_cancellation(
                 event_month = _business_month(cancelled.cancel_time)
                 if event_month > accounting_month or _outside_standalone_month(session, event_month):
                     return 0
+            if original is None and _unbooked_same_month_cancellation(session, cancelled, accounting_month):
+                _record_unbooked_cancellation(session, calculation_run_id, coupon, cancelled, (direction,))
+                return 0
             if (original is None or not _same_qualifying_verification(original, cancelled)
                     or cancelled.cancel_time is None or cancelled.verify_time is None
                     or _as_utc(cancelled.cancel_time) < _as_utc(cancelled.verify_time)):
@@ -7224,6 +7246,51 @@ def _cancelled_record_has_verified_basis(session: Session, record: RawDouyinVeri
             if observed_verify == _as_utc(record.verify_time):
                 return True
     return False
+
+
+def _unbooked_same_month_cancellation(session: Session, record: RawDouyinVerifyRecord, month: str) -> bool:
+    """Certify zero for a sole verification voided in its own month before any fee."""
+    from apps.worker.collectors.normalizers import first, source_datetime, text as source_text
+
+    start, end = _accounting_month_bounds(month)
+    if record.verify_time is None or record.cancel_time is None or not record.source_run_id:
+        return False
+    verify_time, cancel_time = _as_utc(record.verify_time), _as_utc(record.cancel_time)
+    if not start <= verify_time <= cancel_time < end:
+        return False
+    raw = record.raw_payload or {}
+    if (source_text(first(raw, "verify_id", "id")) != record.verify_id
+            or source_text(first(raw, "coupon_id", "certificate_id", "code")) != record.coupon_id
+            or source_datetime(raw.get("verify_time")) != verify_time
+            or source_datetime(raw.get("cancel_time")) != cancel_time):
+        return False
+    alternate_verify = select(RawDouyinVerifyRecord.verify_id).where(
+        RawDouyinVerifyRecord.coupon_id == record.coupon_id,
+        RawDouyinVerifyRecord.verify_id != record.verify_id,
+        RawDouyinVerifyRecord.verify_time < end,
+    ).exists()
+    original_fee = select(SettlementFeeResult.fee_result_id).where(
+        SettlementFeeResult.coupon_id == record.coupon_id,
+    ).exists()
+    fee_adjustment = select(SettlementFeeAdjustment.adjustment_id).where(
+        SettlementFeeAdjustment.coupon_id == record.coupon_id,
+    ).exists()
+    return not session.scalar(select(or_(alternate_verify, original_fee, fee_adjustment)))
+
+
+def _record_unbooked_cancellation(
+    session: Session, run_id: str, coupon: RawDouyinOrderCoupon, record: RawDouyinVerifyRecord,
+    directions: tuple[int, ...],
+) -> None:
+    _block_dual_fee(
+        session, run_id, coupon, None, SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE,
+        "核销和撤核发生在同一账期且从未入账，该券本期不计费用。",
+        directions=directions, severity="info", context={
+            "verify_id": record.verify_id, "verify_poi_id": record.poi_id,
+            "verify_time": _as_utc(record.verify_time).isoformat(),
+            "cancel_time": _as_utc(record.cancel_time).isoformat(),
+        },
+    )
 
 
 def _monthly_verify_for_close(

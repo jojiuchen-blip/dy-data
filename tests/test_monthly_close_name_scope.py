@@ -98,6 +98,39 @@ def test_postgres_renamed_sales_account_retains_verified_id_basis(postgres_engin
         test_verified_order_id_recovers_renamed_seller_through_formal_fee_path(session)
 
 
+@pytest.mark.parametrize("source_matches", (True, False))
+def test_cancellation_of_unbooked_coupon_requires_exact_same_month_source(bootstrap_session, monkeypatch, source_matches):
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    factory = _seed(bootstrap_session)
+    _quiet_sqlite_progress(monkeypatch, bootstrap_session)
+    with factory.begin() as writer:
+        verify = writer.get(RawDouyinVerifyRecord, "verify-middle")
+        verify.verify_status = "2"
+        verify.verify_time = datetime(2026, 10, 22, 8, tzinfo=timezone.utc)
+        verify.cancel_time = datetime(2026, 10, 22, 9, tzinfo=timezone.utc)
+        verify.source_run_id = "official-verify-history"
+        verify.raw_payload = {
+            "coupon_id": verify.coupon_id, "verify_id": verify.verify_id,
+            "verify_time": int(verify.verify_time.timestamp()), "poi_id": verify.poi_id,
+            "cancel_time": int(verify.cancel_time.timestamp()) if source_matches else None,
+        }
+    _close(factory)
+    with factory() as reader:
+        scope = reader.get(SettlementMonthClose, MONTH)
+        issues = list(reader.scalars(select(DataQualityIssue).where(DataQualityIssue.coupon_id == "middle")))
+        assert {issue.raw_context_json["fee_direction"] for issue in issues} == {1, 2}
+        if source_matches:
+            assert scope.is_complete
+            assert {store: values[2:] for store, values in _bills(reader).items()} == {
+                "store-sale": (3000, 0), "store-verify": (0, 2000),
+            }
+            assert {issue.issue_type for issue in issues} == {"dual_fee_unbooked_same_month_cancellation"}
+            assert {issue.severity for issue in issues} == {"info"}
+        else:
+            assert not scope.is_complete
+            assert {issue.issue_type for issue in issues} == {"dual_fee_cancelled_verify_basis_unproven"}
+
+
 @pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))
 def test_confirmed_sale_exclusions_skip_identity_and_keep_other_store_fees(
     bootstrap_session, monkeypatch, exclusion,
@@ -231,6 +264,30 @@ def test_relevant_raw_sale_name_change_invalidates_queued_input(db_session):
     first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
     order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
     order.raw_payload = {**order.raw_payload, "owner_account_name": "Changed original sales name"}
+    db_session.flush()
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
+
+
+def test_only_related_order_pairs_change_the_monthly_input(db_session):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    revisions = month_close.published_days_revisions(db_session, MONTH)
+    first = month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True)
+    unrelated = RawDouyinOrder(
+        order_id="standalone-pair-proof", owner_account_id="unrelated-uid",
+        owner_douyin_uid="observed-handle", pay_time=datetime(2026, 10, 9, tzinfo=timezone.utc),
+        source_run_id="paired-proof",
+        raw_payload={"order_sale_info": {"transfer_uid": "unrelated-uid", "transfer_douyin_uid": "observed-handle"}},
+    )
+    db_session.add(unrelated)
+    db_session.flush()
+    assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) == first
+
+    owner = db_session.scalar(select(RawDouyinOrder.owner_account_id).where(RawDouyinOrder.order_id == "order-middle"))
+    unrelated.owner_account_id = owner
+    unrelated.raw_payload = {
+        "order_sale_info": {"transfer_uid": owner, "transfer_douyin_uid": "observed-handle"},
+    }
     db_session.flush()
     assert month_close._calculation_inputs_digest(db_session, MONTH, revisions, monthly=True) != first
 

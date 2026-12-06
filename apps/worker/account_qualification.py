@@ -36,6 +36,7 @@ POLICY_VERSION = "settlement-monthend-cn-v2"
 FIRST_MONTH = "2026-10"
 SALE_ACCOUNT_MATCH_POLICY = "settlement-monthend-sale-name-v1"
 SALE_IDENTITY_MATCH_POLICY = "settlement-monthend-sale-id-v1"
+SELLER_ABSENT_FROM_FROZEN_MONTH = "account_id_absent_from_frozen_month"
 SALE_NAME_PATHS = (
     "owner_account_name", "sale_info.transfer_nickName", "sale_info.transfer_nickname",
     "order_sale_info.transfer_nickName", "order_sale_info.transfer_nickname",
@@ -51,9 +52,13 @@ ELIGIBLE_TYPES = {"子机构门店号", "子机构区域号"}
 class AccountQualificationError(RuntimeError):
     """Missing, partial or unprovable month-end evidence."""
 
-    def __init__(self, reason: str, *, candidate_store_ids: frozenset[str] | None = None):
+    def __init__(
+        self, reason: str, *, candidate_store_ids: frozenset[str] | None = None,
+        verified_seller: VerifiedSeller | None = None,
+    ):
         super().__init__(reason)
         self.candidate_store_ids = candidate_store_ids
+        self.verified_seller = verified_seller
 
 
 @dataclass(frozen=True)
@@ -497,7 +502,18 @@ def _qualified_sale_source(
     handles = _frozen_roster_index(session, version)[3]
     candidates = handles.get(seller.douyin_id, ())
     if not candidates:
-        raise AccountQualificationError("qualification_identity_unresolved")
+        try:
+            qualified_records(session, version=version, order=order)
+        except AccountQualificationError as exc:
+            if str(exc) in {
+                "qualification_sale_name_unmatched", "qualification_sale_name_source_missing",
+                "account_not_qualified_in_frozen_month",
+            }:
+                raise AccountQualificationError(
+                    SELLER_ABSENT_FROM_FROZEN_MONTH, verified_seller=seller,
+                ) from exc
+            raise AccountQualificationError("qualification_identity_source_conflict") from exc
+        raise AccountQualificationError("qualification_identity_source_conflict")
     accounts = {row["account_id"] for row in candidates if row.get("account_id")
                 and row["account_type"] in ELIGIBLE_TYPES and row["binding_status"] == "认证成功"}
     if len(accounts) > 1:

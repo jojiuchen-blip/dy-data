@@ -82,6 +82,7 @@ LOCKED_STATEMENT_STATUS = 4
 MONTH_CLOSE_ENABLED = True
 MONTH_CLOSE_DISCOVERY_SECONDS = 15 * 60
 MONTH_CLOSE_PREPARE_SECONDS = 60
+SELLER_PAIRING_OWNER_BATCH_SIZE = 64
 # Separate from qualification/evidence and daily writer admission locks.
 _MONTH_CLOSE_DISCOVERY_LOCK = 7462180073
 _DiscoveryPhase = Literal["synchronous", "prepare", "snapshot"]
@@ -383,8 +384,16 @@ def _calculation_inputs_digest(
     }
     relevant_handles.update(value.strip() for value in session.scalars(select(clue_handle).where(clue_scope).distinct())
                             if isinstance(value, str) and value)
-    pairing_scope = and_(RawDouyinOrder.owner_account_id.in_(owners), paired_order_scope(end))
-    relevant_handles.update(session.scalars(select(RawDouyinOrder.owner_douyin_uid).where(pairing_scope).distinct()))
+    # Fetch the cohort's owners once. Small predicates let the pairing reads
+    # use the owner index, including when projecting the original JSON fields.
+    pairing_owner_ids = sorted({owner for owner in session.scalars(owners.distinct()) if owner})
+    pairing_scopes = [
+        and_(RawDouyinOrder.owner_account_id.in_(pairing_owner_ids[offset:offset + SELLER_PAIRING_OWNER_BATCH_SIZE]),
+             paired_order_scope(end))
+        for offset in range(0, len(pairing_owner_ids), SELLER_PAIRING_OWNER_BATCH_SIZE)
+    ]
+    for pairing_scope in pairing_scopes:
+        relevant_handles.update(session.scalars(select(RawDouyinOrder.owner_douyin_uid).where(pairing_scope).distinct()))
     related_payment_times = select(func.coalesce(RawDouyinOrder.pay_time, RawDouyinOrder.sale_time)).where(
         RawDouyinOrder.order_id.in_(orders)).distinct()
     sale_dates = {shanghai_day(paid_at) for paid_at in session.scalars(related_payment_times) if paid_at is not None}
@@ -479,12 +488,15 @@ def _calculation_inputs_digest(
     feed(RawDouyinOrderCoupon, RawDouyinOrderCoupon.order_id.in_(orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
     feed(RawDouyinVerifyRecord, RawDouyinVerifyRecord.coupon_id.in_(all_coupons),
-         ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"))
+         ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"),
+         tuple((key,) for key in ("verify_id", "id", "coupon_id", "certificate_id", "code", "verify_time", "cancel_time")),
+         extra=(func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",))
     feed(clue, clue_scope, ("clue_row_key", "order_id", "author_nickname", "create_time_detail"),
          (("order_id",), ("author_nickname",), ("author_douyin_id",)))
-    feed(RawDouyinOrder, pairing_scope, ("order_id", "owner_account_id", "owner_douyin_uid"),
-         tuple(tuple(path.split(".")) for path in ("owner_account_id", "sale_info.account_id",
-                                                   *TRANSFER_UID_PATHS, *ORDER_DOUYIN_ID_PATHS)))
+    pairing_fields = tuple(tuple(path.split(".")) for path in ("owner_account_id", "sale_info.account_id",
+                                                                 *TRANSFER_UID_PATHS, *ORDER_DOUYIN_ID_PATHS))
+    for pairing_scope in pairing_scopes:
+        feed(RawDouyinOrder, pairing_scope, ("order_id", "owner_account_id", "owner_douyin_uid"), pairing_fields)
     feed(DouyinRefundEvent, DouyinRefundEvent.order_id.in_(orders),
          ("refund_event_id", "order_id", "coupon_id", "refund_type", "refund_status", "refund_amount_cent", "occurred_at"),
          extra=(func.coalesce(DouyinRefundEvent.successful_observed_at, DouyinRefundEvent.created_at),))
