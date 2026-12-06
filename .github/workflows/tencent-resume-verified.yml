@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production read-only receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, candidate, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress]
         default: live
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ (inputs.receipt == 'live' || inputs.receipt == 'runtime' || inputs.receipt == 'queue-november' || inputs.receipt == 'run-november') && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      TARGET_SHA: ${{ contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
       CANDIDATE_SHA: 825f90ad35391a1dbd857c126db33acfdf46108f
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -96,6 +96,9 @@ jobs:
               cat scripts/ops/queue_standard_november_close.py
             elif [[ "$RECEIPT" == run-november ]]; then
               cat scripts/ops/run_standard_november_close.py
+            elif [[ "$RECEIPT" == recovery-precheck || "$RECEIPT" == recover-day ]]; then
+              if [[ "$RECEIPT" == recover-day ]]; then printf 'queue_recovery = True\n'; fi
+              cat scripts/ops/recover_settlement_gate_day.py
             elif [[ "$RECEIPT" == candidate ]]; then
               printf 'candidate_sources = {}\n'
               for module in apps/worker/collectors/orders apps/worker/sale_identity apps/worker/account_qualification apps/worker/settlement apps/worker/month_close; do
@@ -128,6 +131,8 @@ jobs:
             echo 'Checked the standard November close queue. The receipt is encrypted.'
           elif [[ "$RECEIPT" == run-november ]]; then
             echo 'Checked the standard November close execution. The receipt is encrypted.'
+          elif [[ "$RECEIPT" == recover-day ]]; then
+            echo 'Checked the standard day recovery queue. The receipt is encrypted.'
           else
             echo 'Read-only production verification completed. Business counts are encrypted.'
           fi
