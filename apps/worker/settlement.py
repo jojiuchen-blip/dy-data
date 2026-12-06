@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from itertools import chain
 from typing import Any, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -3223,6 +3224,7 @@ def rebuild_dual_fee_results(
     frozen_directions = defaultdict(set)
     reviewed_exclusions = {}
     if accounting_month is not None:
+        session.info.pop("monthly_moved_verification_history", None)
         reviewed_exclusions = load_reviewed_coupon_exclusions(session, accounting_month)
         for coupon_id, fee_direction in session.execute(select(
             SettlementStatementEntry.coupon_id, SettlementStatementEntry.fee_direction,
@@ -7252,37 +7254,104 @@ def _cancelled_record_has_verified_basis(session: Session, record: RawDouyinVeri
     return False
 
 
-def _unbooked_same_month_cancellation(
-    session: Session, record: RawDouyinVerifyRecord, month: str, *, retained_verify: RawDouyinVerifyRecord | None = None,
+def _cancellation_source_matches(
+    record: RawDouyinVerifyRecord, start: datetime, end: datetime,
 ) -> bool:
-    """Certify zero for the unbooked event, preserving a proven later redemption."""
+    """Match a cancellation to the exact source event and allowed time window."""
     from apps.worker.collectors.normalizers import first, source_datetime, text as source_text
 
-    start, end = _accounting_month_bounds(month)
     if record.verify_time is None or record.cancel_time is None or not record.source_run_id:
         return False
     verify_time, cancel_time = _as_utc(record.verify_time), _as_utc(record.cancel_time)
     if not start <= verify_time <= cancel_time < end:
         return False
     raw = record.raw_payload or {}
-    if (source_text(first(raw, "verify_id", "id")) != record.verify_id
-            or source_text(first(raw, "coupon_id", "certificate_id", "code")) != record.coupon_id
-            or source_datetime(raw.get("verify_time")) != verify_time
-            or source_datetime(raw.get("cancel_time")) != cancel_time):
-        return False
-    alternate_query = select(RawDouyinVerifyRecord.verify_id).where(
-        RawDouyinVerifyRecord.coupon_id == record.coupon_id,
-        RawDouyinVerifyRecord.verify_id != record.verify_id,
-        RawDouyinVerifyRecord.verify_time < end,
+    return (
+        source_text(first(raw, "verify_id", "id")) == record.verify_id
+        and source_text(first(raw, "coupon_id", "certificate_id", "code")) == record.coupon_id
+        and source_datetime(raw.get("verify_time")) == verify_time
+        and source_datetime(raw.get("cancel_time")) == cancel_time
     )
+
+
+def _possibly_before_cutoff(verify_time: datetime | None, cancel_time: datetime | None, end: datetime) -> bool:
+    return verify_time is None or verify_time < end or (cancel_time is not None and cancel_time < end)
+
+
+def _moved_verification_impact_condition(start: datetime, end: datetime):
+    """Find prior coupon links for the month's unbooked cancellation candidates."""
+    raw = RawDouyinVerifyRecord
+    cancelled_coupons = select(raw.coupon_id).where(
+        raw.coupon_id.is_not(None), raw.verify_time >= start,
+        raw.verify_time <= raw.cancel_time, raw.cancel_time < end,
+    ).distinct()
+    old_coupon = JobImpact.old_values_json["coupon_id"].as_string()
+    new_coupon = JobImpact.new_values_json["coupon_id"].as_string()
+    return and_(
+        JobImpact.entity_type == "verify", old_coupon.in_(cancelled_coupons),
+        old_coupon.is_distinct_from(new_coupon),
+    )
+
+
+def _moved_verification_history(session: Session, coupon_id: str, start: datetime, end: datetime):
+    cache_key = (session.get_transaction(), start, end)
+    cached = session.info.get("monthly_moved_verification_history")
+    if cached is None or cached[0] != cache_key:
+        impacts_by_coupon = defaultdict(list)
+        for verify_id, snapshot in session.execute(select(JobImpact.entity_key, JobImpact.old_values_json).where(
+            _moved_verification_impact_condition(start, end),
+        )):
+            impacts_by_coupon[snapshot["coupon_id"]].append((verify_id, snapshot))
+        cached = (cache_key, impacts_by_coupon)
+        session.info["monthly_moved_verification_history"] = cached
+    return cached[1].get(coupon_id, ())
+
+
+def _has_overwritten_verification(
+    session: Session, coupon_id: str, current_events: list[RawDouyinVerifyRecord],
+    start: datetime, end: datetime,
+) -> bool:
+    from apps.worker.collectors.normalizers import source_datetime
+
+    current_times = {
+        event.verify_id: _as_utc(event.verify_time) if event.verify_time is not None else None
+        for event in current_events
+    }
+    changes = session.execute(select(JobImpact.entity_key, JobImpact.old_values_json, JobImpact.new_values_json).where(
+        JobImpact.entity_type == "verify", JobImpact.entity_key.in_(current_times),
+    ))
+    in_place = ((verify_id, snapshot) for verify_id, previous, current in changes for snapshot in (previous, current))
+    for verify_id, snapshot in chain(in_place, _moved_verification_history(session, coupon_id, start, end)):
+        if not snapshot or snapshot.get("coupon_id") != coupon_id:
+            continue
+        verify_time = source_datetime(snapshot.get("verify_time"))
+        if verify_time is not None and verify_time == current_times.get(verify_id):
+            continue
+        cancel_time = source_datetime(snapshot.get("cancel_time"))
+        if _possibly_before_cutoff(verify_time, cancel_time, end):
+            return True
+    return False
+
+
+def _unbooked_same_month_cancellation(
+    session: Session, record: RawDouyinVerifyRecord, month: str, *, retained_verify: RawDouyinVerifyRecord | None = None,
+) -> bool:
+    """Certify every unbooked cancellation, preserving a proven later redemption."""
+    start, end = _accounting_month_bounds(month)
+    if not record.coupon_id or not _cancellation_source_matches(record, start, end):
+        return False
     fee_history = select(SettlementFeeResult.fee_result_id).where(
         SettlementFeeResult.coupon_id == record.coupon_id,
     )
+    retained_id = None
+    latest_allowed_cancellation = end
     if (retained_verify is not None and retained_verify.coupon_id == record.coupon_id
             and retained_verify.verify_time is not None and retained_verify.cancel_time is None
+            and record.cancel_time is not None
             and _normalized(retained_verify.verify_status) in VALID_VERIFY_STATUSES
-            and cancel_time < _as_utc(retained_verify.verify_time) < end):
-        alternate_query = alternate_query.where(RawDouyinVerifyRecord.verify_id != retained_verify.verify_id)
+            and _as_utc(record.cancel_time) < _as_utc(retained_verify.verify_time) < end):
+        retained_id = retained_verify.verify_id
+        latest_allowed_cancellation = _as_utc(retained_verify.verify_time)
         fee_history = fee_history.where(or_(
             SettlementFeeResult.qualifying_verify_id.is_distinct_from(retained_verify.verify_id),
             SettlementFeeResult.qualifying_verify_time.is_distinct_from(retained_verify.verify_time),
@@ -7290,7 +7359,22 @@ def _unbooked_same_month_cancellation(
     fee_adjustment = select(SettlementFeeAdjustment.adjustment_id).where(
         SettlementFeeAdjustment.coupon_id == record.coupon_id,
     ).exists()
-    return not session.scalar(select(or_(alternate_query.exists(), fee_history.exists(), fee_adjustment)))
+    if session.scalar(select(or_(fee_history.exists(), fee_adjustment))):
+        return False
+    events = list(session.scalars(select(RawDouyinVerifyRecord).where(
+        RawDouyinVerifyRecord.coupon_id == record.coupon_id,
+    )))
+    ignored_ids = {record.verify_id, retained_id}
+    alternates = [
+        event for event in events if event.verify_id not in ignored_ids and _possibly_before_cutoff(
+            _as_utc(event.verify_time) if event.verify_time is not None else None,
+            _as_utc(event.cancel_time) if event.cancel_time is not None else None,
+            end,
+        )
+    ]
+    if not all(_cancellation_source_matches(event, start, latest_allowed_cancellation) for event in alternates):
+        return False
+    return not _has_overwritten_verification(session, record.coupon_id, events, start, end)
 
 
 def _record_unbooked_cancellation(

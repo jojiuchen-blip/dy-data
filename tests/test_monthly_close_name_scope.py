@@ -1,12 +1,12 @@
 """Certify only the finite store impact proven by the frozen sales-name source."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStorePoiMapping, JobRun, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    DataQualityIssue, DimStorePoiMapping, JobImpact, JobRun, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
     SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
 )
 from apps.worker import account_qualification as qualification, month_close, settlement, settlement_rebuild
@@ -109,8 +109,8 @@ def test_cancellation_of_unbooked_coupon_requires_exact_same_month_source(
     with factory.begin() as writer:
         verify = writer.get(RawDouyinVerifyRecord, "verify-middle")
         verify.verify_status = verify_status
-        verify.verify_time = datetime(2026, 10, 22, 8, tzinfo=timezone.utc)
-        verify.cancel_time = datetime(2026, 10, 22, 9, tzinfo=timezone.utc)
+        verify.verify_time = _dual_time(10, 20 if source_matches else 22)
+        verify.cancel_time = verify.verify_time + timedelta(hours=1)
         verify.source_run_id = "official-verify-history"
         verify.raw_payload = {
             "coupon_id": verify.coupon_id, "verify_id": verify.verify_id,
@@ -199,6 +199,87 @@ def test_earlier_unbooked_cancellation_preserves_fees_anchored_to_reverification
     assert issue.raw_context_json["retained_verify_id"] == retained.verify_id
     fee = db_session.scalar(select(SettlementFeeResult).where(SettlementFeeResult.coupon_id == "middle"))
     assert settlement._same_qualifying_verification(fee, retained)
+
+
+@pytest.mark.parametrize("source_defect", (
+    None, "missing_raw_cancellation", "unknown_verification_time", "verification_after_month",
+    "reused_verification_id", "previous_coupon_missing", "single_cancellation_previous_coupon_missing",
+))
+def test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(db_session, source_defect):
+    _seed(db_session)
+    qualification.freeze_month(db_session, MONTH, now=NOW)
+    order = db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "order-middle"))
+    order.owner_account_name = "Seller Still Unmatched"
+    order.raw_payload = {"owner_account_name": order.owner_account_name, "receipt_amount": 10001}
+
+    last_void_day = 1 if source_defect == "single_cancellation_previous_coupon_missing" else 8
+    for day in range(1, last_void_day + 1):
+        verify_id = f"void-{day}"
+        verify_month = 11 if day == 1 and source_defect == "verification_after_month" else 10
+        verify_time = datetime(2026, verify_month, day, 8, tzinfo=timezone.utc)
+        cancel_time = datetime(2026, 10, day, 9, tzinfo=timezone.utc)
+        undated = day == 1 and source_defect == "unknown_verification_time"
+        missing_raw_cancellation = day == 1 and source_defect == "missing_raw_cancellation"
+        upsert_verify_record(
+            db_session, verify_id, coupon_id="middle", verify_status="2",
+            verify_time=None if undated else verify_time, cancel_time=cancel_time, sku_id="sku-dual", poi_id="poi-verify",
+            source_run_id="official-verify-history",
+            raw_payload={
+                "verify_id": verify_id, "coupon_id": "middle",
+                "verify_time": None if undated else int(verify_time.timestamp()),
+                "cancel_time": None if missing_raw_cancellation else int(cancel_time.timestamp()),
+            },
+        )
+    if source_defect == "reused_verification_id":
+        db_session.add(JobImpact(
+            impact_key="reused-verify-id", entity_type="verify", entity_key="void-1",
+            old_values_json={"coupon_id": "middle", "verify_time": "2026-09-29T08:00:00+00:00",
+                             "cancel_time": "2026-10-01T07:00:00+00:00"},
+            new_values_json={"coupon_id": "middle", "verify_time": "2026-10-01T08:00:00+00:00",
+                             "cancel_time": "2026-10-01T09:00:00+00:00"},
+        ))
+    if source_defect in {"previous_coupon_missing", "single_cancellation_previous_coupon_missing"}:
+        db_session.flush()
+        original_digest = month_close._calculation_inputs_digest(db_session, MONTH, ["complete-day"], monthly=True)
+        upsert_verify_record(
+            db_session, "missing-coupon", coupon_id="middle", verify_status="2",
+            verify_time=datetime(2026, 9, 29, 8, tzinfo=timezone.utc),
+            cancel_time=datetime(2026, 10, 1, 7, tzinfo=timezone.utc),
+            source_observed_at=datetime(2026, 10, 1, 8, tzinfo=timezone.utc),
+        )
+        absent = upsert_verify_record(
+            db_session, "missing-coupon", coupon_id=None, verify_status="2",
+            source_observed_at=datetime(2026, 10, 1, 9, tzinfo=timezone.utc),
+        )
+        assert absent.coupon_id is None
+        db_session.flush()
+        assert month_close._calculation_inputs_digest(db_session, MONTH, ["complete-day"], monthly=True) != original_digest
+    db_session.flush()
+
+    assert settlement._unbooked_same_month_cancellation(
+        db_session, db_session.get(RawDouyinVerifyRecord, f"void-{last_void_day}"), MONTH,
+        retained_verify=db_session.get(RawDouyinVerifyRecord, "verify-middle"),
+    ) is (source_defect is None)
+
+    settlement.rebuild_dual_fee_results(db_session, calculation_run_id="multiple-voids",
+                                        coupon_ids=("middle",), accounting_month=MONTH)
+
+    cancellation_issues = db_session.scalars(select(DataQualityIssue).where(
+        DataQualityIssue.source_run_id == "multiple-voids",
+        DataQualityIssue.issue_type.contains("cancellation") | DataQualityIssue.issue_type.contains("cancelled"),
+    )).all()
+    if source_defect is None:
+        assert {issue.issue_type for issue in cancellation_issues} == {settlement.SAME_MONTH_UNBOOKED_CANCELLATION_ISSUE}
+        assert {issue.raw_context_json["retained_verify_id"] for issue in cancellation_issues} == {"verify-middle"}
+    else:
+        assert {issue.issue_type for issue in cancellation_issues} == {"dual_fee_cancelled_verify_event_unproven"}
+    assert db_session.scalar(select(SettlementFeeResult.fee_result_id).where(SettlementFeeResult.coupon_id == "middle")) is None
+
+
+@pytest.mark.parametrize("source_defect", (None, "previous_coupon_missing"))
+def test_postgres_repeated_cancellation_keeps_coupon_history(postgres_engine, source_defect):
+    with Session(postgres_engine, autoflush=False) as session:
+        test_multicycle_cancellation_requires_exact_evidence_for_every_old_event(session, source_defect)
 
 
 @pytest.mark.parametrize("exclusion", ("payment_before_start", "noncommission_channel"))

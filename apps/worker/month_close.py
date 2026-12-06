@@ -62,7 +62,7 @@ from apps.worker.sale_identity import (
     DAILY_ROSTER_SOURCE, TRANSFER_UID_PATHS,
     daily_roster_id, daily_roster_names, paired_order_scope, shanghai_day,
 )
-from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerprint_value
+from apps.worker.settlement import FORMAL_SETTLEMENT_START, _canonical_fingerprint_value, _moved_verification_impact_condition
 from apps.worker.settlement_rebuild import (
     SETTLEMENT_REBUILD_JOB_NAME,
     settlement_month_scope_metadata,
@@ -462,6 +462,10 @@ def _calculation_inputs_digest(
         "month": business_month,
         "days": revisions, "qualification": [version.version_id, version.content_sha256],
         "decisions": month_decision_digest(session, business_month)}, sort_keys=True).encode())
+    if monthly:
+        # Recalculate an open month when the cancellation rule changes even if
+        # the source records and the frozen billing contract are identical.
+        digest.update(b"\0unbooked_cancellation_rule_v2")
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
     if daily_rosters:
@@ -565,6 +569,8 @@ def _calculation_inputs_digest(
                 digest.update(json.dumps([prior.source_input_sha256, prior.is_complete,
                     prior.blocked_store_ids, prior.unscoped_issue_count], separators=(",", ":")).encode())
         feed(JobImpact, (JobImpact.entity_type == "verify") & in_ids(JobImpact.entity_key, verify_ids),
+            ("id", "entity_key", "old_values_json", "new_values_json"))
+        feed(JobImpact, _moved_verification_impact_condition(start, end),
             ("id", "entity_key", "old_values_json", "new_values_json"))
         feed(SettlementFeeAdjustment, (SettlementFeeAdjustment.adjustment_posting_month == business_month)
              & approved_month_correction_condition(SettlementFeeAdjustment.adjustment_id),
