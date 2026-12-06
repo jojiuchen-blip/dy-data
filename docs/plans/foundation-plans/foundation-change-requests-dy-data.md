@@ -404,3 +404,17 @@
 | 目标 foundation 文件及章节 | `docs/prd/foundation/foundation-schema-dy-data/account-qualification.md` §5、§6 |
 | 严重度 | 建议 |
 | 状态 | 待评审 |
+
+## S4-FCR-023 全国门店月榜单月分佣读数
+
+| 字段 | 内容 |
+|---|---|
+| ID | `S4-FCR-023` |
+| 来源 Task | `DYDATA-131 / T1.1、T1.2` |
+| 分类 | DRIFT |
+| 改动项 | 将月榜的月度分佣发布、接口字段、渠道、金额日期和展示独立性增补到基础接口与 Schema。 |
+| 原因 | 旧基线用累计金额和旧排序。当前月榜使用已经核验的券级基数与单月实际推广费。 |
+| 指向代码块 | `apps/api/dy_api/dashboard_publications/commission_monthly.py`、`apps/api/dy_api/routes/dashboard.py::store_commission_ranking` |
+| 目标 foundation 文件及章节 | `docs/prd/foundation/foundation-api-dy-data/settlement-reporting.md` §1、`docs/prd/foundation/foundation-schema-dy-data/settlement-reporting.md` |
+| 严重度 | 建议 |
+| 状态 | 待评审 |

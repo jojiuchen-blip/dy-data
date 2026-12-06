@@ -586,18 +586,10 @@ export interface FilterMetaData {
 
 export type FeeDirection = "PROMOTION" | "MANAGEMENT";
 export type PeriodType = "MONTHLY" | "CUMULATIVE";
-export type RankingSortBy =
-  | "SALES_AMOUNT"
-  | "VERIFIED_AMOUNT"
-  | "PROMOTION_FEE"
-  | "MANAGEMENT_FEE"
-  | "NET_SETTLEMENT_REFERENCE";
-export type SortOrder = "ASC" | "DESC";
-export type StoreFinanceRankingBasis =
-  | "SALES_AMOUNT_CUMULATIVE"
-  | "VERIFIED_AMOUNT_CUMULATIVE"
-  | "PROMOTION_FEE_MONTH"
-  | "PROMOTION_FEE_CUMULATIVE";
+export type CommissionRankingBasis =
+  | "SALES_BASE_MONTH"
+  | "VERIFIED_BASE_MONTH"
+  | "PROMOTION_FEE_MONTH";
 
 export interface SettlementMonthReadiness {
   ready?: boolean;
@@ -619,6 +611,8 @@ export interface SettlementFilterMetaData {
   verifyMonths: string[];
   statementMonths: string[];
   calculatedPromotionMonths?: string[];
+  commissionRankingMonths?: string[];
+  commissionRankingProductTypes?: string[];
   periodTypes: PeriodType[];
   feeDirections: FeeDirection[];
   formalPeriodStartMonth: string;
@@ -637,40 +631,26 @@ export interface SettlementPeriodAvailability {
   };
 }
 
-export interface SettlementStoreRankingRow {
+export interface CommissionRankingAmounts {
+  salesCommissionBaseCent: number;
+  verifiedCommissionBaseCent: number;
+  promotionMonthFeeCent: number;
+}
+
+export interface CommissionRankingRow extends CommissionRankingAmounts {
   rank: number;
   storeId: string;
   storeName: string;
-  salesOrderCount: number | null;
-  salesAmountCent: number | null;
-  verifiedOrderCount: number | null;
-  verifiedAmountCent: number | null;
-  promotionNetFeeCent: number | null;
-  managementNetFeeCent: number | null;
-  netSettlementReferenceCent: number | null;
-  salesOrderCountCumulative: number | null;
-  salesAmountCumulativeCent: number | null;
-  verifiedOrderCountCumulative: number | null;
-  verifiedAmountCumulativeCent: number | null;
-  promotionMonthFeeCent: number | null;
-  promotionCumulativeFeeCent: number | null;
-  managementMonthFeeCent?: number | null;
-  managementCumulativeFeeCent?: number | null;
-  netSettlementReferenceMonthCent?: number | null;
-  netSettlementReferenceCumulativeCent?: number | null;
 }
 
-export interface SettlementStoreRankingData {
-  periodAvailability?: SettlementPeriodAvailability;
-  periodType: PeriodType;
+export interface CommissionRankingData {
   periodKey: string;
-  rankingBasis?: StoreFinanceRankingBasis;
-  feeSource?: "CALCULATED";
-  productScope: string;
   productType: string;
-  scopeMode: "AUTHORIZED" | "GLOBAL_TOP_20_EXCEPTION";
-  totals: Omit<SettlementStoreRankingRow, "rank" | "storeId" | "storeName">;
-  list: SettlementStoreRankingRow[];
+  rankingBasis: CommissionRankingBasis;
+  dataStatus: "READY" | "PARTIAL";
+  scopeMode: "AUTHORIZED";
+  totals: CommissionRankingAmounts;
+  list: CommissionRankingRow[];
   total: number;
   page: number;
   pageSize: number;

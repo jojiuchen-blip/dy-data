@@ -1,3 +1,9 @@
+# 当前执行 DYDATA-131 全国门店月榜（2026-12-06）
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-131.md)、[任务看板](delivery-plans/task-kanban-dydata-131.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-131-T1.3-production-acceptance.md)。
+
+S4 / T1.3 进行中。按选定月发布分佣销售基数、分佣核销基数和当期推广服务费。11 月生产实数为验收样本。[DYDATA-131](https://linear.app/keith-lim/issue/DYDATA-131)
+
 # 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-06）
 
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-125.md)、[任务看板](delivery-plans/task-kanban-dydata-125.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-125-T1.2-sale-identity.md)。

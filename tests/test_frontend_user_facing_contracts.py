@@ -301,28 +301,23 @@ def test_settlement_pages_use_the_t3_1_camel_case_contract_without_silent_fallba
     ]:
         assert contract_field in types
 
-    settlement_ranking_client = client.split("export function fetchSettlementStoreRanking", 1)[1].split("export function fetchSettlementMonthly", 1)[0]
-    assert 'requestJson<SettlementStoreRankingData>("/dashboard/store-ranking"' in settlement_ranking_client
-    assert "periodType" in client and "periodKey" in client
+    commission_ranking_client = client.split("export function fetchCommissionRanking", 1)[1].split("export function downloadDouyinRanking", 1)[0]
+    assert 'requestJson<CommissionRankingData>("/dashboard/store-ranking/commission"' in commission_ranking_client
+    assert "fallbackOnError: false" in commission_ranking_client
     assert 'requestJson<OrderFeeDetailsData>("/order-fee-details"' in client
     assert 'requestDownload("/order-fee-details/export"' in client
-    assert "fallbackOnError: false" in client
-    assert "promotionMonthFeeCent" in ranking
-    assert "promotionCumulativeFeeCent" in ranking
+    for field in ("salesCommissionBaseCent", "verifiedCommissionBaseCent", "promotionMonthFeeCent"):
+        assert field in ranking
+    assert "promotionCumulativeFeeCent" not in ranking
     assert "managementNetFeeCent" not in ranking
     assert "RankingBasis" in ranking
-    assert 'sortOrder: "DESC"' in ranking
     assert "initialStatementMonth(searchParams)" in ranking
     assert "meta?.saleMonths[0]" not in ranking
     assert 'scopeMode === "AUTHORIZED" ? (row)' in ranking
-    for enum_value in [
-        "SALES_AMOUNT",
-        "VERIFIED_AMOUNT",
-        "PROMOTION_FEE",
-    ]:
-        assert enum_value in ranking
-    assert 'sortOrder?: SortOrder' in client
-    assert 'sortBy?: RankingSortBy' in client
+    for basis in ("SALES_BASE_MONTH", "VERIFIED_BASE_MONTH", "PROMOTION_FEE_MONTH"):
+        assert basis in ranking
+    assert 'includeCommissionRanking: true' in ranking
+    assert 'periodType: undefined' in ranking
     assert "statementId" in settlement
     assert "fetchStoreBillingStatements" in settlement
     assert "fetchOrderFeeDetails" in settlement
@@ -338,7 +333,7 @@ def test_settlement_pages_use_the_t3_1_camel_case_contract_without_silent_fallba
     api_errors = read_source("utils/apiErrors.ts")
     assert "请求编号" in api_errors
     assert "错误码" in api_errors
-    assert "metaResource.rawError" in ranking
+    assert "rankingResource.rawError" in ranking
     assert "metaResource.rawError" in settlement
     assert "statusLabel(row.resultStatus)" in details
     assert ".trim().toUpperCase()" in details

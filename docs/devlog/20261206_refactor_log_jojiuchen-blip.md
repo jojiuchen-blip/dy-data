@@ -12,6 +12,7 @@
 |---|------|------|------|
 | 1 | 结算生产补丁与十一月月结候选 | S4 | ✅ |
 | 2 | DYDATA-125 每日完整名册与原始渠道 | S4 | ✅ |
+| 3 | DYDATA-131 月榜独立核算与发布验证 | S4 | ✅ |
 
 **本日关键结论**：DYDATA-128 技术上线，待业务验收。DYDATA-125 发布候选已通过生产只读复测，随后核验生产月结和门店确认。
 
@@ -98,3 +99,12 @@
 - **操作**：保留完整导出及兼容昵称索引，记录变更发现日期，将原渠道纳入月结回算指纹
 - **结果**：新增名册、渠道和回退兼容回归已通过，12 月 4 日源文件本地核对 3132 行。完整 PostgreSQL 验证、生产部署和 11 月新规则回读另行记录
 - **涉及文件**：apps/worker/sale_identity.py、apps/worker/account_qualification.py、apps/worker/collectors/orders.py、apps/worker/settlement.py、apps/worker/month_close.py
+---
+
+## 补充更新 2（23:42 · 窗口 2）
+
+### 任务 3：DYDATA-131 月榜独立核算与发布验证
+- **目标**：每个账期独立展示分佣销售基数、分佣核销基数与当期推广费
+- **操作**：复用结算权威源，按有效支付月与核销账期发布月表，与同版卡片、排行、筛选和分页集成
+- **结果**：本地月结、HTTP、权限及浏览器回归通过。生产切换和 11 月实数核对继续执行
+- **涉及文件**：apps/api/dy_api/dashboard_publications/commission_monthly.py、apps/web/src/pages/StoreRankingPage.tsx、alembic/versions/20261206_0077_monthly_commission_ranking.py

@@ -526,6 +526,8 @@ def vite_clue_demo_base_url() -> Generator[str]:
 
 @pytest.fixture(scope="session")
 def live_fastapi_base_url(tmp_path_factory) -> Generator[str]:
+    from apps.api.dy_api.dashboard_publications import commission_monthly, finance
+
     port = find_free_port()
     previous_cors = os.environ.get("DY_API_CORS_ORIGINS")
     os.environ["DY_API_CORS_ORIGINS"] = "*"
@@ -550,7 +552,18 @@ def live_fastapi_base_url(tmp_path_factory) -> Generator[str]:
                 product_scope="all", product_type="all",
                 **{key: value for key, value in row.items() if key != "rank"},
             ) for row in report["list"]])
-        publish_fixture(session, "settlement")
+
+        def build_ranking(session, publication_id, cutoff):
+            stats = finance.build_settlement(session, publication_id, cutoff)
+            session.execute(commission_monthly.rows.insert().values(
+                publication_id=publication_id, month="2026-08", store_id="store_001",
+                store_name="上海浦东体验中心", product_type="basic_service", is_formal=True,
+                sales_commission_base_cent=10000, verified_commission_base_cent=10000,
+                promotion_month_fee_cent=800,
+            ))
+            return stats
+
+        publish_fixture(session, "settlement", builder=build_ranking)
 
     def data_store():
         with factory() as session:
@@ -2971,29 +2984,15 @@ def test_ranking_uses_backend_enum_contract_and_last_complete_business_month(
                 content_type="application/json",
                 body=api_payload(
                     {
-                        "periodType": "MONTHLY",
                         "periodKey": "2026-09",
-                        "productScope": "all",
                         "productType": "all",
+                        "rankingBasis": "PROMOTION_FEE_MONTH",
+                        "dataStatus": "READY",
                         "scopeMode": "AUTHORIZED",
                         "totals": {
-                            "salesOrderCount": 1,
-                            "salesAmountCent": 10000,
-                            "verifiedOrderCount": 1,
-                            "verifiedAmountCent": 10000,
-                            "promotionNetFeeCent": 800,
-                            "managementNetFeeCent": 400,
-                            "netSettlementReferenceCent": 400,
-                            "salesOrderCountCumulative": 1,
-                            "salesAmountCumulativeCent": 10000,
-                            "verifiedOrderCountCumulative": 1,
-                            "verifiedAmountCumulativeCent": 10000,
-                            "promotionMonthFeeCent": 800,
-                            "promotionCumulativeFeeCent": 800,
-                            "managementMonthFeeCent": 400,
-                            "managementCumulativeFeeCent": 400,
-                            "netSettlementReferenceMonthCent": 400,
-                            "netSettlementReferenceCumulativeCent": 400,
+                            "salesCommissionBaseCent": 0,
+                            "verifiedCommissionBaseCent": 0,
+                            "promotionMonthFeeCent": 0,
                         },
                         "list": [],
                         "total": 0,
@@ -3004,7 +3003,7 @@ def test_ranking_uses_backend_enum_contract_and_last_complete_business_month(
                 ),
             )
 
-        page.route("**/api/v1/dashboard/store-ranking?*", fulfill_ranking)
+        page.route("**/api/v1/dashboard/store-ranking/commission?*", fulfill_ranking)
         page.goto(f"{vite_real_api_base_url}/ranking", wait_until="domcontentloaded")
         page.get_by_text("当前筛选下没有门店结果。", exact=True).filter(visible=True).wait_for(timeout=10000)
 
@@ -3012,8 +3011,8 @@ def test_ranking_uses_backend_enum_contract_and_last_complete_business_month(
         request_url = ranking_urls[-1]
         assert "periodKey=2026-09" in request_url
         assert "productScope=" not in request_url
-        assert "sortBy=PROMOTION_FEE" in request_url
-        assert "sortOrder=DESC" in request_url
+        assert "sortBy=" not in request_url
+        assert "sortOrder=" not in request_url
         assert "rankingBasis=PROMOTION_FEE_MONTH" in request_url
     finally:
         context.close()

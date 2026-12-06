@@ -211,14 +211,15 @@ def test_ranking_and_store_settlement_use_page_specific_compact_metrics() -> Non
 
     metric_strip = read_source("components/layout/MetricStrip.tsx")
     assert '"metric-grid"' in metric_strip
-    for page in [ranking, settlement]:
-        assert (
-            'className="metric-grid store-summary-metrics"' in page
-            or ('<MetricStrip' in page and 'className="store-summary-metrics"' in page)
-        )
-        assert 'label="\u5f53\u671f\u63a8\u5e7f\u670d\u52a1\u8d39"' in page
-        assert 'label="\u7d2f\u8ba1\u63a8\u5e7f\u670d\u52a1\u8d39"' in page
-        assert 'label="\u7ed3\u7b97\u53c2\u8003\u51c0\u989d"' not in page
+    assert 'columns={3} className="store-summary-metrics"' in ranking
+    assert (
+        'className="metric-grid store-summary-metrics"' in settlement
+        or ('<MetricStrip' in settlement and 'className="store-summary-metrics"' in settlement)
+    )
+    assert "当期推广服务费" in ranking and "当期推广服务费" in settlement
+    assert "累计推广服务费" not in ranking
+    assert "累计推广服务费" in settlement
+    assert "结算参考净额" not in ranking and "结算参考净额" not in settlement
 
     assert 'label="\u5f53\u671f\u7ba1\u7406\u670d\u52a1\u8d39"' not in ranking
     assert 'label="\u7d2f\u8ba1\u7ba1\u7406\u670d\u52a1\u8d39"' not in ranking
@@ -227,10 +228,10 @@ def test_ranking_and_store_settlement_use_page_specific_compact_metrics() -> Non
 
     assert "rankingBasis," in ranking
     assert "comparisonResource" not in ranking
-    assert "salesAmountCumulativeCent" in ranking
-    assert "verifiedAmountCumulativeCent" in ranking
+    assert "salesCommissionBaseCent" in ranking
+    assert "verifiedCommissionBaseCent" in ranking
     assert "promotionMonthFeeCent" in ranking
-    assert "promotionCumulativeFeeCent" in ranking
+    assert "promotionCumulativeFeeCent" not in ranking
     assert 'cumulativeMetrics?.promotionNetFeeCent' in settlement
     assert 'cumulativeMetrics?.managementNetFeeCent' in settlement
     assert 'title: "管理服务费净额"' not in ranking
@@ -357,9 +358,8 @@ def test_missing_store_finance_metrics_are_not_rendered_as_real_zero_values() ->
     settlement = read_source("pages/StoreSettlementPage.tsx")
     invoice = read_source("pages/StoreInvoicePage.tsx")
 
-    assert 'const displayMetricCurrency = (value: number | null | undefined) =>' in ranking
-    assert 'const displayMetricCount = (value: number | null | undefined, unit: string) =>' in ranking
-    assert 'value={formatCurrency(salesAndVerificationTotals?.salesAmountCent ?? 0)}' not in ranking
+    assert 'value == null ? "—" : formatCurrency(value)' in ranking
+    assert 'value={displayAmount(totals?.[key])}' in ranking
 
     assert 'const displayMetricCurrency = (value: number | undefined) =>' in settlement
     assert 'value={formatCurrency(metrics?.salesAmountCent ?? 0)}' not in settlement

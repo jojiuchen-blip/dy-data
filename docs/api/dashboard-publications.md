@@ -106,6 +106,16 @@ FIN04 门店基础资料与 SAP 异议页属于实时工作队列；其编码、
 
 榜单筛选元数据使用同一参数及权限补充已有核算记录的账期和商品类型。金额、排名、分页与筛选仅使用同版已核算且有确定门店归属的费用记录。当前排行依据在所选账期不可用时，页面可在同一版本回读已核算的当期推广费，并显示实际排行依据。缺少对应数据的指标返还 `null`，`periodAvailability` 继续表示正式账期状态。正式账单、确认和开票资格继续由原账务流程决定，财务核查和下载沿用既有入口。
 
+### 全国门店月榜单月分佣口径（DYDATA-131）
+
+全国门店月榜按所选账期展示分佣销售基数、分佣核销基数和当期推广服务费。以原订单成交渠道确认直播、短视频。候选资格、款项基数、退款及撤核调整复用结算的券级依据。销售基数归有效支付月和销售门店，核销基数归原有效核销月和核销门店。推广服务费保留结算归属月及已入账调整。已锁账费用读取冻结的渠道和支付时间证据，后续原单修改不替换已锁定的依据。
+
+结算模块在后台发布按月、门店和商品类型聚合的窄表。`GET /api/v1/dashboard/store-ranking/commission` 按 `periodKey`、`productType`、`q`、`rankingBasis`、`page`、`pageSize` 和 `publication_id` 读取。`rankingBasis` 支持 `SALES_BASE_MONTH`、`VERIFIED_BASE_MONTH` 和 `PROMOTION_FEE_MONTH`。排序从高到低，同金额按门店 ID 排序。`totals` 按筛选后的全部授权门店汇总，`list` 使用同一版本与条件。
+
+`totals` 与 `list` 使用整数分字段 `salesCommissionBaseCent`、`verifiedCommissionBaseCent`、`promotionMonthFeeCent`。筛选请求可加 `includeCommissionRanking=true`，取得当前授权范围的 `commissionRankingMonths` 与 `commissionRankingProductTypes`。具有 FIN01 的财务管理员可查询已计算、已明确归属的费用。门店用户读取其授权范围内已发布金额。
+
+该月现有部分结果时返回 `dataStatus=PARTIAL`。当期来源已齐且可读时可显示真实零值。缺少可显示结果时返回 `PUBLICATION_PERIOD_NOT_READY`，指定到缺少新版月榜数据的旧版本时返回 `PUBLICATION_EXPIRED`。月榜卡片与排行同版，同月缺数按当前账期提示。正式确认和开票沿用现有账单权限与接口。
+
 ## 验证要求
 
 2026-10-26 普通商品类型筛选及发布合同版本升级见[商品类型合同](product-type-classification.md)。核销、线索按构建时目录分类；历史财务事实保留生成时类型，旧 scope 查询不产生隐藏过滤。该升级不改变独立打榜的来源指纹与范围语义。

@@ -42,7 +42,7 @@ def _exact_authority(months: Iterable[str]) -> CTE:
         "MATERIALIZED", dialect="postgresql")
 
 
-def authority(months: Iterable[str]) -> CTE:
+def authority(months: Iterable[str], *, include_origin: bool = False) -> CTE:
     """Resolve a catalog type only through an exact SKU on an authority row."""
     source = _exact_authority(months)
     result = SettlementFeeResult.__table__.alias("classification_result")
@@ -69,7 +69,21 @@ def authority(months: Iterable[str]) -> CTE:
         (or_(sku_id.is_(None), sku_id == ""), "MISSING_SKU_ID"),
         (catalog.c.sku_id.is_(None), "CATALOG_MISSING"),
         else_="CATALOG_NOT_CANONICAL")
+    origin = ()
+    if include_origin:
+        basis = SettlementStatementEntry.__table__.alias("classification_basis_entry")
+        joined = joined.outerjoin(basis, basis.c.statement_entry_id == source.c.basis_entry_id)
+        origin = (
+            source.c.frozen_entry_id, source.c.basis_entry_id,
+            result.c.fee_result_id.label("original_fee_result_id"),
+            func.coalesce(basis.c.original_business_month, entry.c.original_business_month,
+                          result.c.original_business_month).label("verification_month"),
+            func.coalesce(basis.c.sale_time_snapshot, entry.c.sale_time_snapshot).label("frozen_paid_at"),
+            func.coalesce(basis.c.sale_channel_snapshot, entry.c.sale_channel_snapshot,
+                          result.c.sale_channel_normalized).label("frozen_sale_channel"),
+        )
     return select(
+        *origin,
         *(source.c[key] for key in ("source_kind", "source_id", "month", "store_id",
             "fee_direction", "order_id", "source_amount_cent", "base_amount_cent",
             "fee_amount_cent", "source_fee_rate", "source_rule_version")),
