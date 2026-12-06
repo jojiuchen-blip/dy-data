@@ -649,6 +649,7 @@ def frozen_sale_candidate_stores(session: Session, *, version: Version, order) -
             if str(exc) not in {
                 "qualification_name_multiple_accounts", "qualification_name_account_missing",
                 "qualification_roster_name_source_conflict", "qualification_name_record_conflict",
+                "qualification_alias_sale_time_missing",
             }:
                 raise
             candidates = _frozen_name_candidates(session, version=version, order=order, allow_conflicting_names=True)
