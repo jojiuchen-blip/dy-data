@@ -12,7 +12,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import create_engine, event, func, literal, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -37,7 +37,7 @@ from apps.api.dy_api.models import (
     Base,
 )
 from apps.worker import clue_allocation
-from apps.worker import daily_task
+from apps.worker import daily_task, repositories
 from apps.worker.clue_allocation import (
     _verified_at_by_order,
     materialize_clue_master_leads,
@@ -98,6 +98,52 @@ def _clue(row_key: str, clue_id: str, order_id: str, poi_id: str) -> RawDouyinCl
 
 def _factory(session: Session) -> sessionmaker[Session]:
     return sessionmaker(bind=session.get_bind(), expire_on_commit=False, future=True)
+
+
+def test_slow_post_commit_notifications_do_not_expire_unstarted_center_work(db_session, monkeypatch):
+    for item in range(2):
+        db_session.add_all(_store(f"store-{item}", f"poi-{item}"))
+        upsert_raw_clue(
+            db_session, f"raw-{item}", clue_id=f"clue-{item}", order_id=f"order-{item}",
+            order_status="履约中", follow_poi_id=f"poi-{item}",
+            create_time_detail=_dt(1), fetched_at=_dt(3),
+            source_observed_at=_dt(3), observation_key=f"slow-callback-{item}",
+            raw_payload={"clue_id": f"clue-{item}"},
+        )
+    already_read = JobImpact(
+        impact_key="center-work-with-no-orders", entity_type="clue", entity_key="absent-clue", change_kind="update",
+        affected_closure_json={},
+    )
+    db_session.add(already_read)
+    db_session.flush()
+    db_session.add(ClueMaterializationWorkItem(
+        scope="clue_materialization", impact_id=already_read.id, entity_type="clue", entity_key="absent-clue",
+        raw_page_complete=True,
+    ))
+    db_session.commit()
+
+    clock_at = _dt(4).replace(tzinfo=None)
+    notified = []
+
+    def slow_notification(order_ids):
+        nonlocal clock_at
+        notified.extend(order_ids)
+        clock_at += timedelta(seconds=160)
+
+    monkeypatch.setattr(repositories, "_materialization_clock_expression", lambda _session: literal(clock_at))
+    monkeypatch.setattr(repositories, "_materialization_lease_expiry_expression",
+                        lambda _session, seconds: literal(clock_at + timedelta(seconds=seconds)))
+
+    result = run_incremental_clue_materialization(
+        _factory(db_session), batch_size=3, lease_token="slow-center-notification",
+        lease_seconds=300, now=_dt(4), on_center_batch=slow_notification,
+    )
+
+    assert result["work_items"] == 3
+    assert sorted(notified) == ["order-0", "order-1"]
+    assert db_session.scalar(select(func.count()).select_from(ClueMaterializationWorkItem).where(
+        ClueMaterializationWorkItem.state == "completed",
+    )) == 3
 
 
 def test_center_batch_callback_sees_committed_projection_and_failure_can_resume(tmp_path):

@@ -462,6 +462,10 @@ def _calculation_inputs_digest(
         "month": business_month,
         "days": revisions, "qualification": [version.version_id, version.content_sha256],
         "decisions": month_decision_digest(session, business_month)}, sort_keys=True).encode())
+    if monthly:
+        # Recalculate an open month when the cancellation rule changes even if
+        # the source records and the frozen billing contract are identical.
+        digest.update(b"\0unbooked_cancellation_rule_v2")
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
     if daily_rosters:
