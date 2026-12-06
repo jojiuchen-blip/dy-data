@@ -20,7 +20,8 @@ from apps.api.dy_api.access_control import effective_page_keys, required_page_ke
 from apps.api.dy_api.auth import user_store_ids
 from apps.api.dy_api.dashboard_publications.finance import _period_snapshot, monthly
 from apps.api.dy_api.dashboard_publications.period_readiness import availability
-from apps.api.dy_api.dashboard_publications.schema import heads
+from apps.api.dy_api.dashboard_publications.schema import heads, runs
+from apps.api.dy_api.dashboard_publications.sources import source_fingerprint
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     AccountQualificationObservation, ComponentHeartbeat, DataQualityIssue, DimStore, DimStorePoiMapping, JobRun, RawDouyinClue,
@@ -588,6 +589,28 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     }
 
 
+def settlement_publication_state(session) -> dict:
+    active = session.execute(select(
+        runs.c.id, runs.c.cutoff, runs.c.published_at, runs.c.source_fingerprint,
+    ).join(heads, heads.c.publication_id == runs.c.id).where(heads.c.module == "settlement")).one_or_none()
+    attempts = session.execute(select(
+        runs.c.status, runs.c.error_code, runs.c.created_at, runs.c.published_at,
+    ).where(runs.c.module == "settlement").order_by(runs.c.created_at.desc()).limit(3))
+    return {
+        "active": ({
+            "id": active.id,
+            "cutoff": active.cutoff.isoformat(),
+            "published_at": active.published_at.isoformat(),
+            "source_matches": source_fingerprint(session, "settlement", now=active.cutoff) == active.source_fingerprint,
+        } if active else None),
+        "attempts": [{
+            "status": row.status, "error_code": row.error_code,
+            "created_at": row.created_at.isoformat(),
+            "published_at": row.published_at.isoformat() if row.published_at else None,
+        } for row in attempts],
+    }
+
+
 def runtime_state(session, month: str) -> dict:
     from apps.api.dy_api.models import ClueMaterializationWorkItem, JobAttempt, JobImpactWatermark, JobStageRun
     from apps.worker.priority_scheduler import (
@@ -716,6 +739,7 @@ def runtime_state(session, month: str) -> dict:
     guard_fields = ("state", "reasons", "allow_daily", "allow_history", "duration_seconds", "recovery_condition")
     return {
         "monthly_enabled": monthly_settlement_enabled(),
+        "settlement_publication": settlement_publication_state(session),
         "active_materialization": active_materialization,
         "heavy_claim_gate": {"global_rate_limit_cooldown": heavy_sync_rate_limit_cooldown_active(session),
                              "cooldown_rows": [job_state(job) | {"retry_at": job.next_retry_at.isoformat()}
