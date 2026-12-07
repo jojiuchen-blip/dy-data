@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, partial-november-preview, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, partial-november-preview, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
         default: live
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85
     env:
-      TARGET_SHA: ${{ (inputs.receipt == 'commission-after' || inputs.receipt == 'commission-rate-audit' || inputs.receipt == 'november-five-percent-redemptions' || inputs.receipt == 'november-commission-coverage' || inputs.receipt == 'account-export-status' || inputs.receipt == 'partial-november-preview') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue' || inputs.receipt == 'roster-run-once') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
+      TARGET_SHA: ${{ (inputs.receipt == 'commission-after' || inputs.receipt == 'commission-rate-audit' || inputs.receipt == 'november-five-percent-redemptions' || inputs.receipt == 'november-commission-coverage' || inputs.receipt == 'november-residual-coupon-review' || inputs.receipt == 'account-export-status' || inputs.receipt == 'partial-november-preview') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || (inputs.receipt == 'roster-after' || inputs.receipt == 'roster-runtime' || inputs.receipt == 'roster-queue' || inputs.receipt == 'roster-run-once') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || inputs.receipt == 'roster-before' && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["offline-live", "offline-runtime", "offline-queue"]'), inputs.receipt) && '9433138164147b8057963b9fad844d6cf26d6bb6' || contains(fromJSON('["next-live", "next-runtime"]'), inputs.receipt) && '4ed04978f9621c43d52b24e5deba7cf846389eca' || contains(fromJSON('["live", "runtime", "queue-november", "run-november", "recovery-precheck", "recover-day", "residual-proof", "next-candidate", "offline-candidate"]'), inputs.receipt) && '825f90ad35391a1dbd857c126db33acfdf46108f' || 'e96aa7e9b9e506f6dbdfa5eb51c392685d32ffc0' }}
       CANDIDATE_SHA: ${{ (inputs.receipt == 'commission-after' || inputs.receipt == 'partial-november-preview') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || startsWith(inputs.receipt, 'roster-') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -137,6 +137,11 @@ jobs:
               cat scripts/ops/audit_november_low_rate_redemptions.py
             elif [[ "$RECEIPT" == november-commission-coverage ]]; then
               cat scripts/ops/audit_november_commission_coverage.py
+            elif [[ "$RECEIPT" == november-residual-coupon-review ]]; then
+              printf "verified_preview_source = __import__('base64').b64decode('"
+              base64 --wrap=0 scripts/ops/preview_verified_november_posting.py
+              printf "')\n"
+              cat scripts/ops/audit_november_residual_coupons.py
             elif [[ "$RECEIPT" == partial-november-preview ]]; then
               cat scripts/ops/preview_verified_november_posting.py
             elif [[ "$RECEIPT" == account-export-status ]]; then
