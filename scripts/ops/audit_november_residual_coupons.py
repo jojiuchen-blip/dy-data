@@ -28,6 +28,7 @@ from apps.worker.collectors.normalizers import data_items, first, source_datetim
 from apps.worker.collectors.orders import (
     ORDER_SALE_ROLE_PATHS, _coupon_rows, order_douyin_id_source, order_owner_account_source, order_sale_channel_source,
 )
+from apps.worker.missing_fee_repair import NewFeeQuote, NewFeeQuoteError
 from apps.worker.pipeline import build_douyin_client_from_env
 from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions, parse_receipt_amount_cent, resolve_coupon_receipt_cent
 from apps.worker.sale_identity import SaleIdentityError, order_seller
@@ -435,6 +436,89 @@ def audit(session):
     }
 
 
+def quote_known_suborder_receipt(session):
+    close = session.get(SettlementMonthClose, MONTH)
+    version = frozen_version(session, MONTH)
+    job = session.get(JobRun, close.source_job_id)
+    assert standalone_close_month(session, version.version_id) == MONTH
+    assert close.qualification_version_id == version.version_id
+    session.info[APPROVAL_KEY] = MONTH
+    session.info["monthly_store_evidence_version_id"] = job.metadata_json["store_evidence_version_id"]
+    issue = DataQualityIssue
+    coupon_id, = session.scalars(select(issue.coupon_id).where(
+        issue.source_run_id == close.source_job_id, issue.issue_type == "dual_fee_missing_coupon_amount",
+        issue.coupon_id.is_not(None),
+    ).distinct()).all()
+    coupon = session.scalar(select(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.coupon_id == coupon_id))
+    order = settlement._raw_order_for_coupon(session, coupon)
+    verify, uncertain = settlement._monthly_verify_for_close(session, coupon_id, MONTH)
+    assert order is not None and verify is not None and uncertain is None
+    assert settlement._business_month(verify.verify_time) == MONTH and verify.cancel_time is None
+
+    client = build_douyin_client_from_env()
+    client.timeout_seconds = 8
+    client.retry_attempts = 1
+    payload, order_api = get_upstream(lambda: client._get_json(ORDER_QUERY_URL, {
+        "account_id": client.credentials.account_id, "order_id": order.order_id,
+    }))
+    assert order_api["status"] == "success", "Exact order detail did not return"
+    fresh, = [item for item in data_items(payload, "orders", "order_list", "list")
+              if source_text(item.get("order_id")) == order.order_id]
+    fresh_coupon, = certificate_matches(fresh, coupon.coupon_id)
+    item_id = source_text(first(fresh_coupon, "order_item_id", "item_id"))
+    assert item_id and item_id == coupon.order_item_id, "Coupon and original sub-order identity did not match"
+    assert source_text(first(fresh, "sku_id", "sku.sku_id", "sku_info.sku_id")) == order.sku_id
+    order_attribution = load_order_attributions(session, (order.id,))[order.id]
+    assert order_attribution.item_share_count(item_id) == 1
+    receipts = SubOrderReceipts.from_payload(fresh)
+    assert not receipts.corrupt and item_id in receipts.unique, "There is no unique sub-order receipt"
+    amount = receipts.unique[item_id]
+    assert amount > 0 and receipts.complete_total == parse_receipt_amount_cent(fresh.get("receipt_amount"))
+    assert resolve_coupon_receipt_cent(session, order, coupon) is None
+
+    payload, ledger_api = get_upstream(lambda: client._get_json(COUPON_LEDGER_URL, {"certificate_ids": coupon.coupon_id}))
+    assert ledger_api["status"] == "success", "Platform coupon ledger did not return"
+    exact_ledger = [row for row in data_items(payload, "records", "ledger_records")
+                    if source_text(row.get("certificate_id")) == coupon.coupon_id
+                    and source_text(row.get("order_id")) == order.order_id and source_text(row.get("verify_id")) == verify.verify_id]
+    assert exact_ledger and {parse_receipt_amount_cent(first(item, "amount.pay")) for item in exact_ledger} == {amount}
+    receipt_reader = settlement._direction_source_amount
+
+    def with_suborder_evidence(session_arg, order_arg, coupon_arg, verify_arg):
+        if (order_arg.order_id == order.order_id and coupon_arg.coupon_id == coupon.coupon_id
+                and verify_arg is not None and verify_arg.verify_id == verify.verify_id
+                and verify_arg.verify_time == verify.verify_time):
+            return amount
+        return receipt_reader(session_arg, order_arg, coupon_arg, verify_arg)
+
+    quotes = {}
+    with patch.object(settlement, "_direction_source_amount", with_suborder_evidence):
+        for direction in (settlement.PROMOTION_FEE, settlement.MANAGEMENT_FEE):
+            try:
+                result = settlement._materialize_dual_fee_direction(
+                    session, order=order, coupon=coupon, direction=direction, calculation_run_id="read-only-suborder-quote",
+                    current=None, quote_only=True, accounting_month=MONTH,
+                )
+            except NewFeeQuoteError as exc:
+                quotes[direction] = {"status": "blocked", "reason": str(exc)}
+                continue
+            assert isinstance(result, NewFeeQuote)
+            store_id = result.sale_store_id if direction == settlement.PROMOTION_FEE else result.verify_store_id
+            store = session.get(DimStore, store_id)
+            bill = session.scalar(select(SettlementStatement).where(SettlementStatement.store_id == store_id,
+                SettlementStatement.statement_month == MONTH, SettlementStatement.is_current.is_(True)))
+            quotes[direction] = {
+                "status": "positive" if result.fee_amount_cent > 0 else "zero", "fee_cent": result.fee_amount_cent,
+                "fee_base_cent": result.fee_base_cent, "rate": str(result.fee_rate),
+                "responsible_store_id": store_id, "responsible_store_name": store.store_name if store else None,
+                "has_current_statement": bill is not None, "current_statement_status": bill.statement_status if bill else None,
+            }
+    return {
+        "order_tail": order.order_id[-6:], "verified_at": clock_text(verify.verify_time), "receipt_cent": amount,
+        "matching_platform_ledger_rows": len(exact_ledger), "fee_directions": quotes,
+    }
+
+
 def main():
     signal.alarm(270)
     with get_session_factory()() as session:
@@ -442,10 +526,12 @@ def main():
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         session.execute(text("SET LOCAL statement_timeout = '34s'"))
         session.execute(text("SET LOCAL lock_timeout = '2s'"))
-        output = audit(session)
+        quote_only = globals().get("quote_confirmed_receipt_only", False)
+        output = quote_known_suborder_receipt(session) if quote_only else audit(session)
         assert not (session.new or session.dirty or session.deleted)
         session.rollback()
-    print(json.dumps({"november_residual_coupon_review": output}, ensure_ascii=True, default=str))
+    key = "november_confirmed_receipt_quote" if quote_only else "november_residual_coupon_review"
+    print(json.dumps({key: output}, ensure_ascii=True, default=str))
     signal.alarm(0)
 
 
