@@ -18,7 +18,7 @@ from apps.worker.standalone_month_close import (
 )
 
 
-def preview(session, *, approved_repairs=frozenset()):
+def review_context(session, *, approved_repairs=frozenset()):
     month = APPROVED_MONTH
     close = session.get(SettlementMonthClose, month)
     if close is None or close.is_complete:
@@ -57,7 +57,13 @@ def preview(session, *, approved_repairs=frozenset()):
 
     if scope.has_unlinked_issues:
         raise ValueError("The recalculated scope contains unlinked exceptions")
+    return close, job, coupons, scope
 
+
+def preview(session, *, approved_repairs=frozenset()):
+    month = APPROVED_MONTH
+    close, job, coupons, scope = review_context(session, approved_repairs=approved_repairs)
+    metadata = job.metadata_json or {}
     # The marker only selects the existing coupon/order exclusions in the SELECT.
     # The transaction is read-only. No approval or publication entry point runs.
     preview_scope = replace(scope, verified_amounts_approval_id="read-only-preview")
