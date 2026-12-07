@@ -156,7 +156,7 @@ jobs:
                 [[ "$REPAIR_ATTESTATION" =~ ^[0-9a-f]{64}$ ]]
                 printf "repair_attestation = '%s'\n" "$REPAIR_ATTESTATION"
               fi
-              for source in audit_november_residual_coupons preview_verified_november_posting; do
+              for source in audit_november_residual_coupons preview_verified_november_posting audit_november_sku_release; do
                 printf "%s_source = __import__('base64').b64decode('" "$source"
                 base64 --wrap=0 "scripts/ops/$source.py"
                 printf "')\n"
@@ -214,6 +214,8 @@ jobs:
             echo 'Queued or reused one roster-only verification. The receipt is encrypted.'
           elif [[ "$RECEIPT" == run-november ]]; then
             echo 'Checked the standard November close execution. The receipt is encrypted.'
+          elif [[ "$RECEIPT" == november-five-case-apply ]]; then
+            echo 'Checked the committed five-case repair. The receipt is encrypted.'
           elif [[ "$RECEIPT" == recover-day ]]; then
             echo 'Checked the standard day recovery queue. The receipt is encrypted.'
           else

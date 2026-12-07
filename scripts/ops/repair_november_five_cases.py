@@ -1,26 +1,29 @@
 """Source-bound November repair for the four approved full refunds and one missed fee."""
 
-from collections import Counter, defaultdict
+from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
 import signal
+from unittest.mock import patch
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import func, select, text
 
+from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DataQualityIssue, DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrderCoupon,
-    RawDouyinRefundRecord, SettlementFeeAdjustment, SettlementFeeResult, SettlementFeeResultCurrent,
-    SettlementMonthClose, SettlementStatement, SettlementStatementEntry,
+    DataQualityIssue, DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder,
+    RawDouyinOrderCoupon, RawDouyinRefundRecord, RawDouyinVerifyRecord, SettlementFeeAdjustment,
+    SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
+    SettlementStatementEntry,
 )
 from apps.worker import settlement
 from apps.worker.account_qualification import frozen_version, qualified_sale_match
 from apps.worker.collectors import refunds
 from apps.worker.collectors.normalizers import data_items, first, source_datetime, text as source_text
 from apps.worker.pipeline import build_douyin_client_from_env
-from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions, parse_receipt_amount_cent
-from apps.worker.repositories import payload_fingerprint
+from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions
+from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY, finish_job_run, payload_fingerprint, start_job_run
 from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
 from src.dy_data.douyin_client import ORDER_QUERY_URL
 
@@ -35,8 +38,12 @@ EXPECTED_REFUND_RECEIPTS = (12800, 21190, 26700, 26800)
 
 
 def audit_namespace():
+    return load_report(audit_november_residual_coupons_source, "residual_evidence")
+
+
+def load_report(source, name):
     scope = {"__name__": "existing_residual_evidence"}
-    exec(compile(audit_november_residual_coupons_source, "<residual-evidence>", "exec"), scope)
+    exec(compile(source, f"<{name}>", "exec"), scope)
     return scope
 
 
@@ -245,15 +252,218 @@ def summary(plan):
     }
 
 
+def configure(session, *, write=False):
+    session.autoflush = False
+    if not write:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    session.execute(text("SET LOCAL statement_timeout = '28s'"))
+    session.execute(text("SET LOCAL lock_timeout = '2s'"))
+    session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '30s'"))
+
+
+def verify_plan_under_lock(session, plan):
+    close, _, job, store_evidence = bound_source_context(session)
+    assert (job.job_id, close.source_input_sha256, store_evidence) == (
+        plan["calculation"], plan["inputs"], plan["store_evidence"],
+    ), "Reviewed calculation changed"
+    targets = fetch_batch(session, job.job_id)
+    store_ids = sorted({direction["store_id"] for case in plan["cases"] for direction in case["directions"]})
+    for case in plan["cases"]:
+        coupon = session.get(RawDouyinOrderCoupon, case["raw_coupon_id"], with_for_update=True)
+        order = session.get(RawDouyinOrder, case["raw_order_id"], with_for_update=True)
+        verify = session.get(RawDouyinVerifyRecord, case["verify_id"], with_for_update=True)
+        assert coupon is not None and order is not None and verify is not None
+        assert (coupon.coupon_id, coupon.order_id, coupon.raw_order_id, order.order_id) == (
+            case["coupon_id"], case["order_id"], order.id, case["order_id"],
+        )
+        assert targets[coupon.coupon_id] == (case["reason"], verify)
+        assert verify.verify_time == case["verify_time"] and verify.cancel_time is None
+        assert financial_state(session, coupon.coupon_id, order.order_id) == case["financial_state"]
+        if case["reason"] == RECEIPT_ISSUE:
+            source = case["source"]
+            original = SubOrderReceipts.from_payload(order.raw_payload)
+            assert not original.corrupt and original.complete_total == 59800 and len(original.unique) == 2
+            assert coupon.order_item_id == source["coupon_order_item_id"]
+            assert original.unique[coupon.order_item_id] == source["cent"]
+            assert load_order_attributions(session, (order.id,))[order.id].item_share_count(coupon.order_item_id) == 1
+    for store_id in store_ids:
+        settlement._lock_settlement_slot(session, store_id, MONTH)
+    assert not current_statements(session, store_ids), "A reviewed store slot already has a current statement"
+
+
+def record_refund(session, case):
+    source = case["source"]
+    raw = session.get(RawDouyinRefundRecord, source["raw_id"], with_for_update=True)
+    assert raw is not None and (raw.order_id, raw.source_record_key) == (case["order_id"], source["id"])
+    assert raw.source_observed_at == source["source_observed_at"]
+    assert raw.normalized_refund_status == settlement.SUCCESSFUL_REFUND
+    assert payload_fingerprint(raw.raw_payload) == raw.payload_hash == source["payload_hash"]
+    assert session.scalar(select(DouyinRefundEvent.id).where(
+        DouyinRefundEvent.refund_event_id.in_((source["id"], source["child_id"])),
+    ).limit(1)) is None, "A linked normalized refund already exists"
+    refunds._upsert_refund_event(
+        session, refund_event_id=source["id"], order_id=case["order_id"], coupon_id=case["coupon_id"],
+        refund_type=2, refund_status=settlement.SUCCESSFUL_REFUND, refund_amount_cent=source["cent"],
+        occurred_at=source["occurred_at"], source_run_id=OPERATION_ID, source_observed_at=source["source_observed_at"],
+        payload_fingerprint=source["payload_hash"], observation_key=f"source:{source['payload_hash']}", raw_payload=raw.raw_payload,
+    )
+
+
+def persisted_results(session, plan, *, before_billing=False):
+    fee_model = SettlementFeeResult
+    pointer = SettlementFeeResultCurrent
+    report = []
+    for case in plan["cases"]:
+        coupon_id, order_id = case["coupon_id"], case["order_id"]
+        source = case["source"]
+        is_refund = case["reason"] == REFUND_ISSUE
+        events = list(session.scalars(select(DouyinRefundEvent).where(DouyinRefundEvent.order_id == order_id)))
+        if is_refund:
+            event, = events
+            assert (event.refund_event_id, event.coupon_id, event.refund_type, event.refund_status,
+                    event.refund_amount_cent, event.payload_fingerprint) == (
+                source["id"], coupon_id, 2, settlement.SUCCESSFUL_REFUND, source["cent"], source["payload_hash"],
+            ), "Persisted refund does not match evidence"
+            assert event.occurred_at == datetime.fromisoformat(str(source["occurred_at"]))
+        else:
+            assert not events, "Unexpected refund for the recovered receipt"
+        fees = list(session.scalars(select(fee_model).join(pointer, pointer.fee_result_id == fee_model.fee_result_id).where(
+            fee_model.coupon_id == coupon_id,
+        ).order_by(fee_model.fee_direction)))
+        adjustments = list(session.scalars(select(SettlementFeeAdjustment).where(
+            SettlementFeeAdjustment.coupon_id == coupon_id,
+        ).order_by(SettlementFeeAdjustment.fee_direction)))
+        assert len(fees) == 2 and len(adjustments) == (2 if is_refund else 0), "Unreconciled fee or adjustment count"
+        state = financial_state(session, coupon_id, order_id)
+        assert sorted(row for row in state["fees"] if row[1] != MONTH) == sorted(case["financial_state"]["fees"])
+        if before_billing:
+            assert not state["any_formal_entry"], "Formal statement entries changed during the repair"
+        directions = []
+        for fee, expected in zip(fees, case["directions"], strict=True):
+            store_id = fee.sale_store_id if fee.fee_direction == settlement.PROMOTION_FEE else fee.verify_store_id
+            assert (fee.fee_direction, store_id, fee.fee_amount_cent, fee.source_amount_cent, fee.fee_base_cent) == (
+                expected["direction"], expected["store_id"], expected["positive_cent"], source["cent"], source["cent"],
+            ), "Fee amount, basis or store diverged from evidence"
+            assert (fee.order_id, fee.original_business_month, fee.rule_version, fee.qualifying_verify_id,
+                    fee.result_status, fee.calculation_run_id) == (
+                order_id, MONTH, case["rule_version"], case["verify_id"], settlement.ACTIVE_FEE_RESULT, OPERATION_ID,
+            )
+            assert fee.fee_rate == Decimal(expected["rate"]) and fee.refunded_amount_cent == 0
+            reduction = 0
+            if is_refund:
+                adjustment = adjustments[fee.fee_direction - 1]
+                assert (adjustment.fee_direction, adjustment.original_fee_result_id, adjustment.refund_event_id,
+                        adjustment.original_business_month, adjustment.adjustment_posting_month, adjustment.adjustment_type,
+                        adjustment.adjustment_base_cent, adjustment.adjustment_fee_cent) == (
+                    fee.fee_direction, fee.fee_result_id, source["id"], MONTH, MONTH, 2,
+                    -source["cent"], -expected["positive_cent"],
+                ), "A full refund did not reverse the November fee"
+                reduction = adjustment.adjustment_fee_cent
+            directions.append({"direction": fee.fee_direction, "rate": str(fee.fee_rate),
+                               "gross_cent": fee.fee_amount_cent, "refund_cent": reduction,
+                               "net_cent": fee.fee_amount_cent + reduction})
+        report.append({"tail": order_id[-6:], "reason": case["reason"], "receipt_cent": source["cent"], "fees": directions})
+    return report
+
+
+def apply_repair(session, plan):
+    verify_plan_under_lock(session, plan)
+    digest = encoded_digest(plan)
+    assert session.get(JobRun, OPERATION_ID) is None, "An earlier repair job has no completion audit"
+    start_job_run(session, OPERATION_ID, "november_reviewed_fee_evidence", metadata_json={
+        "business_month": MONTH, "approval_reference": APPROVAL_REFERENCE, "plan_sha256": digest,
+    })
+    for case in plan["cases"]:
+        if case["reason"] == REFUND_ISSUE:
+            record_refund(session, case)
+    receipt, = [case for case in plan["cases"] if case["reason"] == RECEIPT_ISSUE]
+    original = settlement._direction_source_amount
+
+    def approved_receipt(session, order, coupon, verify):
+        if (coupon.coupon_id, order.order_id, verify.verify_id if verify is not None else None) == (
+            receipt["coupon_id"], receipt["order_id"], receipt["verify_id"],
+        ):
+            return receipt["source"]["cent"]
+        return original(session, order, coupon, verify)
+
+    with patch.object(settlement, "_direction_source_amount", approved_receipt):
+        stats = settlement.rebuild_dual_fee_results(session, calculation_run_id=OPERATION_ID,
+            coupon_ids=tuple(case["coupon_id"] for case in plan["cases"]), accounting_month=MONTH)
+    assert (stats.result_count, stats.adjustment_count, stats.blocked_count) == (10, 8, 0), (
+        f"Unexpected scoped fee calculation counts: {stats.result_count}, {stats.adjustment_count}, {stats.blocked_count}"
+    )
+    finish_job_run(session, OPERATION_ID, status="success", success_count=5)
+    case_results = persisted_results(session, plan, before_billing=True)
+    session.add(FinanceOperationAudit(
+        audit_id=OPERATION_ID, operation_type="NOVEMBER_FIVE_REVIEWED_FEE_EVIDENCE", target_type="EXACT_COUPON_BATCH",
+        target_id=MONTH, operator_id="codex-dydata-125-approved", operator_role=1,
+        before_snapshot={"approved_case_count": 5, "plan_sha256": digest},
+        after_snapshot={"plan": json.loads(json.dumps(plan, default=str)), "verified_results": case_results},
+        result_status=1, request_id=OPERATION_ID, idempotency_key_hash=encoded_digest(OPERATION_ID), request_payload_sha256=digest,
+    ))
+    session.flush()
+    session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    assert persisted_results(session, plan, before_billing=True) == case_results
+    assert not (session.new or session.dirty or session.deleted)
+
+
+def saved_plan(session):
+    audit = session.scalar(select(FinanceOperationAudit).where(FinanceOperationAudit.audit_id == OPERATION_ID))
+    if audit is None:
+        return None
+    assert audit.result_status == 1 and audit.target_id == MONTH
+    plan = audit.after_snapshot["plan"]
+    assert encoded_digest(plan) == audit.request_payload_sha256
+    assert encoded_digest(sorted(case_key(case["coupon_id"]) for case in plan["cases"])) == APPROVED_TARGETS
+    return plan
+
+
+def readback(session, plan):
+    job = session.get(JobRun, OPERATION_ID)
+    assert job is not None and job.status == "success" and job.success_count == 5 and job.failed_count == 0
+    cases = persisted_results(session, plan)
+    repaired = {(case["coupon_id"], case["order_id"], case["reason"]) for case in plan["cases"]}
+    preview = load_report(preview_verified_november_posting_source, "verified_amount_preview")["preview"]
+    confirmations = load_report(audit_november_sku_release_source, "store_confirmations")["confirmation_state"]
+    eligible = preview(session, approved_repairs=repaired)
+    page = confirmations(session, MONTH)
+    assert eligible["currently_issued"] == page["issued_stores"]
+    return {"status": "persisted", "attestation": encoded_digest(plan), "cases": cases,
+            "refunded_coupons": sum(case["reason"] == REFUND_ISSUE for case in cases),
+            "fee_results": sum(len(case["fees"]) for case in cases), "refund_adjustments": 8,
+            "eligible": eligible, "page": page}
+
+
 def main():
     signal.alarm(175)
-    assert repair_mode == "preview", "Economic mutation requires the audited write path"
-    with get_session_factory()() as session:
-        session.autoflush = False
-        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-        session.execute(text("SET LOCAL statement_timeout = '24s'"))
-        session.execute(text("SET LOCAL lock_timeout = '2s'"))
-        result = summary(make_plan(session))
+    factory = get_session_factory()
+    assert factory is not None
+    if repair_mode == "apply":
+        with factory() as session:
+            configure(session)
+            existing = saved_plan(session)
+            plan = existing or make_plan(session)
+            assert encoded_digest(plan) == repair_attestation, "Approved evidence digest changed"
+            assert not (session.new or session.dirty or session.deleted)
+        if existing is None:
+            with factory.begin() as session:
+                configure(session, write=True)
+                assert session.scalar(select(func.pg_try_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY))), "Source writer busy"
+                assert_sources_ready(session)
+                existing = saved_plan(session)
+                if existing is None:
+                    apply_repair(session, plan)
+                else:
+                    assert encoded_digest(existing) == repair_attestation
+    with factory() as session:
+        configure(session)
+        if repair_mode == "preview":
+            result = summary(make_plan(session))
+        else:
+            assert repair_mode in ("apply", "readback")
+            plan = saved_plan(session)
+            assert plan is not None, "No committed five-case repair"
+            result = readback(session, plan)
         assert not (session.new or session.dirty or session.deleted)
     print(json.dumps({"november_five_case_repair": result}, ensure_ascii=True))
     signal.alarm(0)

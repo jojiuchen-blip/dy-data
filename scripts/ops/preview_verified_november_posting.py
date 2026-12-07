@@ -4,12 +4,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import signal
+from unittest.mock import patch
 
 from sqlalchemy import func, select, text
 
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import DimStore, JobRun, SettlementMonthClose, SettlementStatement
-from apps.worker import settlement
+from apps.worker import monthly_close_scope as scope_module, settlement
 from apps.worker.monthly_close_scope import inspect_month_close_scope
 from apps.worker.standalone_month_close import (
     APPROVAL_KEY, APPROVED_MONTH, VERIFIED_AMOUNTS_APPROVAL_KEY,
@@ -17,7 +18,7 @@ from apps.worker.standalone_month_close import (
 )
 
 
-def preview(session):
+def preview(session, *, approved_repairs=frozenset()):
     month = APPROVED_MONTH
     close = session.get(SettlementMonthClose, month)
     if close is None or close.is_complete:
@@ -34,15 +35,28 @@ def preview(session):
     session.info["monthly_store_evidence_version_id"] = metadata["store_evidence_version_id"]
 
     coupons = settlement.select_coupon_ids_by_verify_business_month(session, month, monthly=True)
-    scope = inspect_month_close_scope(
-        session, month=month, calculation_run_id=job.job_id,
-        qualification_version_id=close.qualification_version_id, coupon_ids=tuple(coupons),
-    )
+    scope_inputs = dict(month=month, calculation_run_id=job.job_id,
+                        qualification_version_id=close.qualification_version_id, coupon_ids=tuple(coupons))
+    scope = inspect_month_close_scope(session, **scope_inputs)
     if (scope.unscoped_issue_count != close.unscoped_issue_count
             or scope.blocked_store_ids != frozenset(close.blocked_store_ids)):
         raise ValueError("Store impact changed since the current November receipt")
     if scope.has_unlinked_issues:
         raise ValueError("The existing verified-amount filters require source-linked exceptions")
+
+    if approved_repairs:
+        original_exclusion = scope_module._is_confirmed_exclusion
+
+        def historical_issue_is_resolved(issue):
+            return ((issue.coupon_id, issue.order_id, issue.issue_type) in approved_repairs
+                    or original_exclusion(issue))
+
+        # Ignore only stale diagnoses with a committed repair receipt in this read-only preview.
+        with patch.object(scope_module, "_is_confirmed_exclusion", historical_issue_is_resolved):
+            scope = inspect_month_close_scope(session, **scope_inputs)
+
+    if scope.has_unlinked_issues:
+        raise ValueError("The recalculated scope contains unlinked exceptions")
 
     # The marker only selects the existing coupon/order exclusions in the SELECT.
     # The transaction is read-only. No approval or publication entry point runs.
@@ -94,6 +108,7 @@ def preview(session):
         "prior_job_finished_at": old_job.finished_at.isoformat() if old_job and old_job.finished_at else None,
         "unscoped_items_held": scope.unscoped_issue_count,
         "located_stores_with_hold": len(scope.blocked_store_ids),
+        "held_coupons": len({coupon for coupon, _ in scope.held_fee_keys}),
         "eligible_new_nonzero_stores": len(candidates),
         "new_nonzero_billing_rows": sum(row_counts[store_id] for store_id in candidates),
         "direction_amounts_in_cent": {"promotion": amounts[1], "management": amounts[2]},
