@@ -1,8 +1,9 @@
 """Read-only, aggregate receipt for the August, September and November rate audit."""
 
 from collections import Counter, defaultdict
-from datetime import UTC
+from datetime import UTC, date
 from decimal import Decimal
+from hashlib import sha256
 import json
 import signal
 
@@ -14,13 +15,15 @@ from apps.api.dy_api.dashboard_publications.schema import heads, runs
 from apps.api.dy_api.dashboard_publications.sources import MODULE_CONTRACT_VERSIONS, source_fingerprint
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    RawDouyinOrder, SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
+    RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
+    SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose,
     SettlementStatement, SettlementStatementEntry, SkuFeeRule, SkuFeeRuleImportBatch, SkuFeeRuleImportRow,
 )
 from apps.worker.account_qualification import FIRST_MONTH
 from apps.worker.collectors.orders import (
     COMMISSION_SALE_CHANNELS, ORDER_SALE_CHANNEL_PATHS, first_order_sale_channel, normalize_sale_channel,
 )
+from apps.worker.receipt_amounts import load_order_attributions, resolve_coupon_receipt_cent
 from apps.worker.settlement import _commission_cent
 
 
@@ -90,6 +93,78 @@ def imported_rates(session):
     ).select_from(batch).join(row, row.batch_id == batch.batch_id).where(
         or_(row.promotion_service_fee_rate.in_(LOW_RATES), row.management_service_fee_rate.in_(LOW_RATES)),
     ).group_by(*keys).order_by(*keys))
+
+
+def trace_lower_rate_sources(session):
+    statement, entry, verify = SettlementStatement, SettlementStatementEntry, RawDouyinVerifyRecord
+    result, coupon = SettlementFeeResult, RawDouyinOrderCoupon
+    selected = select(
+        entry.statement_entry_id, entry.order_id, statement.statement_month, entry.fee_direction,
+        entry.fee_rate_snapshot, entry.base_amount_cent, entry.fee_amount_cent,
+        result.source_amount_cent, result.refunded_amount_cent, verify.paid_amount_cent,
+        verify.raw_payload["code"].as_string(), coupon.raw_payload["code"].as_string(),
+    ).select_from(statement).join(entry, entry.statement_id == statement.statement_id).outerjoin(
+        result, result.fee_result_id == entry.original_fee_result_id,
+    ).outerjoin(verify, and_(verify.coupon_id == entry.coupon_id,
+        or_(result.qualifying_verify_id.is_(None), verify.verify_id == result.qualifying_verify_id)),
+    ).outerjoin(coupon, and_(coupon.coupon_id == entry.coupon_id, coupon.order_id == entry.order_id)).where(
+        statement.is_current.is_(True), statement.statement_month.in_(AUDIT_MONTHS[:2]),
+        entry.source_type == 1, entry.fee_rate_snapshot > 0, entry.fee_rate_snapshot < Decimal("0.10"),
+    )
+    evidence = defaultdict(set)
+    for entry_id, order_id, month, direction, rate, base, fee, received, refunded, verify_amount, *codes in session.execute(selected):
+        observations = evidence[entry_id]
+        for code in set(codes):
+            if code and len(code) == 15 and code.isdigit():
+                key = sha256(f"rate-audit-20261207:{order_id}:{code}".encode()).hexdigest()
+                observations.add((key, month, direction, rate, base, fee, received, refunded, verify_amount))
+    return {
+        "entries": len(evidence),
+        "no_key": sum(not details for details in evidence.values()),
+        "ambiguous_key": sum(len({row[0] for row in details}) > 1 for details in evidence.values()),
+        "matched_candidates": sorted({detail for details in evidence.values()
+                                      if len({row[0] for row in details}) == 1 for detail in details}, key=str),
+    }
+
+
+def check_order_receipts(session):
+    fee, current, order, coupon = SettlementFeeResult, SettlementFeeResultCurrent, RawDouyinOrder, RawDouyinOrderCoupon
+    selected = select(fee, order, coupon).select_from(fee).join(
+        current, current.fee_result_id == fee.fee_result_id,
+    ).outerjoin(order, order.order_id == fee.order_id).outerjoin(coupon, and_(
+        coupon.coupon_id == fee.coupon_id, coupon.order_id == fee.order_id, coupon.raw_order_id == order.id,
+    )).where(fee.original_business_month == "2026-11", fee.result_status == 1)
+    counts = defaultdict(Counter)
+    rows = session.execute(selected).all()
+    for start in range(0, len(rows), 400):
+        batch = rows[start:start + 400]
+        attributions = load_order_attributions(session, (origin.id for _, origin, _ in batch if origin is not None))
+        for result, origin, ticket in batch:
+            summary = counts[result.fee_direction]
+            summary.update(entries=1, stored_base_cent=result.fee_base_cent,
+                           stored_source_cent=result.source_amount_cent, stored_refund_cent=result.refunded_amount_cent)
+            received = None if origin is None or ticket is None else resolve_coupon_receipt_cent(
+                session, origin, ticket, attribution=attributions[origin.id],
+            )
+            if received is None:
+                summary["unresolved_source_entries"] += 1
+            else:
+                summary.update(recomputed_source_cent=received,
+                               source_amount_mismatches=int(received != result.source_amount_cent),
+                               recomputed_base_cent=max(received - result.refunded_amount_cent, 0))
+    return counts
+
+
+def rate_rule_history(session):
+    rule = SkuFeeRule
+    return [
+        {"sku_hash": sha256(f"rate-audit-20261207:{sku}".encode()).hexdigest(), "effective_date": effective,
+         "status": status, "promotion_rate": promo, "management_rate": management}
+        for sku, effective, status, promo, management in session.execute(select(
+            rule.sku_id, rule.effective_date, rule.rule_status,
+            rule.promotion_service_fee_rate, rule.management_service_fee_rate,
+        ).where(rule.effective_date <= date(2026, 11, 30)))
+    ]
 
 
 def published_authority_rates(session, publication_id, cutoff):
@@ -200,6 +275,9 @@ def main():
             "formal_bills": formal_rates(session),
             "low_rate_imports": imported_rates(session),
             "authority": published_authority_rates(session, publication_id, cutoff),
+            "historical_lower_rate_keys": trace_lower_rate_sources(session),
+            "november_order_receipts": check_order_receipts(session),
+            "rate_rule_history": rate_rule_history(session),
         }
         session.rollback()
     print(json.dumps({"commission_rate_audit": audit}, ensure_ascii=True, default=encode))
