@@ -231,7 +231,7 @@ jobs:
           elif [[ "$RECEIPT" == november-reviewed-batch-apply ]]; then
             echo 'Checked the committed independent November batch. The receipt is encrypted.'
           elif [[ "$RECEIPT" == november-reviewed-batch-preview ]]; then
-            echo 'Checked the candidate batch in a rolled-back transaction. The receipt is encrypted.'
+            echo 'Checked the candidate batch without posting. The receipt is encrypted.'
           elif [[ "$RECEIPT" == recover-day ]]; then
             echo 'Checked the standard day recovery queue. The receipt is encrypted.'
           else

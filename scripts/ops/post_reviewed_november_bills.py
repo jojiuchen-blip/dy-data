@@ -15,7 +15,7 @@ from uuid import uuid4
 from sqlalchemy import func, select, text
 
 from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError
-from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready, writer_lock_keys
+from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinOrderCoupon,
@@ -146,22 +146,19 @@ def _fee_rows(session, coupon_id, *, original_run=None):
     return list(session.scalars(query))
 
 
-def _restore_positive_basis(session, calculation_id):
-    repair, plan = _reviewed_plan(session)
-    repair.bound_source_context(session)
-    case, = [item for item in plan["cases"] if item["reason"] == repair.RECEIPT_ISSUE]
+def _positive_source(session, repair, case, *, lock):
     reviewed = _fee_rows(session, case["coupon_id"], original_run=repair.OPERATION_ID)
     _validate_positive_basis(reviewed, case)
     current = _fee_rows(session, case["coupon_id"])
     if current:
         _validate_positive_basis(current, case)
-        return
+        return []
 
     if any(row.result_status != settlement.SUPERSEDED_FEE_RESULT for row in reviewed):
         raise BatchReviewError("the reviewed fee rows are missing their expected archived status")
-    coupon = session.get(RawDouyinOrderCoupon, case["raw_coupon_id"], with_for_update=True)
-    order = session.get(RawDouyinOrder, case["raw_order_id"], with_for_update=True)
-    verify = session.get(RawDouyinVerifyRecord, case["verify_id"], with_for_update=True)
+    coupon = session.get(RawDouyinOrderCoupon, case["raw_coupon_id"], with_for_update=lock)
+    order = session.get(RawDouyinOrder, case["raw_order_id"], with_for_update=lock)
+    verify = session.get(RawDouyinVerifyRecord, case["verify_id"], with_for_update=lock)
     if (coupon is None or order is None or verify is None or coupon.coupon_id != case["coupon_id"]
             or coupon.raw_order_id != order.id or coupon.order_id != order.order_id or order.order_id != case["order_id"]
             or verify.coupon_id != coupon.coupon_id or verify.cancel_time is not None
@@ -177,6 +174,16 @@ def _restore_positive_basis(session, calculation_id):
     facts = repair.financial_state(session, coupon.coupon_id, order.order_id)
     if facts["refund_event_ids"] or facts["any_adjustment"] or facts["any_formal_entry"]:
         raise BatchReviewError("the ¥299 order now has refund or protected billing activity")
+    return reviewed
+
+
+def _restore_positive_basis(session, calculation_id):
+    repair, plan = _reviewed_plan(session)
+    repair.bound_source_context(session)
+    case, = [item for item in plan["cases"] if item["reason"] == repair.RECEIPT_ISSUE]
+    if not _positive_source(session, repair, case, lock=True):
+        return
+    source = case["source"]
     original_receipt = settlement._direction_source_amount
 
     def reviewed_receipt(session, order, coupon, verify):
@@ -188,10 +195,10 @@ def _restore_positive_basis(session, calculation_id):
 
     with patch.object(settlement, "_direction_source_amount", reviewed_receipt):
         stats = settlement.rebuild_dual_fee_results(session, calculation_run_id=calculation_id,
-            coupon_ids=(coupon.coupon_id,), accounting_month=MONTH)
+            coupon_ids=(case["coupon_id"],), accounting_month=MONTH)
     if (stats.result_count, stats.adjustment_count, stats.blocked_count) != (2, 0, 0):
         raise BatchReviewError("the reviewed ¥299 case did not generate its exact two preserved fees")
-    _validate_positive_basis(_fee_rows(session, coupon.coupon_id), case)
+    _validate_positive_basis(_fee_rows(session, case["coupon_id"]), case)
 
 
 def _diagnostic(session):
@@ -241,12 +248,23 @@ def _source_totals(rows):
             "promotion_cent": amounts[1], "management_cent": amounts[2]}
 
 
-def _prepare(session):
+def _prepare(session, *, preview=False):
     repair, plan = _reviewed_plan(session)
     refunds = [case for case in plan["cases"] if case["reason"] == repair.REFUND_ISSUE]
     repair.persisted_results(session, {**plan, "cases": refunds})
     positive, = [case for case in plan["cases"] if case["reason"] == repair.RECEIPT_ISSUE]
-    _validate_positive_basis(_fee_rows(session, positive["coupon_id"]), positive)
+    preview_results = ()
+    if preview:
+        reviewed = _positive_source(session, repair, positive, lock=False)
+        preview_results = tuple(ReviewedSource(1,
+            settlement._stable_business_id("fee-result", row.coupon_id, str(row.fee_direction),
+                str(settlement._next_fee_result_version(session, row.coupon_id, row.fee_direction))),
+            row.sale_store_id if row.fee_direction == settlement.PROMOTION_FEE else row.verify_store_id,
+            MONTH, row.fee_direction, row.order_id, row.fee_base_cent, row.fee_amount_cent,
+            row.rule_version, _rate(row.fee_rate),
+        ) for row in reviewed)
+    else:
+        _validate_positive_basis(_fee_rows(session, positive["coupon_id"]), positive)
     corrected = {(case["coupon_id"], case["order_id"], case["reason"]) for case in plan["cases"]}
     context = _injected("preview_verified_november_posting")
     close, job, coupons, scope = context.review_context(session, approved_repairs=corrected)
@@ -260,7 +278,7 @@ def _prepare(session):
         row.is_current and row.statement_status in (2, 3, 4) and row.monthly_close_input_sha256 for row in existing
     ):
         raise BatchReviewError("the existing 144 formal statements differ from the review")
-    chosen = select_batch_sources(_authority_rows(session, reviewed_scope), existing_stores)
+    chosen = select_batch_sources(_authority_rows(session, reviewed_scope) + preview_results, existing_stores)
     totals = _source_totals(chosen)
     if totals != EXPECTED:
         raise BatchReviewError(f"the approved store count or totals changed: {totals}")
@@ -474,28 +492,6 @@ def _readback(session):
             "new_stores": batch_page, "all_november": all_page, "publication": account.settlement_publication_state(session)}
 
 
-def _preview(factory):
-    deadline = monotonic() + 160
-    while True:
-        try:
-            with factory() as session:
-                session.autoflush = False
-                session.execute(text("SET LOCAL statement_timeout = '28s'"))
-                session.execute(text("SET LOCAL lock_timeout = '2s'"))
-                for key in sorted(writer_lock_keys()):
-                    if not session.scalar(select(func.pg_try_advisory_xact_lock(key))):
-                        raise BatchWriterBusyError("settlement preview cannot acquire the source window")
-                _check_source_window(session)
-                _restore_positive_basis(session, f"{BATCH_ID}-preview")
-                _, _, body = _prepare(session)
-                session.rollback()
-                return {"attestation": _digest(body), **body}
-        except BatchWriterBusyError:
-            if monotonic() >= deadline:
-                raise
-            sleep(8)
-
-
 def _main():
     factory = get_session_factory()
     if factory is None:
@@ -508,13 +504,13 @@ def _main():
                 raise BatchReviewError("the posting request does not match the signed preview")
         if receipt is None:
             _post(factory, reviewed_batch_attestation)
-    if reviewed_batch_mode == "preview":
-        print(json.dumps({"november_reviewed_batch": _preview(factory)}, sort_keys=True, default=str))
-        return
     with factory() as session:
         _read_transaction(session)
         if reviewed_batch_mode == "diagnostic":
             result = _diagnostic(session)
+        elif reviewed_batch_mode == "preview":
+            _, _, body = _prepare(session, preview=True)
+            result = {"attestation": _digest(body), **body}
         elif reviewed_batch_mode in ("apply", "readback"):
             result = _readback(session)
         else:
