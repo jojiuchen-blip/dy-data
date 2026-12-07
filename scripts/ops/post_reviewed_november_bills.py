@@ -206,6 +206,9 @@ def _diagnostic(session):
     mend, plan = _reviewed_plan(session)
     close = session.get(SettlementMonthClose, MONTH)
     job = session.get(JobRun, close.source_job_id) if close is not None else None
+    batch_job = session.scalar(select(JobRun).where(
+        JobRun.metadata_json["reviewed_batch"].as_string() == BATCH_ID,
+    ).order_by(JobRun.started_at.desc()).limit(1))
     source = settlement._sparse_authority_source((MONTH,))
     reports = []
     for case in plan["cases"]:
@@ -230,7 +233,10 @@ def _diagnostic(session):
     return {"close": None if close is None else {"source": close.source_job_id, "updated_at": close.updated_at,
         "unscoped": close.unscoped_issue_count, "blocked": len(close.blocked_store_ids), "complete": close.is_complete,
         "job_status": job.status if job else None}, "cases": reports,
-        "existing_formal": sum(row.is_current and row.statement_status in (2, 3, 4) for row in _existing_rows(session))}
+        "existing_formal": sum(row.is_current and row.statement_status in (2, 3, 4) for row in _existing_rows(session)),
+        "batch_job": None if batch_job is None else {"job_id": batch_job.job_id, "status": batch_job.status,
+            "stage": batch_job.current_stage, "started_at": batch_job.started_at, "heartbeat_at": batch_job.heartbeat_at,
+            "progress": [batch_job.progress_current, batch_job.progress_total]}}
 
 
 def _authority_rows(session, scope):

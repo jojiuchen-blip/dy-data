@@ -8,14 +8,14 @@ name: Resume verified Tencent deployment
         options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, november-confirmed-receipt-quote, november-five-case-preview, november-five-case-apply, november-five-case-readback, partial-november-preview, november-reviewed-batch-diagnostic, november-reviewed-batch-preview, november-reviewed-batch-apply, november-reviewed-batch-readback, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
         default: live
       repair_attestation:
-        description: Exact five-case preview digest for the authorized apply
+        description: Exact preview digest for the authorized repair or billing batch
         type: string
         required: false
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate", "regional-finance"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
+  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate", "regional-finance", "november-reviewed-batch-diagnostic", "november-reviewed-batch-preview", "november-reviewed-batch-readback"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
   cancel-in-progress: false
 jobs:
   read-november-after-release:
