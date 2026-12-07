@@ -102,6 +102,10 @@ jobs:
             docker inspect --format '{{.Name}} {{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container"
           done
           docker exec dy-dashboard-worker-1 python -c 'from apps.worker import settlement; assert settlement.SKU_HAS_NO_EFFECTIVE_FEE_RULE == "sku_has_no_effective_fee_rule"'
+          if [[ "$2" == november-reviewed-batch-readback ]]; then
+            docker logs --since 12m dy-dashboard-publication-worker-1 2>&1 \
+              | python3 -c 'import json,re,sys; rows=[m.group() for line in sys.stdin if (m:=re.search(r"publication_(?:tick|timeout) module=[a-z-]+(?: (?:result|code)=[a-zA-Z_]+)?",line))]; print(json.dumps({"publication_worker_events":rows[-20:]}))'
+          fi
           REMOTE
             if [[ "$RECEIPT" == account-export-status ]]; then
               printf "%s\n" "python3 - <<'BROWSER_GATE'"
