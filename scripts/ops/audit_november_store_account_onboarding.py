@@ -22,9 +22,11 @@ from apps.api.dy_api.models import (
 from apps.api.dy_api.routes.auth import _activation_verification, _binding_account_type
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
 from apps.worker.account_qualification import (
-    AccountQualificationError, SALE_ACCOUNT_MATCH_POLICY, SALE_IDENTITY_MATCH_POLICY,
-    _frozen_roster_index, _qualified_sale_source, digest,
+    AccountQualificationError, SALE_ACCOUNT_MATCH_POLICY, SALE_IDENTITY_MATCH_POLICY, SALE_NAME_PATHS,
+    VERIFIED_ID_PATHS, _candidate_store_ids, _frozen_roster_index, _qualified_merchant_records,
+    _qualified_sale_source, digest,
 )
+from apps.worker.monthly_store_evidence import StoreEvidenceError, frozen_store_evidence
 
 
 MONTH = "2026-11"
@@ -95,7 +97,11 @@ def onboarding_route(session, store, pois, confirmation_pages, default_pages):
     return "admin_review", "certification_not_successful" if "certification_not_successful" in reasons else "+".join(sorted(reasons)), permission
 
 
-def billed_seller_type(session, result, version, identities, order):
+def seller_pois(rows):
+    return {str(row["poi_id"]).strip() for row in rows if row.get("poi_id")}
+
+
+def billed_seller_type(session, result, version, identities):
     context = result.sale_account_match_json or {}
     if version is None or not context:
         return "missing_frozen_seller_evidence"
@@ -107,30 +113,54 @@ def billed_seller_type(session, result, version, identities, order):
     identity = (context.get("account_id"), context.get("douyin_id"))
     if not all(identity):
         return "missing_frozen_seller_identity"
-    if identity not in identities:
+    roster_rows = identities.get(identity)
+    if not roster_rows:
         return "seller_missing_in_frozen_roster"
+    source_field = context.get("source_field")
+    if not ((context.get("policy") == SALE_ACCOUNT_MATCH_POLICY and source_field in SALE_NAME_PATHS)
+            or (context.get("policy") == SALE_IDENTITY_MATCH_POLICY and source_field in VERIFIED_ID_PATHS
+                and len(context.get("seller_source_sha256") or "") == 64)):
+        return "invalid_frozen_seller_source"
+    proof_pois = set(context.get("poi_ids", ()))
+    matching_rows = [row for row in roster_rows if str(row.get("poi_id") or "").strip() in (proof_pois or {""})]
+    store_context = context.get("store_evidence") or {}
+    try:
+        eligible = _qualified_merchant_records(matching_rows)
+        if seller_pois(eligible) != proof_pois:
+            return "frozen_seller_pois_not_eligible"
+        evidence = None
+        if store_context:
+            evidence = frozen_store_evidence(session, qualification_version=version, version_id=store_context.get("version_id"))
+            if evidence.as_context() != store_context:
+                return "inconsistent_frozen_store_evidence"
+        if _candidate_store_ids(session, eligible, evidence=evidence) != {result.sale_store_id}:
+            return "inconsistent_frozen_sale_store"
+    except (StoreEvidenceError, AccountQualificationError) as exc:
+        return f"frozen_seller:{exc}"
+    return "+".join(sorted({row["account_type"] for row in eligible}))
+
+
+def seller_replay_comparison(session, context, version, order):
+    if not context or version is None:
+        return ("missing_evidence",)
     if order is None:
-        return "order_missing"
+        return ("order_missing",)
     store_version = (context.get("store_evidence") or {}).get("version_id")
     if store_version:
         session.info["monthly_store_evidence_version_id"] = store_version
     try:
         rows, source_field, account_name, seller = _qualified_sale_source(session, version=version, order=order)
     except AccountQualificationError as exc:
-        return f"seller_replay:{exc}"
+        return (f"seller_replay:{exc}",)
     finally:
         session.info.pop("monthly_store_evidence_version_id", None)
-    if ({(row.get("account_id"), row.get("douyin_id")) for row in rows} != {identity}
-            or sorted({str(row["poi_id"]).strip() for row in rows if row.get("poi_id")}) != context.get("poi_ids")
-            or source_field != context.get("source_field") or account_name != context.get("account_name")):
-        return "seller_replay_mismatch"
-    if seller is not None:
-        if (context.get("policy") != SALE_IDENTITY_MATCH_POLICY
-                or digest((seller.douyin_id, seller.source_field, seller.source_ids)) != context.get("seller_source_sha256")):
-            return "seller_source_digest_mismatch"
-    elif context.get("policy") != SALE_ACCOUNT_MATCH_POLICY:
-        return "seller_source_policy_mismatch"
-    return "+".join(sorted({row["account_type"] for row in rows}))
+    seller_digest = digest((seller.douyin_id, seller.source_field, seller.source_ids)) if seller else None
+    actual = {"identity": {(row.get("account_id"), row.get("douyin_id")) for row in rows},
+        "poi_ids": sorted(seller_pois(rows)), "source_field": source_field, "account_name": account_name,
+        "policy": SALE_IDENTITY_MATCH_POLICY if seller else SALE_ACCOUNT_MATCH_POLICY,
+        "seller_source_sha256": seller_digest}
+    expected = {**context, "identity": {(context.get("account_id"), context.get("douyin_id"))}}
+    return tuple(field for field, value in actual.items() if value != expected.get(field)) or ("exact_match",)
 
 
 def trace_personal_binding_cohort(session, store_ids):
@@ -158,6 +188,7 @@ def trace_personal_binding_cohort(session, store_ids):
     coupons = set()
     seller_ids = set()
     matched_personal_rows = 0
+    replay_comparisons = Counter()
     checked = Counter()
     different_sale_store = set()
     for entry, result in entries:
@@ -176,8 +207,10 @@ def trace_personal_binding_cohort(session, store_ids):
         else:
             version_id = result.account_qualification_version_id
             roster = identities.get(version_id, {})
-            source_type = billed_seller_type(session, result, versions.get(version_id), roster, orders.get(result.order_id))
+            version = versions.get(version_id)
+            source_type = billed_seller_type(session, result, version, roster)
             context = result.sale_account_match_json or {}
+            replay_comparisons["+".join(seller_replay_comparison(session, context, version, orders.get(result.order_id)))] += 1
             seller_id = (context.get("account_id"), context.get("douyin_id"))
             if all(seller_id):
                 seller_ids.add(seller_id)
@@ -201,6 +234,7 @@ def trace_personal_binding_cohort(session, store_ids):
         coverage[fee_types or "neither"] += 1
     return {"stores": len(bills), "entries": len(entries), "entry_coverage": dict(checked),
         "distinct_billed_sellers": len(seller_ids), "entries_with_personal_row_for_seller_identity": matched_personal_rows,
+        "original_order_comparison": dict(replay_comparisons),
         "positive_coupons": len(coupons), "stores_by_net_fee_type": dict(coverage),
         "net_fee_cent": dict(net), "management_stores_with_other_selling_store": len(different_sale_store),
         "positive_entries_by_seller_type": [
