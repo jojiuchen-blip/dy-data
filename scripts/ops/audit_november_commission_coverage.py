@@ -15,13 +15,14 @@ from apps.api.dy_api.dashboard_publications.schema import heads, runs
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     DataQualityIssue, DimNonCommissionOwnerAccount, DimSkuProductRule, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord,
-    SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
-    SettlementStatementEntry, SkuFeeRule,
+    SettlementCarryforwardApplication, SettlementCarryforwardSource, SettlementFeeAdjustment,
+    SettlementFeeResult, SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement, SettlementStatementEntry, SkuFeeRule,
 )
 from apps.api.dy_api.settlement_scope import resolve_settlement_scope_rule
 from apps.worker import settlement
 from apps.worker.account_qualification import (
-    AccountQualificationError, FIRST_MONTH, SELLER_ABSENT_FROM_FROZEN_MONTH, frozen_version, qualified_sale_match,
+    AccountQualificationError, FIRST_MONTH, SELLER_ABSENT_FROM_FROZEN_MONTH,
+    _qualified_sale_source, frozen_version, qualified_sale_match,
 )
 from apps.worker.collectors.orders import COMMISSION_SALE_CHANNELS, ORDER_SALE_CHANNEL_PATHS, first_order_sale_channel, normalize_sale_channel
 from apps.worker.missing_fee_repair import NewFeeQuote, NewFeeQuoteError
@@ -211,6 +212,57 @@ def quote_absent_directions(session, order, coupon):
     return quotes, stops
 
 
+def trace_historical_coupon(session, coupon, order, verify, issues, stops):
+    original, current, adjustment = SettlementFeeResult, SettlementFeeResultCurrent, SettlementFeeAdjustment
+    entry, statement = SettlementStatementEntry, SettlementStatement
+    carry, applied = SettlementCarryforwardSource, SettlementCarryforwardApplication
+    event = RawDouyinVerifyRecord
+    coupon_id = coupon.coupon_id
+    results = []
+    for basis, is_current in session.execute(select(original, current.fee_result_id.is_not(None)).outerjoin(
+        current, current.fee_result_id == original.fee_result_id,
+    ).where(original.coupon_id == coupon_id)):
+        _, net_adjustment = settlement._effective_adjustment_totals(session, original_fee_result_id=basis.fee_result_id)
+        results.append({
+            "month": basis.original_business_month, "direction": basis.fee_direction, "current": is_current,
+            "status": basis.result_status, "fee_cent": basis.fee_amount_cent,
+            "fee_with_adjustments_cent": basis.fee_amount_cent + net_adjustment,
+            "historical_verified_day": (settlement._business_date(basis.qualifying_verify_time).isoformat()
+                                        if basis.qualifying_verify_time else None),
+            "has_proven_cancellation": settlement._has_verify_cancellation(session, basis),
+            "matches_november_event": settlement._same_qualifying_verification(basis, verify),
+        })
+    statements = session.execute(select(
+        statement.statement_month, statement.is_current, statement.statement_status, entry.source_type,
+        entry.fee_direction, entry.fee_amount_cent,
+    ).join(statement, statement.statement_id == entry.statement_id).where(entry.coupon_id == coupon_id)).all()
+    movements = session.execute(select(
+        adjustment.adjustment_posting_month, adjustment.fee_direction, adjustment.adjustment_type, adjustment.adjustment_fee_cent,
+    ).where(adjustment.coupon_id == coupon_id)).all()
+    carried = session.execute(select(
+        carry.event_month, carry.fee_direction, carry.adjustment_type, carry.adjustment_fee_cent,
+        applied.target_posting_month,
+    ).outerjoin(applied, and_(applied.carryforward_source_id == carry.carryforward_source_id, applied.is_current.is_(True)),
+    ).where(carry.coupon_id == coupon_id)).all()
+    verifications = session.execute(select(event.verify_time, event.cancel_time, event.verify_status).where(
+        event.coupon_id == coupon_id,
+    ).order_by(event.verify_time)).all()
+    refunds = settlement._resolved_refund_events(session, coupon=coupon)
+    received = settlement._direction_source_amount(session, order, coupon, verify)
+    return {
+        "order_status": settlement._dual_order_status(order), "received_cent": received,
+        "recorded_refund_cent": settlement._coupon_refunded_amount(coupon),
+        "refund_event_count": len(refunds),
+        "verified_refund_cent": settlement._verified_refund_total(refunds, received) if received is not None else None,
+        "current_issues": sorted({(issue.issue_type, str((issue.raw_context_json or {}).get("fee_direction")),
+                                  (issue.raw_context_json or {}).get("reason_code", "")) for issue in issues}, key=str),
+        "quote_stops": stops, "fee_results": results, "statements": [list(row) for row in statements],
+        "adjustments": [list(row) for row in movements], "carryforward": [list(row) for row in carried],
+        "verification_events": [[day.isoformat() if day else None, cancel.isoformat() if cancel else None, status]
+                                for day, cancel, status in verifications],
+    }
+
+
 def audit_missing(session, effective, included):
     close = session.get(SettlementMonthClose, MONTH)
     assert close is not None, "Current monthly close receipt is missing"
@@ -256,9 +308,11 @@ def audit_missing(session, effective, included):
     outcome_counts = defaultdict(Counter)
     channels_by_outcome = defaultdict(Counter)
     issue_evidence = defaultdict(Counter)
+    excluded_without_month_close_reason = Counter()
+    account_store_groups = Counter()
     quotes_cent = Counter()
     quote_proven_missing = []
-    stopped_with_history = []
+    traced_history = []
     rank_union = included[DIRECTIONS[0]] | included[DIRECTIONS[1]]
     unranked = sorted(effective.keys() - rank_union)
 
@@ -270,6 +324,8 @@ def audit_missing(session, effective, included):
                           for issue in latest if issue.raw_context_json is not None})
         issue_evidence[outcome]["with_recorded_month_close_reason"] += bool(matches)
         issue_evidence[outcome]["with_confirmed_month_close_exclusion"] += any(_is_confirmed_exclusion(issue) for issue in latest)
+        if outcome == "excluded" and not matches:
+            excluded_without_month_close_reason[reason] += 1
 
     def classify(coupon_id, source, channel):
         if source is None or source.order_pk is None:
@@ -320,6 +376,10 @@ def audit_missing(session, effective, included):
         if reason in {SELLER_ABSENT_FROM_FROZEN_MONTH, "account_not_qualified_in_frozen_month"}:
             return "excluded", reason
         if reason is not None:
+            if reason == "qualification_name_store_unmapped":
+                rows, _, _, _ = _qualified_sale_source(session, version=version, order=order)
+                key = tuple(sorted({(str(row.get("account_type")), str(row.get("douyin_id"))) for row in rows}))
+                account_store_groups[key] += 1
             return "unresolved", reason
         coupon = session.get(RawDouyinOrderCoupon, source.coupon_pk)
         quotes, stops = quote_absent_directions(session, order, coupon)
@@ -335,8 +395,10 @@ def audit_missing(session, effective, included):
         if quotes:
             return "zero_fee", "validated_calculation_zero"
         reason = stops.get(settlement.PROMOTION_FEE) or next(iter(stops.values()), "quote_unavailable")
-        if reason.startswith("quote requires no"):
-            stopped_with_history.append(coupon_id)
+        if any(stop.startswith("quote requires no") for stop in stops.values()):
+            traced_history.append(trace_historical_coupon(
+                session, coupon, order, session.get(RawDouyinVerifyRecord, verify_id), dq.get(coupon_id, ()), stops,
+            ))
         return "unresolved", reason
 
     order, coupon = RawDouyinOrder, RawDouyinOrderCoupon
@@ -362,14 +424,6 @@ def audit_missing(session, effective, included):
             record(coupon_id, outcome, reason, channel)
     assert sum(sum(counts.values()) for counts in outcome_counts.values()) == len(unranked)
 
-    prior_fee_results = Counter()
-    for batch in batches(stopped_with_history):
-        for month, direction, count in session.execute(select(
-            SettlementFeeResult.original_business_month, SettlementFeeResult.fee_direction, func.count(),
-        ).where(SettlementFeeResult.coupon_id.in_(batch)).group_by(
-            SettlementFeeResult.original_business_month, SettlementFeeResult.fee_direction,
-        )):
-            prior_fee_results[f"{month}_{direction}"] += count
     return {
         "effective_ranked": len(effective.keys() & rank_union),
         "ranked_outside_effective_cohort": len(rank_union - effective.keys()),
@@ -378,10 +432,15 @@ def audit_missing(session, effective, included):
         "reasons": dict(outcome_counts),
         "outcomes_by_channel": dict(channels_by_outcome),
         "saved_exclusion_evidence": dict(issue_evidence),
+        "excluded_without_month_close_reason": excluded_without_month_close_reason,
+        "qualified_accounts_missing_store": [
+            {"account_types": sorted({typ for typ, _handle in key}), "coupons": count}
+            for key, count in sorted(account_store_groups.items())
+        ],
         "positive_quote_count": len(quote_proven_missing),
         "positive_quotes": quote_proven_missing,
         "quote_amounts_cent": {f"{direction}_{field}": amount for (direction, field), amount in quotes_cent.items()},
-        "history_blocked_prior_fee_results": prior_fee_results,
+        "history_blocked_traces": traced_history,
         "month_close_recorded_at": close.updated_at.isoformat(),
     }
 
