@@ -16,12 +16,15 @@ from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     AccountQualificationVersion, DimStore, DimStorePoiMapping, FinanceOperationAudit,
-    RawAwemeBinding, SettlementFeeResult, SettlementStatement, SettlementStatementConfirmation,
-    SettlementStatementEntry, User, UserStoreScope,
+    RawAwemeBinding, RawDouyinOrder, SettlementFeeResult, SettlementStatement,
+    SettlementStatementConfirmation, SettlementStatementEntry, User, UserStoreScope,
 )
 from apps.api.dy_api.routes.auth import _activation_verification, _binding_account_type
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
-from apps.worker.account_qualification import ELIGIBLE_TYPES, _frozen_roster_index
+from apps.worker.account_qualification import (
+    AccountQualificationError, SALE_ACCOUNT_MATCH_POLICY, SALE_IDENTITY_MATCH_POLICY,
+    _frozen_roster_index, _qualified_sale_source, digest,
+)
 
 
 MONTH = "2026-11"
@@ -92,7 +95,7 @@ def onboarding_route(session, store, pois, confirmation_pages, default_pages):
     return "admin_review", "certification_not_successful" if "certification_not_successful" in reasons else "+".join(sorted(reasons)), permission
 
 
-def billed_seller_type(result, version, identities):
+def billed_seller_type(session, result, version, identities, order):
     context = result.sale_account_match_json or {}
     if version is None or not context:
         return "missing_frozen_seller_evidence"
@@ -104,14 +107,30 @@ def billed_seller_type(result, version, identities):
     identity = (context.get("account_id"), context.get("douyin_id"))
     if not all(identity):
         return "missing_frozen_seller_identity"
-    matched = identities.get(identity, ())
-    states = {(row["account_type"], row["binding_status"]) for row in matched}
-    if len(states) != 1:
-        return "ambiguous_frozen_seller" if states else "seller_missing_in_frozen_roster"
-    account_type, binding_status = states.pop()
-    if account_type in ELIGIBLE_TYPES and binding_status != "认证成功":
-        return "seller_certification_not_successful"
-    return account_type
+    if identity not in identities:
+        return "seller_missing_in_frozen_roster"
+    if order is None:
+        return "order_missing"
+    store_version = (context.get("store_evidence") or {}).get("version_id")
+    if store_version:
+        session.info["monthly_store_evidence_version_id"] = store_version
+    try:
+        rows, source_field, account_name, seller = _qualified_sale_source(session, version=version, order=order)
+    except AccountQualificationError as exc:
+        return f"seller_replay:{exc}"
+    finally:
+        session.info.pop("monthly_store_evidence_version_id", None)
+    if ({(row.get("account_id"), row.get("douyin_id")) for row in rows} != {identity}
+            or sorted({str(row["poi_id"]).strip() for row in rows if row.get("poi_id")}) != context.get("poi_ids")
+            or source_field != context.get("source_field") or account_name != context.get("account_name")):
+        return "seller_replay_mismatch"
+    if seller is not None:
+        if (context.get("policy") != SALE_IDENTITY_MATCH_POLICY
+                or digest((seller.douyin_id, seller.source_field, seller.source_ids)) != context.get("seller_source_sha256")):
+            return "seller_source_digest_mismatch"
+    elif context.get("policy") != SALE_ACCOUNT_MATCH_POLICY:
+        return "seller_source_policy_mismatch"
+    return "+".join(sorted({row["account_type"] for row in rows}))
 
 
 def trace_personal_binding_cohort(session, store_ids):
@@ -130,9 +149,15 @@ def trace_personal_binding_cohort(session, store_ids):
         AccountQualificationVersion.version_id.in_(sorted(version_ids)),
     ))}
     identities = {version.version_id: _frozen_roster_index(session, version)[2] for version in versions.values()}
+    order_ids = {entry.order_id for entry, _ in entries if entry.fee_amount_cent > 0}
+    orders = {order.order_id: order for order in session.scalars(select(RawDouyinOrder).where(
+        RawDouyinOrder.order_id.in_(sorted(order_ids)),
+    ))}
     amounts = Counter()
     positive = defaultdict(Counter)
     coupons = set()
+    seller_ids = set()
+    matched_personal_rows = 0
     checked = Counter()
     different_sale_store = set()
     for entry, result in entries:
@@ -150,7 +175,14 @@ def trace_personal_binding_cohort(session, store_ids):
             source_type = "fee_result_mismatch"
         else:
             version_id = result.account_qualification_version_id
-            source_type = billed_seller_type(result, versions.get(version_id), identities.get(version_id, {}))
+            roster = identities.get(version_id, {})
+            source_type = billed_seller_type(session, result, versions.get(version_id), roster, orders.get(result.order_id))
+            context = result.sale_account_match_json or {}
+            seller_id = (context.get("account_id"), context.get("douyin_id"))
+            if all(seller_id):
+                seller_ids.add(seller_id)
+            if any(row["account_type"] == "个人号" for row in roster.get(seller_id, ())):
+                matched_personal_rows += 1
             if entry.fee_direction == 2 and result.sale_store_id and result.sale_store_id != bill.store_id:
                 different_sale_store.add(bill.store_id)
         counts = positive[entry.fee_direction, entry.original_business_month, source_type]
@@ -168,6 +200,7 @@ def trace_personal_binding_cohort(session, store_ids):
         fee_types = "+".join(name for direction, name in fee_directions.items() if bill_totals[direction])
         coverage[fee_types or "neither"] += 1
     return {"stores": len(bills), "entries": len(entries), "entry_coverage": dict(checked),
+        "distinct_billed_sellers": len(seller_ids), "entries_with_personal_row_for_seller_identity": matched_personal_rows,
         "positive_coupons": len(coupons), "stores_by_net_fee_type": dict(coverage),
         "net_fee_cent": dict(net), "management_stores_with_other_selling_store": len(different_sale_store),
         "positive_entries_by_seller_type": [
