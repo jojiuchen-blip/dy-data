@@ -142,7 +142,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             after = scope_module.inspect_month_close_scope(session, **args)
     remaining = {}
     remaining_evidence = {}
-    located_stores_by_reason = {}
+    located_references_by_reason = {}
     for issue in session.scalars(select(DataQualityIssue).where(
         DataQualityIssue.source_run_id == source_close.source_job_id,
         DataQualityIssue.severity == "error",
@@ -157,7 +157,9 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                   if issue.coupon_id and direction in (1, 2) and not drift else None)
         if stores:
             reason = context.get("reason_code") or issue.issue_type
-            located_stores_by_reason.setdefault((issue.issue_type, reason), set()).update(stores)
+            references = located_references_by_reason.setdefault((issue.issue_type, reason), {})
+            for store_id in stores:
+                references.setdefault(store_id, set()).add((issue.coupon_id, direction))
         else:
             key = (issue.coupon_id, direction)
             remaining.setdefault(key, set()).add(issue.issue_type)
@@ -302,13 +304,30 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
     }
     priced_unissued = priced - issued
     priced_located_holds = priced_unissued & after.blocked_store_ids
+    store_labels = {
+        row.store_id: {"store_name": row.store_name, "store_code": row.service_store_code}
+        for row in session.execute(select(
+            DimStore.store_id, DimStore.store_name, DimStore.service_store_code,
+        ).where(DimStore.store_id.in_(priced_located_holds)))
+    }
     explained = set()
     located_hold_counts = []
-    for (issue_type, reason), store_ids in sorted(located_stores_by_reason.items()):
-        affected = store_ids & priced_located_holds
+    for (issue_type, reason), references in sorted(located_references_by_reason.items()):
+        affected = references.keys() & priced_located_holds
         if affected:
             explained.update(affected)
-            located_hold_counts.append({"issue_type": issue_type, "reason": reason, "stores": len(affected)})
+            items = set().union(*(references[store_id] for store_id in affected))
+            located_hold_counts.append({
+                "issue_type": issue_type,
+                "reason": reason,
+                "stores": len(affected),
+                "coupons": len({coupon_id for coupon_id, _ in items}),
+                "fee_directions": dict(Counter(direction for _, direction in items)),
+                "store_details": sorted(
+                    ({**store_labels[store_id], "fee_items": len(references[store_id])} for store_id in affected),
+                    key=lambda row: (row["store_code"] or "", row["store_name"]),
+                ),
+            })
 
     digest_matches = None
     digest_error = None
