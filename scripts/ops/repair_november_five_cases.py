@@ -5,11 +5,13 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 import signal
+from time import monotonic, sleep
 from unittest.mock import patch
 
 from sqlalchemy import func, select, text
 
-from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready
+from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError
+from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready, writer_lock_keys
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     DataQualityIssue, DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder,
@@ -23,7 +25,7 @@ from apps.worker.collectors import refunds
 from apps.worker.collectors.normalizers import data_items, first, source_datetime, text as source_text
 from apps.worker.pipeline import build_douyin_client_from_env
 from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions
-from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY, finish_job_run, payload_fingerprint, start_job_run
+from apps.worker.repositories import finish_job_run, payload_fingerprint, start_job_run
 from apps.worker.standalone_month_close import APPROVAL_KEY, standalone_close_month
 from src.dy_data.douyin_client import ORDER_QUERY_URL
 
@@ -35,6 +37,10 @@ OPERATION_ID = "dydata-125-november-five-evidence-v1"
 REFUND_ISSUE = "dual_fee_refund_event_evidence_missing"
 RECEIPT_ISSUE = "dual_fee_missing_coupon_amount"
 EXPECTED_REFUND_RECEIPTS = (12800, 21190, 26700, 26800)
+
+
+class ActiveWriterError(RuntimeError):
+    pass
 
 
 def audit_namespace():
@@ -434,8 +440,43 @@ def readback(session, plan):
             "eligible": eligible, "page": page}
 
 
+def apply_when_ready(factory, plan):
+    deadline = monotonic() + 210
+    while True:
+        try:
+            with factory.begin() as session:
+                configure(session, write=True)
+                for lock_key in sorted(writer_lock_keys()):
+                    if not session.scalar(select(func.pg_try_advisory_xact_lock(lock_key))):
+                        raise ActiveWriterError("Source writer claim lock is busy")
+                try:
+                    assert_sources_ready(session)
+                except PublicationError as error:
+                    if error.code != "PUBLICATION_SOURCE_BUSY":
+                        raise
+                    raise ActiveWriterError("Source job remains active") from error
+                existing = saved_plan(session)
+                if existing is None:
+                    apply_repair(session, plan)
+                else:
+                    assert encoded_digest(existing) == repair_attestation
+            return
+        except ActiveWriterError:
+            if monotonic() >= deadline:
+                with factory() as session:
+                    configure(session)
+                    jobs = session.execute(select(JobRun.job_name, JobRun.job_kind, JobRun.status,
+                        JobRun.current_stage, JobRun.started_at, JobRun.next_retry_at, JobRun.heartbeat_at,
+                    ).where(JobRun.status.in_(("running", "retry_wait"))).order_by(JobRun.started_at.desc()).limit(8)).all()
+                    print(json.dumps({"november_five_case_repair": {
+                        "status": "source_busy", "active_jobs": [dict(job._mapping) for job in jobs],
+                    }}, default=str, ensure_ascii=True))
+                raise
+            sleep(8)
+
+
 def main():
-    signal.alarm(175)
+    signal.alarm(325)
     factory = get_session_factory()
     assert factory is not None
     if repair_mode == "apply":
@@ -446,15 +487,7 @@ def main():
             assert encoded_digest(plan) == repair_attestation, "Approved evidence digest changed"
             assert not (session.new or session.dirty or session.deleted)
         if existing is None:
-            with factory.begin() as session:
-                configure(session, write=True)
-                assert session.scalar(select(func.pg_try_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY))), "Source writer busy"
-                assert_sources_ready(session)
-                existing = saved_plan(session)
-                if existing is None:
-                    apply_repair(session, plan)
-                else:
-                    assert encoded_digest(existing) == repair_attestation
+            apply_when_ready(factory, plan)
     with factory() as session:
         configure(session)
         if repair_mode == "preview":
