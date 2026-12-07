@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from hashlib import sha256
 import json
 import signal
 
@@ -14,10 +15,10 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DimStore, DimStorePoiMapping, FinanceOperationAudit, SettlementStatement,
+    DimStore, DimStorePoiMapping, FinanceOperationAudit, RawAwemeBinding, SettlementStatement,
     SettlementStatementConfirmation, User, UserStoreScope,
 )
-from apps.api.dy_api.routes.auth import _activation_verification
+from apps.api.dy_api.routes.auth import _activation_verification, _binding_account_type
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
 
 
@@ -121,10 +122,24 @@ def audit(session):
             "store_code": store.service_store_code, "province": store.standard_province,
             "city": store.standard_city, "batch": cohort, "method": method, "reason": reason,
             "confirm_permission": can_confirm})
+    unsupported_ids = {row["store_id"] for row in rows if row["reason"] == "account_type_unsupported"}
+    account_types = defaultdict(set)
+    for binding in session.scalars(select(RawAwemeBinding).where(RawAwemeBinding.account_id.in_(sorted(unsupported_ids)))):
+        if not binding.poi_id or binding.poi_id in by_store[binding.account_id]:
+            account_type = _binding_account_type(binding)
+            if not account_type:
+                raise ValueError("An unsupported account has relevant binding evidence without an account type")
+            account_types[binding.account_id].add(account_type)
+    if set(account_types) != unsupported_ids:
+        raise ValueError("The unsupported account group does not reconcile to its source bindings")
+    type_counts = Counter(tuple(sorted(types)) for types in account_types.values())
+    cohort_digest = sha256(json.dumps(sorted(unsupported_ids), separators=(",", ":")).encode()).hexdigest()
     return {"month": MONTH, "observed_at": datetime.now(UTC).isoformat(), "visible_bills": total,
         "pending_stores": len(pending), "missing_scoped_accounts": len(awaiting),
         "store_role_can_confirm_by_default": bool(pages & defaults),
-        "by_batch": {key: dict(value) for key, value in counts.items()}, "by_reason": dict(reasons), "stores": rows}
+        "by_batch": {key: dict(value) for key, value in counts.items()}, "by_reason": dict(reasons), "stores": rows,
+        "unsupported_account_type_cohort": {"store_count": len(unsupported_ids), "sha256": cohort_digest,
+            "groups": [{"type_labels": list(labels), "stores": count} for labels, count in sorted(type_counts.items())]}}
 
 
 if __name__ == "__main__":
