@@ -2,11 +2,12 @@
 
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
 import signal
+import socket
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,12 +20,13 @@ from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError
 from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinOrderCoupon,
+    ComponentHeartbeat, DimStore, DouyinRefundEvent, FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinOrderCoupon,
     RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult, SettlementFeeResultCurrent,
     SettlementMonthClose, SettlementProjectionActive, SettlementStatement, SettlementStatementBalance,
     SettlementStatementEntry,
 )
-from apps.worker import monthly_close_scope, settlement, settlement_rebuild
+from apps.ops_agent.resources import ResourceAction, ResourceDecision
+from apps.worker import monthly_close_scope, resource_monitor, settlement, settlement_rebuild
 from apps.worker.month_close import MONTHLY_CLOSE_POLICY
 from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions
 from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY, queue_job_run
@@ -209,6 +211,15 @@ def _diagnostic(session):
     batch_job = session.scalar(select(JobRun).where(
         JobRun.metadata_json["reviewed_batch"].as_string() == BATCH_ID,
     ).order_by(JobRun.started_at.desc()).limit(1))
+    active_jobs = session.execute(text("""
+        SELECT job_name, job_kind, status, current_stage, started_at, heartbeat_at, next_retry_at
+        FROM job_runs WHERE status IN ('running', 'retry_wait')
+        AND (job_kind IN ('date_sync', 'parent_sync', 'finalize', 'product_sync')
+             OR job_name IN ('collect_and_settle', 'settlement_rebuild', 'manual_backend_aweme_export',
+                             'manual_sync', 'collect_once', 'settlement_compaction', 'refund_evidence_replay'))
+        ORDER BY started_at DESC LIMIT 10
+    """)).mappings().all()
+    write_gates = _injected("audit_november_sku_release").runtime_state(session, MONTH).get("heavy_claim_gate", {})
     source = settlement._sparse_authority_source((MONTH,))
     reports = []
     for case in plan["cases"]:
@@ -234,6 +245,7 @@ def _diagnostic(session):
         "unscoped": close.unscoped_issue_count, "blocked": len(close.blocked_store_ids), "complete": close.is_complete,
         "job_status": job.status if job else None}, "cases": reports,
         "existing_formal": sum(row.is_current and row.statement_status in (2, 3, 4) for row in _existing_rows(session)),
+        "active_jobs": [dict(row) for row in active_jobs], "claim_lock_holders": write_gates.get("claim_lock_holders"),
         "batch_job": None if batch_job is None else {"job_id": batch_job.job_id, "status": batch_job.status,
             "stage": batch_job.current_stage, "started_at": batch_job.started_at, "heartbeat_at": batch_job.heartbeat_at,
             "progress": [batch_job.progress_current, batch_job.progress_total]}}
@@ -342,6 +354,29 @@ def _check_source_window(session):
         raise BatchWriterBusyError("settlement source job is active") from error
 
 
+def _scheduler_resource_decision(session):
+    # This process runs in the same worker container as the scheduler. Use its
+    # continuing pressure policy rather than starting a new policy clock.
+    if not resource_monitor.guard_enabled():
+        return resource_monitor.current_resource_decision()
+    heartbeat = ComponentHeartbeat
+    identity_prefix = f"worker-resource-monitor-{socket.gethostname()}-"
+    row = session.scalar(select(heartbeat).where(
+        heartbeat.component_type == "worker", heartbeat.component_instance_id.startswith(identity_prefix),
+    ).order_by(heartbeat.last_heartbeat_at.desc()).limit(1))
+    if row is None or row.status != "healthy":
+        raise BatchWriterBusyError("no healthy resource heartbeat from the active settlement worker")
+    now = settlement_rebuild._database_utcnow(session)
+    payload = (row.activity_json or {}).get("resource_guard") or {}
+    sampled_at = payload.get("sampled_at")
+    if (not isinstance(sampled_at, str) or payload.get("state") != "normal"
+            or payload.get("allow_daily") is not True or payload.get("allow_history") is not True
+            or now - row.last_heartbeat_at > timedelta(seconds=resource_monitor.STALE_SECONDS)
+            or now - datetime.fromisoformat(sampled_at) > timedelta(seconds=resource_monitor.STALE_SECONDS)):
+        raise BatchWriterBusyError("the live resource decision does not admit the settlement batch")
+    return ResourceDecision(ResourceAction.ALLOW, tuple(payload.get("reasons", ())))
+
+
 def _claim_batch(factory, job_id, attestation):
     deadline = monotonic() + 430
     while True:
@@ -360,6 +395,7 @@ def _claim_batch(factory, job_id, attestation):
                 if _approved_existing_batch(session) is not None:
                     return None
                 _check_source_window(session)
+                admission = _scheduler_resource_decision(session)
                 session.execute(text("SET LOCAL lock_timeout = '2s'"))
                 _restore_positive_basis(session, job_id)
                 scope, chosen, body = _prepare(session)
@@ -374,9 +410,10 @@ def _claim_batch(factory, job_id, attestation):
                     "monthly_close_outcome": {"complete": False, "blocked_store_count": 27,
                         "unscoped_issue_count": 22, "preceding_scope_unresolved": False},
                 })
-                claim = settlement_rebuild._claim_settlement_rebuild_in_session(session, job_id=job_id,
-                    claim_time=settlement_rebuild._database_utcnow(session),
-                    lease_duration=settlement_rebuild.DEFAULT_SETTLEMENT_REBUILD_LEASE)
+                with patch.object(settlement_rebuild, "current_resource_decision", lambda: admission):
+                    claim = settlement_rebuild._claim_settlement_rebuild_in_session(session, job_id=job_id,
+                        claim_time=settlement_rebuild._database_utcnow(session),
+                        lease_duration=settlement_rebuild.DEFAULT_SETTLEMENT_REBUILD_LEASE)
                 if claim is None:
                     raise BatchWriterBusyError("cannot acquire a settlement slot for the batch")
                 return claim, scope, chosen, body
