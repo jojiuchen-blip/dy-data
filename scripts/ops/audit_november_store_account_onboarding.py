@@ -15,15 +15,18 @@ from apps.api.dy_api.dashboard_publications.finance import monthly
 from apps.api.dy_api.dashboard_publications.schema import heads
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
-    DimStore, DimStorePoiMapping, FinanceOperationAudit, RawAwemeBinding, SettlementStatement,
-    SettlementStatementConfirmation, User, UserStoreScope,
+    AccountQualificationVersion, DimStore, DimStorePoiMapping, FinanceOperationAudit,
+    RawAwemeBinding, SettlementFeeResult, SettlementStatement, SettlementStatementConfirmation,
+    SettlementStatementEntry, User, UserStoreScope,
 )
 from apps.api.dy_api.routes.auth import _activation_verification, _binding_account_type
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
+from apps.worker.account_qualification import ELIGIBLE_TYPES, _frozen_roster_index
 
 
 MONTH = "2026-11"
 BATCH_ID = "dydata-125-november-verified-second-batch"
+PERSONAL_BINDING_COHORT = "3164bdd7b9edcc291ba9c4ff947eeb6ed7d79915616aaad4115eaf48839020f5"
 
 
 def pending_visible_bills(session):
@@ -89,6 +92,91 @@ def onboarding_route(session, store, pois, confirmation_pages, default_pages):
     return "admin_review", "certification_not_successful" if "certification_not_successful" in reasons else "+".join(sorted(reasons)), permission
 
 
+def billed_seller_type(result, version, identities):
+    context = result.sale_account_match_json or {}
+    if version is None or not context:
+        return "missing_frozen_seller_evidence"
+    if (version.business_month != result.original_business_month
+            or context.get("qualification_version_id") != version.version_id
+            or context.get("content_sha256") != version.content_sha256
+            or context.get("store_id") != result.sale_store_id):
+        return "inconsistent_frozen_seller_evidence"
+    identity = (context.get("account_id"), context.get("douyin_id"))
+    if not all(identity):
+        return "missing_frozen_seller_identity"
+    matched = identities.get(identity, ())
+    states = {(row["account_type"], row["binding_status"]) for row in matched}
+    if len(states) != 1:
+        return "ambiguous_frozen_seller" if states else "seller_missing_in_frozen_roster"
+    account_type, binding_status = states.pop()
+    if account_type in ELIGIBLE_TYPES and binding_status != "认证成功":
+        return "seller_certification_not_successful"
+    return account_type
+
+
+def trace_personal_binding_cohort(session, store_ids):
+    bills = {bill.statement_id: bill for bill in session.scalars(select(SettlementStatement).where(
+        SettlementStatement.statement_month == MONTH, SettlementStatement.is_current.is_(True),
+        SettlementStatement.statement_status.in_((2, 3, 4)), SettlementStatement.store_id.in_(sorted(store_ids)),
+    ))}
+    if {bill.store_id for bill in bills.values()} != store_ids or len(bills) != len(store_ids):
+        raise ValueError("The billed stores do not match the verified personal-binding cohort")
+    entries = session.execute(select(SettlementStatementEntry, SettlementFeeResult).outerjoin(
+        SettlementFeeResult, SettlementFeeResult.fee_result_id == SettlementStatementEntry.original_fee_result_id,
+    ).where(SettlementStatementEntry.statement_id.in_(sorted(bills)))).all()
+    version_ids = {result.account_qualification_version_id for _, result in entries
+                   if result is not None and result.account_qualification_version_id}
+    versions = {version.version_id: version for version in session.scalars(select(AccountQualificationVersion).where(
+        AccountQualificationVersion.version_id.in_(sorted(version_ids)),
+    ))}
+    identities = {version.version_id: _frozen_roster_index(session, version)[2] for version in versions.values()}
+    amounts = Counter()
+    positive = defaultdict(Counter)
+    coupons = set()
+    checked = Counter()
+    different_sale_store = set()
+    for entry, result in entries:
+        amounts[entry.statement_id, entry.fee_direction] += entry.fee_amount_cent
+        checked["zero_amount" if not entry.fee_amount_cent else "nonzero_amount"] += 1
+        if entry.fee_amount_cent <= 0:
+            continue
+        coupons.add(entry.coupon_id)
+        bill = bills[entry.statement_id]
+        if result is None:
+            source_type = "fee_result_missing"
+        elif ((result.coupon_id, result.order_id, result.fee_direction, result.original_business_month)
+              != (entry.coupon_id, entry.order_id, entry.fee_direction, entry.original_business_month)
+              or (result.sale_store_id if entry.fee_direction == 1 else result.verify_store_id) != bill.store_id):
+            source_type = "fee_result_mismatch"
+        else:
+            version_id = result.account_qualification_version_id
+            source_type = billed_seller_type(result, versions.get(version_id), identities.get(version_id, {}))
+            if entry.fee_direction == 2 and result.sale_store_id and result.sale_store_id != bill.store_id:
+                different_sale_store.add(bill.store_id)
+        counts = positive[entry.fee_direction, entry.original_business_month, source_type]
+        counts["entries"] += 1
+        counts["fee_cent"] += entry.fee_amount_cent
+    fee_directions = {1: "promotion", 2: "management"}
+    coverage = Counter()
+    net = Counter()
+    for bill in bills.values():
+        bill_totals = {1: bill.promotion_net_fee_cent, 2: bill.management_net_fee_cent}
+        for direction, total in bill_totals.items():
+            if amounts[bill.statement_id, direction] != total:
+                raise ValueError("A November statement total does not match its entries")
+            net[fee_directions[direction]] += total
+        fee_types = "+".join(name for direction, name in fee_directions.items() if bill_totals[direction])
+        coverage[fee_types or "neither"] += 1
+    return {"stores": len(bills), "entries": len(entries), "entry_coverage": dict(checked),
+        "positive_coupons": len(coupons), "stores_by_net_fee_type": dict(coverage),
+        "net_fee_cent": dict(net), "management_stores_with_other_selling_store": len(different_sale_store),
+        "positive_entries_by_seller_type": [
+            {"direction": fee_directions[direction], "business_month": business_month,
+             "seller_type": seller_type, **counts}
+            for (direction, business_month, seller_type), counts in sorted(positive.items())
+        ]}
+
+
 def audit(session):
     total, pending = pending_visible_bills(session)
     awaiting = pending - account_coverage(session, pending)
@@ -134,10 +222,14 @@ def audit(session):
         raise ValueError("The unsupported account group does not reconcile to its source bindings")
     type_counts = Counter(tuple(sorted(types)) for types in account_types.values())
     cohort_digest = sha256(json.dumps(sorted(unsupported_ids), separators=(",", ":")).encode()).hexdigest()
+    fee_trace = None
+    if cohort_digest == PERSONAL_BINDING_COHORT and type_counts == {("个人号",): 46}:
+        fee_trace = trace_personal_binding_cohort(session, unsupported_ids)
     return {"month": MONTH, "observed_at": datetime.now(UTC).isoformat(), "visible_bills": total,
         "pending_stores": len(pending), "missing_scoped_accounts": len(awaiting),
         "store_role_can_confirm_by_default": bool(pages & defaults),
         "by_batch": {key: dict(value) for key, value in counts.items()}, "by_reason": dict(reasons), "stores": rows,
+        "personal_store_fee_trace": fee_trace,
         "unsupported_account_type_cohort": {"store_count": len(unsupported_ids), "sha256": cohort_digest,
             "groups": [{"type_labels": list(labels), "stores": count} for labels, count in sorted(type_counts.items())]}}
 
