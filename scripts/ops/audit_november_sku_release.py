@@ -70,17 +70,20 @@ def load_candidate():
     return modules
 
 
-def confirmation_state(session, month: str) -> dict:
-    _, report = _statement_confirmation_state(session, month)
+def confirmation_state(session, month: str, *, store_ids=None) -> dict:
+    _, report = _statement_confirmation_state(session, month, store_ids=store_ids)
     return report
 
 
-def _statement_confirmation_state(session, month: str):
-    bills = list(session.scalars(select(SettlementStatement).where(
+def _statement_confirmation_state(session, month: str, *, store_ids=None):
+    bill_query = select(SettlementStatement).where(
         SettlementStatement.statement_month == month,
         SettlementStatement.is_current.is_(True),
         SettlementStatement.statement_status.in_((2, 3, 4)),
-    )))
+    )
+    if store_ids is not None:
+        bill_query = bill_query.where(SettlementStatement.store_id.in_(sorted(store_ids)))
+    bills = list(session.scalars(bill_query))
     issued = {bill.store_id for bill in bills}
     bill_ids = {bill.statement_id for bill in bills}
     statuses = Counter(bill.statement_status for bill in bills)
