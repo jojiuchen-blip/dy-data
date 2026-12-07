@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 
 from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError
 from apps.api.dy_api.dashboard_publications.sources import assert_sources_ready
@@ -26,7 +27,7 @@ from apps.api.dy_api.models import (
 from apps.worker import monthly_close_scope, settlement, settlement_rebuild
 from apps.worker.month_close import MONTHLY_CLOSE_POLICY
 from apps.worker.receipt_amounts import SubOrderReceipts, load_order_attributions
-from apps.worker.repositories import queue_job_run
+from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY, queue_job_run
 
 
 MONTH = "2026-11"
@@ -336,12 +337,20 @@ def _check_source_window(session):
 
 
 def _claim_batch(factory, job_id, attestation):
-    deadline = monotonic() + 210
+    deadline = monotonic() + 430
     while True:
         try:
-            with settlement_rebuild._settlement_rebuild_claim_transaction(factory) as session:
-                if session is None:
-                    raise BatchWriterBusyError("settlement claim is busy")
+            with factory.begin() as session:
+                # Queue behind the publisher's shared leases. Polling try-locks
+                # can repeatedly miss the short window between module builds.
+                session.execute(text("SET LOCAL lock_timeout = '45s'"))
+                try:
+                    for key in (HEAVY_SYNC_CLAIM_LOCK_KEY, settlement_rebuild.SETTLEMENT_REBUILD_CLAIM_LOCK_KEY):
+                        session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+                except OperationalError as error:
+                    if getattr(error.orig, "sqlstate", getattr(error.orig, "pgcode", None)) != "55P03":
+                        raise
+                    raise BatchWriterBusyError("waiting for a shared settlement publication lock") from error
                 if _approved_existing_batch(session) is not None:
                     return None
                 _check_source_window(session)
@@ -368,7 +377,7 @@ def _claim_batch(factory, job_id, attestation):
         except BatchWriterBusyError:
             if monotonic() >= deadline:
                 raise
-            sleep(8)
+            sleep(1)
 
 
 def _captured_row(source):
