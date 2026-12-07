@@ -142,6 +142,7 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
             after = scope_module.inspect_month_close_scope(session, **args)
     remaining = {}
     remaining_evidence = {}
+    located_stores_by_reason = {}
     for issue in session.scalars(select(DataQualityIssue).where(
         DataQualityIssue.source_run_id == source_close.source_job_id,
         DataQualityIssue.severity == "error",
@@ -154,7 +155,10 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
                  and context.get("reason_code") == "monthly_personal_exclusion_fee_history_changed")
         stores = (locate(session, issue.coupon_id, direction, month=month, verify_id=context.get("verify_id"))
                   if issue.coupon_id and direction in (1, 2) and not drift else None)
-        if not stores:
+        if stores:
+            reason = context.get("reason_code") or issue.issue_type
+            located_stores_by_reason.setdefault((issue.issue_type, reason), set()).update(stores)
+        else:
             key = (issue.coupon_id, direction)
             remaining.setdefault(key, set()).add(issue.issue_type)
             remaining_evidence[key] = context
@@ -297,6 +301,14 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         )
     }
     priced_unissued = priced - issued
+    priced_located_holds = priced_unissued & after.blocked_store_ids
+    explained = set()
+    located_hold_counts = []
+    for (issue_type, reason), store_ids in sorted(located_stores_by_reason.items()):
+        affected = store_ids & priced_located_holds
+        if affected:
+            explained.update(affected)
+            located_hold_counts.append({"issue_type": issue_type, "reason": reason, "stores": len(affected)})
 
     digest_matches = None
     digest_error = None
@@ -541,7 +553,9 @@ def audit(session, month: str, *, compare_digest: bool = True) -> dict:
         "unscoped_before": before.unscoped_issue_count,
         "unscoped_after_sku": after.unscoped_issue_count,
         "located_stores_released_by_sku": len(before.blocked_store_ids - after.blocked_store_ids),
-        "priced_unissued_stores_held_after_sku": len(priced_unissued & after.blocked_store_ids),
+        "priced_unissued_stores_held_after_sku": len(priced_located_holds),
+        "priced_unissued_located_hold_reasons": located_hold_counts,
+        "priced_unissued_located_without_direct_reason": len(priced_located_holds - explained),
         "priced_unissued_located_stores_released_by_sku": len(
             priced_unissued & (before.blocked_store_ids - after.blocked_store_ids)
         ),
