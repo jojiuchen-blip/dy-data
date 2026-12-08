@@ -12,13 +12,14 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 from sqlalchemy import func, select, text, tuple_
+from sqlalchemy.exc import OperationalError
 
 from apps.api.dy_api.db import get_session_factory
 from apps.api.dy_api.models import (
     FinanceOperationAudit, JobRun, RawDouyinOrder, RawDouyinOrderCoupon,
     RawDouyinVerifyRecord, SettlementFeeAdjustment, SettlementFeeResult,
     SettlementFeeResultCurrent, SettlementMonthClose, SettlementStatement,
-    SettlementStatementEntry, SettlementStatementVisibility,
+    SettlementStatementEntry,
 )
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
 from apps.worker import settlement
@@ -266,7 +267,6 @@ def _november_amounts(session):
     for coupon, direction, fee in session.execute(select(SettlementStatementEntry.coupon_id,
             SettlementStatementEntry.fee_direction, SettlementStatementEntry.fee_amount_cent,
         ).join(SettlementStatement, SettlementStatement.statement_id == SettlementStatementEntry.statement_id)
-        .join(SettlementStatementVisibility, SettlementStatementVisibility.statement_id == SettlementStatement.statement_id)
         .where(SettlementStatement.statement_month == MONTH, SettlementStatement.is_current.is_(True),
                SettlementStatementEntry.original_business_month == MONTH, _visible_billing_statement_condition())):
         posted[coupon, direction] += fee
@@ -351,8 +351,18 @@ def _readback(session, scope, *, compare_bills=True):
 
 def _apply_in_transaction(session, scope, *, expected_attestation=None, rehearsal=False):
     _configure(session, writing=True)
-    if not session.scalar(select(func.pg_try_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY))):
-        raise WriterBusyError("Existing settlement writer or publication is using the shared transaction fence")
+    # Queue behind shared publication holders, so repeated readers cannot
+    # continually overtake this bounded correction transaction.
+    session.execute(text("SET LOCAL lock_timeout = '38s'"))
+    session.execute(text("SET LOCAL statement_timeout = '42s'"))
+    try:
+        session.execute(select(func.pg_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY)))
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", getattr(exc.orig, "pgcode", None)) != "55P03":
+            raise
+        raise WriterBusyError("Waiting behind the existing settlement publication writer") from exc
+    session.execute(text("SET LOCAL lock_timeout = '2s'"))
+    session.execute(text("SET LOCAL statement_timeout = '20s'"))
     _request_lock(session, REQUEST_ID)
     saved = session.scalar(select(FinanceOperationAudit).where(FinanceOperationAudit.audit_id == REQUEST_ID))
     if saved is not None:
@@ -386,7 +396,7 @@ def _apply_in_transaction(session, scope, *, expected_attestation=None, rehearsa
         request_payload_sha256=attestation, before_snapshot=before,
         after_snapshot={"attestation": attestation, "correction_preview": preview["preview_sha256"],
                         "ordinary_result": ordinary.fee_result_id, "approval_reference": APPROVAL_REFERENCE,
-                        "approval_scope": scope, "exact_quote_directions": len(cases)},
+                        "approval_scope": scope, "close_evidence": sources[3], "exact_quote_directions": len(cases)},
     ))
     session.flush()
     session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
