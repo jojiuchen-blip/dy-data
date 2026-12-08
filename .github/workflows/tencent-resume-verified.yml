@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, november-confirmed-receipt-quote, november-five-case-preview, november-five-case-apply, november-five-case-readback, partial-november-preview, november-reviewed-batch-diagnostic, november-reviewed-batch-preview, november-reviewed-batch-apply, november-reviewed-batch-readback, november-store-account-onboarding, oct-nov-reference-readonly, oct-nov-coupon-receipt-evidence, november-reviewed-32-preview, november-reviewed-32-rehearsal, november-reviewed-32-apply, november-reviewed-32-readback, oct-nov-sku-rate-preview, oct-nov-sku-rate-apply, oct-nov-sku-rate-readback, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, november-confirmed-receipt-quote, november-five-case-preview, november-five-case-apply, november-five-case-readback, partial-november-preview, november-reviewed-batch-diagnostic, november-reviewed-batch-preview, november-reviewed-batch-apply, november-reviewed-batch-readback, november-store-account-onboarding, oct-nov-reference-readonly, oct-nov-coupon-receipt-evidence, november-reviewed-32-preview, november-reviewed-32-rehearsal, november-reviewed-32-apply, november-reviewed-32-readback, november-reviewed-32-ordinary, oct-nov-sku-rate-preview, oct-nov-sku-rate-apply, oct-nov-sku-rate-readback, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
         default: live
       repair_attestation:
         description: Exact preview digest for the authorized repair or billing batch
@@ -224,7 +224,21 @@ jobs:
                 [[ "$REPAIR_ATTESTATION" =~ ^[0-9a-f]{64}$ ]]
                 printf "approved_fee_attestation = '%s'\n" "$REPAIR_ATTESTATION"
               fi
-              cat scripts/ops/post_november_reviewed_fee_completion.py
+              if [[ "$RECEIPT" == november-reviewed-32-ordinary ]]; then
+                for item in completion scope writer; do
+                  case "$item" in
+                    completion) source=post_november_reviewed_fee_completion ;;
+                    scope) source=preview_verified_november_posting ;;
+                    writer) source=post_reviewed_november_bills ;;
+                  esac
+                  printf "approved_november_%s_source = __import__('base64').b64decode('" "$item"
+                  base64 --wrap=0 "scripts/ops/$source.py"
+                  printf "')\n"
+                done
+                cat scripts/ops/publish_november_reviewed_single_store.py
+              else
+                cat scripts/ops/post_november_reviewed_fee_completion.py
+              fi
             elif [[ "$RECEIPT" == oct-nov-sku-rate-* ]]; then
               [[ "$SKU_RATE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ && ${#SKU_RATE_SCOPE} -le 20000 ]]
               printf "sku_rate_scope = '%s'\n" "$SKU_RATE_SCOPE"
