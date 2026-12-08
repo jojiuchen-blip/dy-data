@@ -32,6 +32,15 @@ def _fee_by_business_id(session, fee_result_id):
     )).one()
 
 
+def _projection_scope_for_month(month, monthly_scope, reviewed_scope):
+    _require(monthly_scope == reviewed_scope and month in (MONTH, PROCESSING_MONTH),
+             "An unrelated projection month cannot be included in this publication")
+    # The correction recipient is billed in its December cycle. Its derived
+    # projection must use the ordinary authority for December, without the
+    # November-only eligibility filter or any December statement generation.
+    return reviewed_scope if month == MONTH else None
+
+
 def _existing_single_bill(session, ordinary):
     bill = SettlementStatement
     entry = SettlementStatementEntry
@@ -70,11 +79,14 @@ def _single_store_plan(session, approved, frozen):
              available[0].fee_amount_cent, available[0].base_amount_cent) ==
              ("result", ordinary.fee_result_id, 2, 1610, ordinary.fee_base_cent),
              "The new store must have exactly its one approved regular November billing source")
+    closure = settlement._sparse_expand_affected_months(session, (MONTH,))
+    _require(closure == (MONTH, PROCESSING_MONTH), "The projection depends on months outside the reviewed correction")
     body = {"request": PUBLICATION_ID, "fee_completion": receipt["attestation"],
             "original_bills": receipt["original_bills"]["fingerprint"],
             "fee_result": ordinary.fee_result_id, "month": MONTH, "store": ordinary.verify_store_id,
             "source_job": job.job_id, "certified_month": close.source_input_sha256,
             "qualification": scope.qualification_version_id, "store_evidence": scope.store_evidence_version_id,
+            "projection_months": closure,
             "held": [sorted(scope.blocked_store_ids), sorted(scope.held_fee_keys), sorted(scope.held_order_ids)]}
     return scope, ordinary, body
 
@@ -130,6 +142,11 @@ def _publish_single_store(factory, approved, frozen, support):
     if claim is None:
         return {"status": "already_issued", "bill": body}
     selected = settlement_rebuild._collect_publication_sources
+    write_monthly = settlement._sparse_write_monthly_partition
+
+    def build_monthly_partition(*args, month, monthly_scope=None, **kwargs):
+        partition_scope = _projection_scope_for_month(month, monthly_scope, scope)
+        return write_monthly(*args, month=month, monthly_scope=partition_scope, **kwargs)
 
     def capture(session, plan, slots, monthly_scope):
         _require(plan.job_id == job_id and plan.affected_months == (MONTH,) and not slots and monthly_scope == scope,
@@ -160,6 +177,7 @@ def _publish_single_store(factory, approved, frozen, support):
 
     try:
         with (patch.object(settlement_rebuild, "_collect_publication_sources", capture),
+              patch.object(settlement, "_sparse_write_monthly_partition", build_monthly_partition),
               patch.object(monthly_close_scope, "record_month_close", record),
               settlement_rebuild._settlement_rebuild_heartbeat_watchdog(factory, job_id=job_id, claim_id=claim,
                   lease_duration=settlement_rebuild.DEFAULT_SETTLEMENT_REBUILD_LEASE,
@@ -191,7 +209,8 @@ def _load_existing(name, source):
 if __name__ == "__main__":
     signal.alarm(560)
     reviewed = _load_existing("reviewed_november_fee_completion", approved_november_completion_source)
-    for name in ("MONTH", "APPROVER", "_require", "_readback", "_configure", "_approved_scope", "WriterBusyError"):
+    for name in ("MONTH", "PROCESSING_MONTH", "APPROVER", "_require", "_readback", "_configure",
+                 "_approved_scope", "WriterBusyError"):
         globals()[name] = getattr(reviewed, name)
     frozen = _load_existing("verified_november_source_scope", approved_november_scope_source)
     support = _load_existing("verified_november_publication_support", approved_november_writer_source)
