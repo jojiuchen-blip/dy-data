@@ -18,8 +18,9 @@ from apps.api.dy_api.models import (
     SettlementMonthClose, SettlementStatement, SettlementStatementEntry, SkuFeeRule,
 )
 from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
-from apps.worker.collectors.normalizers import get_path
+from apps.worker.collectors.normalizers import first, get_path
 from apps.worker.collectors.orders import ORDER_SALE_CHANNEL_PATHS, first_order_sale_channel, normalize_sale_channel
+from apps.worker.receipt_amounts import parse_receipt_amount_cent, SubOrderReceipts
 
 
 MONTHS = ("2026-10", "2026-11")
@@ -38,6 +39,16 @@ def clock(value):
 def codes(payload):
     return sorted({key(value) for path in CODE_PATHS if (value := get_path(payload or {}, path))
                    and len(str(value)) == 15 and str(value).isdigit()})
+
+
+def order_amount_source(row):
+    payload = row.raw_payload or {}
+    suborders = SubOrderReceipts.from_payload(payload)
+    return {"order_receipt": parse_receipt_amount_cent(payload.get("receipt_amount")),
+        "suborder_receipt": suborders.complete_total, "paid": row.paid_amount_cent,
+        "units": parse_receipt_amount_cent(payload.get("count")),
+        "source_product": str(first(payload, "product_id", "sku.product_id", "sku_info.product_id",
+            "spu_id", "sku.spu_id", "sku_info.spu_id") or "") or None}
 
 
 def statements(session, publication):
@@ -91,6 +102,7 @@ def audit(session, target_hashes):
     raw_orders = [{"order": key(row.order_id), "pay_at": clock(row.pay_time), "sku": row.sku_id,
         "status": row.order_status_normalized, "sale_role": row.sale_role, "sale_name": key(row.owner_account_name),
         "has_platform_seller_id": bool(row.owner_douyin_uid or row.owner_account_id),
+        **order_amount_source(row),
         "channel": normalize_sale_channel(first_order_sale_channel([
             *(get_path(row.raw_payload or {}, path) for path in ORDER_SALE_CHANNEL_PATHS),
             row.sale_channel_raw, row.sale_channel,
@@ -102,11 +114,13 @@ def audit(session, target_hashes):
     coupon_ids = {row.coupon_id for row in coupons}
     raw_coupons = [{"coupon": key(row.coupon_id), "order": key(row.order_id), "status": row.coupon_status_normalized,
         "refund": row.coupon_refunded_amount_cent, "refund_at": clock(row.latest_refund_at or row.coupon_refund_time),
+        "receipt": parse_receipt_amount_cent((row.raw_payload or {}).get("receipt_amount")), "paid": row.coupon_paid_amount_cent,
         "codes": codes(row.raw_payload),
     } for row in coupons]
     verifies = list(session.scalars(select(verify).where(verify.coupon_id.in_(coupon_ids))))
     raw_verifies = [{"verify_id": key(row.verify_id), "coupon": key(row.coupon_id), "at": clock(row.verify_time),
         "poi": row.poi_id, "status": row.verify_status, "cancel_at": clock(row.cancel_time), "sku": row.sku_id,
+        "paid": row.paid_amount_cent,
         "codes": codes(row.raw_payload),
     } for row in verifies]
 
@@ -121,15 +135,17 @@ def audit(session, target_hashes):
     } for job, order_id, coupon_id, issue_type, severity, direction, reason in issue_rows]
 
     sku_ids = {row.sku_id for row in [*orders, *verifies, *fee_rows] if row.sku_id}
+    product_ids = {row["source_product"] for row in raw_orders if row["source_product"]}
     master = DimSkuProductRule
     products = [{"sku": sku, "product": product} for sku, product in session.execute(select(
         master.sku_id, master.product_id,
-    ).where(master.sku_id.in_(sku_ids)))]
+    ).where(or_(master.sku_id.in_(sku_ids | product_ids), master.product_id.in_(product_ids))))]
     rule = SkuFeeRule
     rates = [{"sku": sku, "starts": starts, "status": status, "promotion": promotion, "management": management}
         for sku, starts, status, promotion, management in session.execute(select(
             rule.sku_id, rule.effective_date, rule.rule_status, rule.promotion_service_fee_rate, rule.management_service_fee_rate,
-        ).where(rule.sku_id.in_(sku_ids), rule.effective_date < date(2026, 12, 1)))]
+        ).where(rule.sku_id.in_(sku_ids | product_ids | {row["sku"] for row in products}),
+                rule.effective_date < date(2026, 12, 1)))]
     stores = [{"id": store_id, "name": name, "code": code, "subject": subject}
         for store_id, name, code, subject in session.execute(select(
             DimStore.store_id, DimStore.store_name, DimStore.service_store_code, DimStore.certified_subject_name,
