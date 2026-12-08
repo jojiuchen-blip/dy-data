@@ -99,7 +99,7 @@ def audit(session, target_hashes):
     order_key = func.left(func.encode(func.sha256(func.convert_to(order.order_id, "UTF8")), "hex"), 24)
     known_orders = {row.order_id for row in fee_rows}
     orders = list(session.scalars(select(order).where(or_(order_key.in_(target_hashes), order.order_id.in_(known_orders)))))
-    raw_orders = [{"order": key(row.order_id), "pay_at": clock(row.pay_time), "sku": row.sku_id,
+    raw_orders = [{"order": key(row.order_id), "order_tail": row.order_id[-6:], "pay_at": clock(row.pay_time), "sku": row.sku_id,
         "status": row.order_status_normalized, "sale_role": row.sale_role, "sale_name": key(row.owner_account_name),
         "has_platform_seller_id": bool(row.owner_douyin_uid or row.owner_account_id),
         **order_amount_source(row),

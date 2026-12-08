@@ -260,7 +260,7 @@ def audit(session, source):
         "quotes": quote_cohort(session, candidates, scenario, transient)}
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and globals().get("sku_rate_operation", "preview") == "preview":
     signal.alarm(160)
     with get_session_factory()() as session:
         session.autoflush = False

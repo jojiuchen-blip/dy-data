@@ -5,7 +5,7 @@ name: Resume verified Tencent deployment
       receipt:
         description: Production operation or verification receipt
         type: choice
-        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, november-confirmed-receipt-quote, november-five-case-preview, november-five-case-apply, november-five-case-readback, partial-november-preview, november-reviewed-batch-diagnostic, november-reviewed-batch-preview, november-reviewed-batch-apply, november-reviewed-batch-readback, november-store-account-onboarding, oct-nov-reference-readonly, oct-nov-sku-rate-preview, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
+        options: [live, runtime, queue-november, run-november, recovery-precheck, recover-day, residual-proof, regional-finance, candidate, next-candidate, next-live, next-runtime, offline-candidate, offline-live, offline-runtime, offline-queue, offline-verified-release, same-month-precheck, account-export-status, release-tested-runtime, deployment-progress, roster-before, roster-after, roster-runtime, roster-queue, roster-run-once, commission-after, commission-rate-audit, november-five-percent-redemptions, november-commission-coverage, november-residual-coupon-review, november-confirmed-receipt-quote, november-five-case-preview, november-five-case-apply, november-five-case-readback, partial-november-preview, november-reviewed-batch-diagnostic, november-reviewed-batch-preview, november-reviewed-batch-apply, november-reviewed-batch-readback, november-store-account-onboarding, oct-nov-reference-readonly, oct-nov-sku-rate-preview, oct-nov-sku-rate-apply, oct-nov-sku-rate-readback, reclaim-deploy-build-cache, pin-pre-0077-rollback, bounded-warmup-verified]
         default: live
       repair_attestation:
         description: Exact preview digest for the authorized repair or billing batch
@@ -23,7 +23,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate", "regional-finance", "november-reviewed-batch-diagnostic", "november-reviewed-batch-preview", "november-reviewed-batch-readback", "november-store-account-onboarding", "oct-nov-reference-readonly", "oct-nov-sku-rate-preview"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
+  group: ${{ contains(fromJSON('["deployment-progress", "runtime", "next-runtime", "next-candidate", "offline-runtime", "offline-candidate", "regional-finance", "november-reviewed-batch-diagnostic", "november-reviewed-batch-preview", "november-reviewed-batch-readback", "november-store-account-onboarding", "oct-nov-reference-readonly", "oct-nov-sku-rate-preview", "oct-nov-sku-rate-readback"]'), inputs.receipt) && 'dydata-production-release-observe' || 'tencent-lighthouse-refs/heads/main' }}
   cancel-in-progress: false
 jobs:
   read-november-after-release:
@@ -194,10 +194,18 @@ jobs:
               [[ "$COMPARISON_ORDER_HASHES" =~ ^[A-Za-z0-9+/=]+$ && ${#COMPARISON_ORDER_HASHES} -le 32000 ]]
               printf "comparison_order_hashes = '%s'\n" "$COMPARISON_ORDER_HASHES"
               cat scripts/ops/audit_oct_nov_reference_comparison.py
-            elif [[ "$RECEIPT" == oct-nov-sku-rate-preview ]]; then
+            elif [[ "$RECEIPT" == oct-nov-sku-rate-* ]]; then
               [[ "$SKU_RATE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ && ${#SKU_RATE_SCOPE} -le 20000 ]]
               printf "sku_rate_scope = '%s'\n" "$SKU_RATE_SCOPE"
+              printf "sku_rate_operation = '%s'\n" "${RECEIPT#oct-nov-sku-rate-}"
+              if [[ "$RECEIPT" != oct-nov-sku-rate-preview ]]; then
+                [[ "$REPAIR_ATTESTATION" =~ ^[0-9a-f]{64}$ ]]
+                printf "sku_rate_attestation = '%s'\n" "$REPAIR_ATTESTATION"
+              fi
               cat scripts/ops/audit_oct_nov_sku_rates.py
+              if [[ "$RECEIPT" != oct-nov-sku-rate-preview ]]; then
+                cat scripts/ops/apply_oct_nov_sku_rates.py
+              fi
             elif [[ "$RECEIPT" == partial-november-preview ]]; then
               cat scripts/ops/preview_verified_november_posting.py
             elif [[ "$RECEIPT" == account-export-status ]]; then
