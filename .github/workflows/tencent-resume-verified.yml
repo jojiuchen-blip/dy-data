@@ -15,6 +15,11 @@ name: Resume verified Tencent deployment
         description: Packed reference order fingerprints for the two-month read-only audit
         type: string
         required: false
+      comparison_period:
+        description: Reference audit accounting months
+        type: choice
+        options: [oct-nov, aug-sep]
+        default: oct-nov
       sku_rate_scope:
         description: Packed, scoped reference SKU and rate evidence for October and November
         type: string
@@ -39,6 +44,7 @@ jobs:
       RECEIPT_PROBE_SCOPE: ${{ inputs.receipt_probe_scope }}
       SKU_RATE_SCOPE: ${{ inputs.sku_rate_scope }}
       COMPARISON_ORDER_HASHES: ${{ inputs.comparison_order_hashes }}
+      COMPARISON_PERIOD: ${{ inputs.comparison_period || 'oct-nov' }}
       REPAIR_ATTESTATION: ${{ inputs.repair_attestation }}
       CANDIDATE_SHA: ${{ (inputs.receipt == 'commission-after' || inputs.receipt == 'partial-november-preview') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || startsWith(inputs.receipt, 'roster-') && 'b8c0d70fe3c7e8a750c90e0912e8ea22d6dee05a' || startsWith(inputs.receipt, 'offline-') && '9433138164147b8057963b9fad844d6cf26d6bb6' || startsWith(inputs.receipt, 'next-') && '4ed04978f9621c43d52b24e5deba7cf846389eca' || '825f90ad35391a1dbd857c126db33acfdf46108f' }}
       RECEIPT: ${{ inputs.receipt }}
@@ -197,7 +203,9 @@ jobs:
               cat scripts/ops/audit_november_store_account_onboarding.py
             elif [[ "$RECEIPT" == oct-nov-reference-readonly ]]; then
               [[ "$COMPARISON_ORDER_HASHES" =~ ^[A-Za-z0-9+/=]+$ && ${#COMPARISON_ORDER_HASHES} -le 32000 ]]
+              [[ "$COMPARISON_PERIOD" == oct-nov || "$COMPARISON_PERIOD" == aug-sep ]]
               printf "comparison_order_hashes = '%s'\n" "$COMPARISON_ORDER_HASHES"
+              printf "comparison_period = '%s'\n" "$COMPARISON_PERIOD"
               cat scripts/ops/audit_oct_nov_reference_comparison.py
             elif [[ "$RECEIPT" == oct-nov-coupon-receipt-evidence ]]; then
               [[ "$RECEIPT_PROBE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ && ${#RECEIPT_PROBE_SCOPE} -le 58000 ]]

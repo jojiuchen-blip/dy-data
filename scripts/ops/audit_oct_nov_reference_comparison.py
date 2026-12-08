@@ -23,7 +23,10 @@ from apps.worker.collectors.orders import ORDER_SALE_CHANNEL_PATHS, first_order_
 from apps.worker.receipt_amounts import parse_receipt_amount_cent, SubOrderReceipts
 
 
-MONTHS = ("2026-10", "2026-11")
+PERIODS = {
+    "oct-nov": ("2026-10", "2026-11"),
+    "aug-sep": ("2026-08", "2026-09"),
+}
 ZONE = ZoneInfo("Asia/Shanghai")
 CODE_PATHS = ("coupon_code", "certificate_code", "verify_code", "code", "certificate.code")
 
@@ -51,14 +54,14 @@ def order_amount_source(row):
             "spu_id", "sku.spu_id", "sku_info.spu_id") or "") or None}
 
 
-def statements(session, publication):
+def statements(session, publication, months):
     published = set(session.scalars(select(finance.monthly.c.statement["statement_id"].as_string()).where(
-        finance.monthly.c.publication_id == publication, finance.monthly.c.month.in_(MONTHS),
+        finance.monthly.c.publication_id == publication, finance.monthly.c.month.in_(months),
         finance.monthly.c.product_scope == "all", finance.monthly.c.product_type == "all",
     )))
     statement = SettlementStatement
     rows = {row.statement_id: row for row in session.scalars(select(statement).where(
-        statement.statement_month.in_(MONTHS), statement.is_current.is_(True), statement.statement_status.in_((2, 3, 4)),
+        statement.statement_month.in_(months), statement.is_current.is_(True), statement.statement_status.in_((2, 3, 4)),
         _visible_billing_statement_condition(),
     ))}
     entry, fee = SettlementStatementEntry, SettlementFeeResult
@@ -78,15 +81,15 @@ def statements(session, publication):
     return header, detail
 
 
-def audit(session, target_hashes):
+def audit(session, target_hashes, months):
     publication, cutoff = session.execute(select(heads.c.publication_id, runs.c.cutoff).join(
         runs, runs.c.id == heads.c.publication_id,
     ).where(heads.c.module == "settlement", runs.c.status == "success")).one()
-    bill_headers, bill_entries = statements(session, publication)
+    bill_headers, bill_entries = statements(session, publication, months)
 
     fee, current = SettlementFeeResult, SettlementFeeResultCurrent
     fee_rows = list(session.scalars(select(fee).join(current, current.fee_result_id == fee.fee_result_id).where(
-        fee.original_business_month.in_(MONTHS), fee.result_status == 1,
+        fee.original_business_month.in_(months), fee.result_status == 1,
     )))
     results = [{"month": row.original_business_month, "direction": row.fee_direction, "order": key(row.order_id),
         "coupon": key(row.coupon_id), "store": row.sale_store_id if row.fee_direction == 1 else row.verify_store_id,
@@ -124,7 +127,7 @@ def audit(session, target_hashes):
         "codes": codes(row.raw_payload),
     } for row in verifies]
 
-    closes = list(session.scalars(select(SettlementMonthClose).where(SettlementMonthClose.business_month.in_(MONTHS))))
+    closes = list(session.scalars(select(SettlementMonthClose).where(SettlementMonthClose.business_month.in_(months))))
     job_months = {row.source_job_id: row.business_month for row in closes}
     issue = DataQualityIssue
     issue_rows = session.execute(select(issue.source_run_id, issue.order_id, issue.coupon_id, issue.issue_type,
@@ -159,7 +162,7 @@ def audit(session, target_hashes):
     ranking_totals = [{"month": month, **dict(zip(metrics, values, strict=True))}
         for month, *values in session.execute(select(ranking.c.month,
             *(func.sum(ranking.c[metric]) for metric in metrics),
-        ).where(ranking.c.publication_id == publication, ranking.c.month.in_(MONTHS)).group_by(ranking.c.month))]
+        ).where(ranking.c.publication_id == publication, ranking.c.month.in_(months)).group_by(ranking.c.month))]
     return {"observed_at": datetime.now(UTC).isoformat(), "publication_cutoff": cutoff.isoformat(),
         "reference_order_count": len(target_hashes), "bill_headers": bill_headers, "bill_entries": bill_entries,
         "current_fee_results": results, "orders": raw_orders, "coupons": raw_coupons, "verifies": raw_verifies,
@@ -172,6 +175,8 @@ def audit(session, target_hashes):
 
 if __name__ == "__main__":
     signal.alarm(100)
+    period = globals().get("comparison_period", "oct-nov")
+    months = PERIODS[period]
     packed = b64decode(comparison_order_hashes, validate=True)
     if not packed or len(packed) % 12 or len(packed) > 24_000:
         raise ValueError("Reference order fingerprint list is malformed or too large")
@@ -180,4 +185,5 @@ if __name__ == "__main__":
         session.autoflush = False
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         session.execute(text("SET LOCAL statement_timeout = '12s'"))
-        print(json.dumps({"oct_nov_reference": audit(session, targets)}, ensure_ascii=True, default=str))
+        receipt = f"{period.replace('-', '_')}_reference"
+        print(json.dumps({receipt: audit(session, targets, months)}, ensure_ascii=True, default=str))
