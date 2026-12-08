@@ -26,6 +26,12 @@ PUBLICATION_ID = "dydata104-202611-reviewed-32-one-ordinary-bill"
 PUBLICATION_OPERATION = "POST_REVIEWED_NOVEMBER_ONE_ORDINARY_BILL"
 
 
+def _fee_by_business_id(session, fee_result_id):
+    return session.scalars(select(SettlementFeeResult).where(
+        SettlementFeeResult.fee_result_id == fee_result_id,
+    )).one()
+
+
 def _existing_single_bill(session, ordinary):
     bill = SettlementStatement
     entry = SettlementStatementEntry
@@ -45,7 +51,7 @@ def _existing_single_bill(session, ordinary):
 
 def _single_store_plan(session, approved, frozen):
     receipt = _readback(session, approved)
-    ordinary = session.get(SettlementFeeResult, receipt["ordinary_result_id"])
+    ordinary = _fee_by_business_id(session, receipt["ordinary_result_id"])
     current = _existing_single_bill(session, ordinary)
     if current is not None:
         return None, ordinary, current
@@ -142,7 +148,7 @@ def _publish_single_store(factory, approved, frozen, support):
     def record(session, published_scope, *, job_id, input_sha256):
         _require(published_scope == scope and evidence_sha256(body) == input_sha256,
                  "The ordinary store's publication lost its approved basis")
-        ordinary = session.get(SettlementFeeResult, body["fee_result"])
+        ordinary = _fee_by_business_id(session, body["fee_result"])
         bill = _existing_single_bill(session, ordinary)
         _require(bill is not None and (bill["promotion_cent"], bill["management_cent"]) == (0, 1610),
                  "The one ordinary bill's stored amount is incorrect")
@@ -170,7 +176,7 @@ def _publish_single_store(factory, approved, frozen, support):
     with factory() as session:
         _configure(session)
         readback = _readback(session, approved)
-        ordinary = session.get(SettlementFeeResult, readback["ordinary_result_id"])
+        ordinary = _fee_by_business_id(session, readback["ordinary_result_id"])
         return {"status": "ordinary_bill_issued", "bill": _existing_single_bill(session, ordinary),
                 "business_month_readback": readback}
 
