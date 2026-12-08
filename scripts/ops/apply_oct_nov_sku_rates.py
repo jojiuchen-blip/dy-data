@@ -1,15 +1,17 @@
 """Companion to the two-month receipt; apply only its attested additive catalog and rate rows."""
 
 from sqlalchemy.orm import Session
+from time import monotonic, sleep
 
 from apps.api.dy_api.models import AccountPermissionAuditLog, SettlementStatement, SettlementStatementEntry
 from apps.worker.product_sync import ProductSyncItem, _update_current_snapshots, _write_history_snapshots
-from scripts.settlement_rule_patch import _fence, patch_rules
+from scripts.settlement_rule_patch import PatchError, _fence, patch_rules
 
 
 ACTOR = "ops:dydata-128-oct-nov-sku-rates"
 PROPOSAL_FIELDS = ("sku_id", "product_id", "product_status_normalized", "owner_account_id", "payload_sha256")
 CHANGE_REASON = "DYDATA-128 依据10月与11月原账单对应的平台规格补录双费率，执行范围为已核验SKU"
+RETRYABLE_FENCE_ERRORS = {"shared heavy claim lock busy", "source writer running or awaiting retry"}
 
 
 def digest_plain(value):
@@ -126,7 +128,15 @@ if __name__ == "__main__" and globals().get("sku_rate_operation") in {"apply", "
             replay = checked.get(AccountPermissionAuditLog, "catalog-oct-nov-sku-rates-" + sku_rate_attestation)
             proposal = audit(checked, requested_scope) if replay is None else None
         if proposal is not None:
-            apply_configuration(session_factory, requested_scope, proposal, sku_rate_attestation)
+            deadline = monotonic() + 110
+            while True:
+                try:
+                    apply_configuration(session_factory, requested_scope, proposal, sku_rate_attestation)
+                    break
+                except PatchError as exc:
+                    if str(exc) not in RETRYABLE_FENCE_ERRORS or monotonic() >= deadline:
+                        raise
+                sleep(5)
     with session_factory(autoflush=False) as verified:
         verified.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         verified.execute(text("SET LOCAL statement_timeout = '12s'"))
