@@ -230,7 +230,10 @@ def official_amount(session, client, order, coupon, attribution, ledger):
             or shared_items[owner_item] != 1 or parsed.corrupt or amount is None or order_receipt is None
             or parsed.complete_total != order_receipt):
         return evidence
-    if len(ledger) == 1 and ledger[0]["amount"].get("pay") == amount:
+    # A multiple-unit order may return one ledger row per billing line under
+    # the same certificate and verification. Each row must independently
+    # corroborate the identified suborder's receipt before quoting it once.
+    if ledger and {row["amount"].get("pay") for row in ledger} == {amount}:
         return {**evidence, "reason": "exact_product_suborder_and_coupon_ledger_agree", "receipt_cent": amount}
     return {**evidence, "reason": "coupon_ledger_does_not_prove_suborder_receipt"}
 
