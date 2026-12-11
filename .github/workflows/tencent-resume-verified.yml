@@ -34,7 +34,7 @@ jobs:
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" 'docker exec -i dy-dashboard-worker-1 python -' <<'PY'
+            "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-worker-1 python -' <<'PY'
           import json
           from sqlalchemy import text
           from apps.api.dy_api.db import get_session_factory
