@@ -35,212 +35,242 @@ jobs:
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-worker-1 python -' <<'PY'
-          import json
           from collections import Counter, defaultdict
-          from sqlalchemy import text
-          from apps.api.dy_api.db import get_session_factory
+          from datetime import timezone
+          from decimal import Decimal, ROUND_HALF_UP
+          import json
+          import time
+          from typing import Any
 
-          query = """
-          WITH active AS (
-            SELECT f.original_business_month AS month, f.coupon_id, f.order_id,
-                   f.qualifying_verify_id
-            FROM settlement_fee_result_current c
-            JOIN settlement_fee_result f ON f.fee_result_id = c.fee_result_id
-            WHERE f.original_business_month BETWEEN '2026-08' AND '2026-11'
-            UNION
-            SELECT f.original_business_month, f.coupon_id, f.order_id, f.qualifying_verify_id
-            FROM settlement_statement s
-            JOIN settlement_statement_entry e ON e.statement_id = s.statement_id
-            JOIN settlement_fee_result f ON f.fee_result_id = e.original_fee_result_id
-            WHERE s.statement_month BETWEEN '2026-08' AND '2026-11' AND
-                  s.is_current AND s.statement_status >= 2 AND e.source_type = 1
-          ), coupons AS (
-            SELECT month, coupon_id, order_id, COUNT(DISTINCT qualifying_verify_id) AS verifications
-            FROM active GROUP BY month, coupon_id, order_id
-          ), sources AS (
-            SELECT x.*,
-              (q.coupon_status_normalized = 'refunded' OR
-               COALESCE(q.coupon_refunded_amount_cent, q.coupon_refunded_cent, 0) > 0 OR
-               q.coupon_refund_time IS NOT NULL OR q.latest_refund_at IS NOT NULL) AS refund_on_coupon,
-              EXISTS (
-                SELECT 1 FROM raw_douyin_refund_records r
-                WHERE r.order_id = x.order_id AND r.normalized_refund_status = 2
-              ) AS raw_refund_on_order,
-              EXISTS (
-                SELECT 1 FROM raw_douyin_refund_records r
-                WHERE r.order_id = x.order_id AND r.normalized_refund_status = 2 AND
-                (r.raw_payload->>'certificate_id' = x.coupon_id OR
-                 r.raw_payload->>'coupon_id' = x.coupon_id OR
-                 EXISTS (
-                   SELECT 1 FROM jsonb_array_elements(
-                     CASE WHEN jsonb_typeof(r.raw_payload->'refund_info_list') = 'array'
-                          THEN r.raw_payload->'refund_info_list' ELSE '[]'::jsonb END
-                   ) AS child
-                   WHERE child->>'certificate_id' = x.coupon_id
-                 ))
-              ) AS raw_refund_on_coupon,
-              EXISTS (
-                SELECT 1 FROM douyin_refund_event e
-                WHERE e.order_id = x.order_id AND e.coupon_id = x.coupon_id AND
-                      e.refund_status = 2
-              ) AS explicit_refund_event
-            FROM coupons x
-            LEFT JOIN raw_douyin_order_coupons q ON q.coupon_id = x.coupon_id AND q.order_id = x.order_id
-          )
-          SELECT x.month, x.coupon_id, x.order_id, q.coupon_status_normalized,
-            (SELECT array_agg(DISTINCT a.qualifying_verify_id) FILTER (WHERE a.qualifying_verify_id IS NOT NULL)
-             FROM active a WHERE a.coupon_id = x.coupon_id AND a.month = x.month) AS verify_ids,
-            (SELECT MAX(v.verify_time) FROM active a JOIN raw_douyin_verify_records v
-               ON v.verify_id = a.qualifying_verify_id
-             WHERE a.coupon_id = x.coupon_id AND a.month = x.month) AS verification_time,
-            COALESCE(NULLIF(q.coupon_refunded_amount_cent,0), q.coupon_refunded_cent, 0) AS refund_snapshot,
-            q.coupon_paid_amount_cent AS buyer_amount,
-            (q.latest_refund_at IS NOT NULL OR q.coupon_refund_time IS NOT NULL) AS coupon_refund_date_known,
-            (SELECT COALESCE(jsonb_agg(jsonb_build_object(
-                'raw_status', child->>'refund_status',
-                'complete_time', COALESCE(NULLIF(child->>'complete_time','0'),NULLIF(r.raw_payload->>'complete_time','0')),
-                'complete_time_known', COALESCE(NULLIF(child->>'complete_time','0'),NULLIF(r.raw_payload->>'complete_time','0')) IS NOT NULL,
-                'user_refund_amount', child->>'user_refund_amount',
-                'real_refund_amount', child->>'real_refund_amount',
-                'total_refund_amount', child->>'total_refund_amount',
-                'platform_market_refund_amount', child->>'platform_market_refund_amount'
-             )), '[]'::jsonb)
-             FROM raw_douyin_refund_records r
-             CROSS JOIN LATERAL jsonb_array_elements(
-               CASE WHEN jsonb_typeof(r.raw_payload->'refund_info_list')='array'
-                    THEN r.raw_payload->'refund_info_list' ELSE '[]'::jsonb END
-             ) AS child
-             WHERE r.order_id=x.order_id AND r.normalized_refund_status=2 AND child->>'certificate_id'=x.coupon_id
-            ) AS refund_lines,
-            (SELECT COUNT(DISTINCT s.store_id)
-             FROM settlement_statement s
-             JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
-             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
-                   AND e.original_business_month=x.month) AS statements_affected,
-            (SELECT COALESCE(SUM(e.fee_amount_cent),0)
-             FROM settlement_statement s JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
-             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
-                   AND e.original_business_month=x.month AND e.fee_direction=1) AS posted_promotion_cent,
-            (SELECT COALESCE(SUM(e.fee_amount_cent),0)
-             FROM settlement_statement s JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
-             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
-                   AND e.original_business_month=x.month AND e.fee_direction=2) AS posted_management_cent
-          FROM sources x
-          JOIN raw_douyin_order_coupons q ON q.coupon_id=x.coupon_id AND q.order_id=x.order_id
-          WHERE (x.refund_on_coupon OR x.raw_refund_on_coupon) AND NOT x.explicit_refund_event
-          ORDER BY x.month, x.coupon_id
-          """
-          with get_session_factory()(autoflush=False) as session:
-              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-              session.execute(text("SET LOCAL statement_timeout = '15s'"))
-              revision = session.scalar(text("SELECT version_num FROM alembic_version"))
-              if revision != "20261206_0077":
-                  raise SystemExit("Unexpected revision in production source; verify deployment first")
-              result = [dict(r) for r in session.execute(text(query)).mappings()]
-              stats = defaultdict(Counter)
-              for row in result:
-                  totals = stats[row["month"]]
-                  totals["unresolved"] += 1
-                  totals["coupon_status_" + str(row["coupon_status_normalized"])] += 1
-                  totals["coupon_amount_known"] += row["refund_snapshot"] > 0
-                  totals["coupon_amount_equals_buyer"] += row["refund_snapshot"] > 0 and row["refund_snapshot"] == row["buyer_amount"]
-                  totals["coupon_refund_date_known"] += row["coupon_refund_date_known"]
-                  totals["posted_statement_coupons"] += row["statements_affected"] > 0
-                  totals["posted_promotion_cent_before_review"] += int(row["posted_promotion_cent"])
-                  totals["posted_management_cent_before_review"] += int(row["posted_management_cent"])
-                  lines = row["refund_lines"]
-                  totals["matched_native_lines"] += len(lines)
-                  for line in lines:
-                      totals["native_status_" + str(line["raw_status"])] += 1
-                      totals["native_refund_completion_known"] += line["complete_time_known"]
-                      for field in ("user_refund_amount", "real_refund_amount", "total_refund_amount", "platform_market_refund_amount"):
-                          value = line[field]
-                          totals[field + "_present"] += value not in (None, "")
-                          totals[field + "_matches_coupon"] += row["refund_snapshot"] > 0 and value == str(row["refund_snapshot"])
-              print(json.dumps({"revision": revision, "refund_detail": stats}))
+          from sqlalchemy import select, text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord
           from apps.worker.collectors.normalizers import source_datetime
           from apps.worker.pipeline import build_douyin_client_from_env
-          from apps.worker.receipt_amounts import parse_receipt_amount_cent
+          from apps.worker.receipt_amounts import (
+              INTERFACE_COUNT_FIELD, RECEIPT_AMOUNT_FIELD, OrderAttribution, SubOrderReceipts,
+              load_order_attributions, parse_receipt_amount_cent,
+          )
+
+          _MAX_CENTS = 2_147_483_647
+
+          def _amount(record: dict[str, Any], section: str, name: str) -> int | None:
+              values = record.get(section)
+              amount = parse_receipt_amount_cent(values.get(name)) if isinstance(values, dict) else None
+              return amount if amount is not None and amount <= _MAX_CENTS else None
+
+          def _order_item_receipt(
+              order: RawDouyinOrder, coupon: RawDouyinOrderCoupon, attribution: OrderAttribution,
+          ) -> int | None:
+              if not coupon.order_item_id or attribution.item_share_counts.get(coupon.order_item_id) != 1:
+                  return None
+              payload = order.raw_payload or {}
+              receipts = SubOrderReceipts.from_payload(payload)
+              order_receipt = parse_receipt_amount_cent(payload.get(RECEIPT_AMOUNT_FIELD))
+              if receipts.corrupt or order_receipt is None or receipts.complete_total != order_receipt:
+                  return None
+              return receipts.unique.get(coupon.order_item_id)
+
+          def _amount_for_entries(
+              entries: list[dict[str, Any]], order: RawDouyinOrder, coupon: RawDouyinOrderCoupon,
+              verify: RawDouyinVerifyRecord, attribution: OrderAttribution,
+          ) -> tuple[int | None, str]:
+              totals = [_amount(row, "amount", "ledger_total") for row in entries]
+              if any(amount is None for amount in totals):
+                  return None, "missing_ledger_total"
+              if len(entries) == 1:
+                  return totals[0], "single_record"
+
+              paid = [_amount(row, "amount", "pay") for row in entries]
+              declared = parse_receipt_amount_cent((order.raw_payload or {}).get(INTERFACE_COUNT_FIELD))
+              item_receipt = _order_item_receipt(order, coupon, attribution)
+              if (
+                  declared == len(entries)
+                  and item_receipt is not None
+                  and len(set(totals)) == 1
+                  and set(paid) == {item_receipt}
+                  and all(row.get("amount") == entries[0].get("amount")
+                          and row.get("fund_amount") == entries[0].get("fund_amount") for row in entries[1:])
+              ):
+                  return totals[0], "repeated_order_lines"
+
+              # In a two-part settlement the provider can allocate funds across two
+              # merchant ledgers. Require independent evidence of one coupon and that
+              # the two amounts reconcile both to allocated funds and coupon payment.
+              if (len(entries) == 2 and declared == attribution.coupon_count == 1
+                      and None not in paid and verify.paid_amount_cent is not None):
+                  funds = [
+                      (_amount(row, "fund_amount", "goods"), _amount(row, "fund_amount", "total_commission"))
+                      for row in entries
+                  ]
+                  if all(goods is not None and commission is not None for goods, commission in funds):
+                      allocated = [goods + commission for goods, commission in funds]
+                      if allocated == totals and sum(paid) == verify.paid_amount_cent:
+                          total = sum(totals)
+                          if total <= _MAX_CENTS:
+                              return total, "split_fund_allocation"
+              return None, "ambiguous_ledger_entries"
+
+          def normalize_ledger_entries(
+              records: list[dict[str, Any]], order: RawDouyinOrder, coupon: RawDouyinOrderCoupon,
+              verify: RawDouyinVerifyRecord, attribution: OrderAttribution,
+          ) -> tuple[dict[str, Any] | None, str]:
+              identity = (coupon.coupon_id, order.order_id, verify.verify_id)
+              verify_time = source_datetime(verify.verify_time)
+              if verify_time is None:
+                  return None, "missing_verify_time"
+              entries: dict[str, dict[str, Any]] = {}
+              for record in records:
+                  record_identity = tuple(str(record.get(key) or "") for key in ("certificate_id", "order_id", "verify_id"))
+                  if record_identity != identity:
+                      continue
+                  try:
+                      record_time = source_datetime(record.get("verify_time"))
+                  except (OverflowError, OSError, ValueError):
+                      return None, "invalid_ledger_verify_time"
+                  if record_time != verify_time:
+                      continue
+                  ledger_id = str(record.get("ledger_id") or "")
+                  entry = {key: record.get(key) for key in ("amount", "fund_amount")}
+                  if not ledger_id or (ledger_id in entries and entries[ledger_id] != entry):
+                      return None, "conflicting_ledger_identity"
+                  entries[ledger_id] = entry
+              if not entries:
+                  return None, "missing_exact_ledger"
+              result, basis = _amount_for_entries(list(entries.values()), order, coupon, verify, attribution)
+              if result is None:
+                  return None, basis
+              return {
+                  "certificate_id": coupon.coupon_id,
+                  "order_id": order.order_id,
+                  "verify_id": verify.verify_id,
+                  "verify_time": verify_time.astimezone(timezone.utc).isoformat(),
+                  "ledger_total": result,
+                  "ledger_ids": sorted(entries),
+                  "aggregation": basis,
+                  "records": entries,
+              }, basis
+
+
+          pick = text("""
+          WITH candidate_fee_ids AS (
+           SELECT f.fee_result_id, FALSE AS posted
+           FROM settlement_fee_result_current c
+           JOIN settlement_fee_result f ON f.fee_result_id=c.fee_result_id
+           WHERE f.original_business_month=:month
+           UNION ALL
+           SELECT DISTINCT e.original_fee_result_id, TRUE
+           FROM settlement_statement s
+           JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
+           WHERE s.statement_month=:month AND s.is_current AND s.statement_status>=2 AND e.source_type=1
+          ), eligible_ids AS (
+           SELECT fee_result_id, bool_or(posted) AS posted
+           FROM candidate_fee_ids GROUP BY fee_result_id
+          )
+          SELECT f.coupon_id, f.order_id, f.qualifying_verify_id, f.qualifying_verify_time,
+                 f.fee_direction, f.source_amount_cent, f.refunded_amount_cent, f.fee_rate,
+                 f.fee_amount_cent, f.result_status, e.posted
+          FROM eligible_ids e JOIN settlement_fee_result f ON f.fee_result_id=e.fee_result_id
+          WHERE f.original_business_month=:month
+          ORDER BY f.coupon_id, f.fee_direction
+          LIMIT 6001
+          """)
+          run_started = time.monotonic()
+          factory = get_session_factory()
           client = build_douyin_client_from_env()
-          coupon_ids = sorted({row["coupon_id"] for row in result})
-          assert 1 <= len(coupon_ids) <= 20
-          payload = client._get_json("https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/",
-              {"certificate_ids": ",".join(coupon_ids)})
-          returned = (payload.get("data") or {}).get("records") or []
-          evidence = defaultdict(Counter)
-          for row in result:
-              stats = evidence[row["month"]]
-              stats["cases"] += 1
-              records = {entry.get("ledger_id"):entry for entry in returned
-                         if str(entry.get("certificate_id")) == row["coupon_id"]
-                         and str(entry.get("order_id")) == row["order_id"]
-                         and str(entry.get("verify_id")) in (row["verify_ids"] or [])
-                         and source_datetime(entry.get("verify_time")) == row["verification_time"]}
-              stats["with_exact_time_ledger"] += bool(records)
-              if len(records) != 1 or len(row["refund_lines"]) != 1:
-                  continue
-              amount = next(iter(records.values()))["amount"]
-              basis = parse_receipt_amount_cent(amount.get("ledger_total"))
-              pay = parse_receipt_amount_cent(amount.get("pay"))
-              if basis is None or pay is None or basis < pay:
-                  stats["unexpected_gross_relationship"] += 1
-                  continue
-              refund = row["refund_lines"][0]
-              user = parse_receipt_amount_cent(refund["user_refund_amount"])
-              platform = parse_receipt_amount_cent(refund["platform_market_refund_amount"])
-              total = parse_receipt_amount_cent(refund["total_refund_amount"])
-              real = parse_receipt_amount_cent(refund["real_refund_amount"])
-              if user is None or platform is None:
-                  continue
-              stats["user_refund_positive"] += user > 0
-              stats["platform_refund_positive"] += platform > 0
-              stats["gross_has_eligible_platform_subsidy"] += basis > pay
-              stats["user_refund_matches_paid"] += user > 0 and user == pay
-              stats["user_refund_below_paid"] += 0 < user < pay
-              stats["user_refund_above_paid"] += user > pay
-              stats["platform_refund_exceeds_eligible_subsidy"] += platform > basis - pay
-              stats["total_refund_equals_original_gross"] += total == basis
-              stats["actual_refund_equals_user_plus_platform"] += real == user + platform
-              stats["native_user_plus_platform_cent"] += user + platform
-              stats["original_ledger_gross_cent"] += basis
-          print(json.dumps({"refund_field_crosscheck": evidence}))
-          verify_identity_comparison = Counter()
-          with get_session_factory()(autoflush=False) as session:
-              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-              session.execute(text("SET LOCAL statement_timeout = '12s'"))
-              for row in result:
-                  if row["month"] != "2026-08":
+          for month in ("2026-08", "2026-09", "2026-10", "2026-11"):
+              findings = Counter()
+              facts = {}
+              seen_directions = set()
+              with factory(autoflush=False, expire_on_commit=False) as session:
+                  session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout = '20s'"))
+                  revision = session.scalar(text("SELECT version_num FROM alembic_version"))
+                  if revision != "20261206_0077":
+                      raise SystemExit("Unexpected production revision, rerun against verified current base")
+                  rows = list(session.execute(pick,{"month":month}).mappings())
+                  if len(rows)>6000:
+                      raise SystemExit("Unexpected candidate count, narrow one period into ranges")
+                  for row in rows:
+                      identity = (row["coupon_id"],row["order_id"],row["qualifying_verify_id"],row["qualifying_verify_time"])
+                      facts.setdefault(identity,[]).append(row)
+                      seen_directions.add((row["coupon_id"],row["fee_direction"]))
+                  coupon_ids = sorted({i[0] for i in facts})
+                  verify_ids = sorted({i[2] for i in facts if i[2]})
+                  coupons = {}
+                  verifies = {}
+                  orders = {}
+                  for offset in range(0,len(coupon_ids),300):
+                      joined = session.execute(select(RawDouyinOrderCoupon,RawDouyinOrder)
+                                   .join(RawDouyinOrder,RawDouyinOrder.id==RawDouyinOrderCoupon.raw_order_id)
+                                   .where(RawDouyinOrderCoupon.coupon_id.in_(coupon_ids[offset:offset+300])))
+                      for coupon,order in joined:
+                          coupons[coupon.coupon_id] = coupon
+                          orders[coupon.raw_order_id] = order
+                  for offset in range(0,len(verify_ids),300):
+                      for verification in session.scalars(select(RawDouyinVerifyRecord)
+                              .where(RawDouyinVerifyRecord.verify_id.in_(verify_ids[offset:offset+300]))):
+                          verifies[verification.verify_id] = verification
+                  attrs = load_order_attributions(session,orders)
+                  session.expunge_all()
+              findings["unique_charge_coupons"] = len(coupon_ids)
+              findings["unique_charge_directions"] = len(seen_directions)
+              findings["source_facts"] = len(rows)
+              valid_by_coupon = defaultdict(list)
+              for identity, rowset in facts.items():
+                  coupon_id, order_id, verify_id, valid_at = identity
+                  coupon = coupons.get(coupon_id)
+                  verify = verifies.get(verify_id)
+                  if verify_id is None or valid_at is None:
+                      findings["missing_frozen_verify_identity"] += 1
+                  elif coupon is None or coupon.order_id != order_id:
+                      findings["missing_coupon_order"] += 1
+                  elif verify is None or verify.coupon_id != coupon_id or source_datetime(valid_at) != source_datetime(verify.verify_time):
+                      findings["missing_exact_redemption_anchor"] += 1
+                  elif verify.cancel_time is not None:
+                      findings["canceled_original_anchor"] += 1
+                  else:
+                      valid_by_coupon[coupon_id].append((coupon, orders[coupon.raw_order_id], verify, rowset))
+              verified = set()
+              viable_ids = sorted(valid_by_coupon)
+              for offset in range(0,len(viable_ids),20):
+                  if time.monotonic()-run_started>240:
+                      print(json.dumps({"historical_ledger_preflight_partial":month,"summary":findings}),flush=True)
+                      raise SystemExit("Read-only audit time cap; completed months remain verified")
+                  chunk = viable_ids[offset:offset+20]
+                  response = client._get_json("https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/",
+                                              {"certificate_ids":",".join(chunk)})
+                  records = (response.get("data") or {}).get("records")
+                  if not isinstance(records,list):
+                      findings["invalid_provider_batches"] += 1
+                      findings["coupons_in_invalid_batches"] += len(chunk)
                       continue
-                  found = [record for record in returned if str(record.get("certificate_id")) == row["coupon_id"]
-                           and str(record.get("order_id")) == row["order_id"]]
-                  if not found or any(str(record.get("verify_id")) in (row["verify_ids"] or []) for record in found):
-                      continue
-                  verify_identity_comparison["historical_coupon_with_different_ledger_verify_id"] += 1
-                  history = session.execute(text(
-                      "SELECT verify_id, verify_time, cancel_time, verify_status "
-                      "FROM raw_douyin_verify_records WHERE coupon_id=:coupon LIMIT 50"
-                  ), {"coupon":row["coupon_id"]}).mappings().all()
-                  verify_identity_comparison["coupons_with_one_raw_history"] += len(history) == 1
-                  verify_identity_comparison["coupons_with_canceled_history"] += any(h["cancel_time"] for h in history)
-                  for reference in found:
-                      provider_time = source_datetime(reference.get("verify_time"))
-                      verify_identity_comparison["different_verify_id_records"] += 1
-                      verify_identity_comparison["provider_record_exact_frozen_time"] += bool(
-                          provider_time and provider_time == row["verification_time"]
-                      )
-                      verify_identity_comparison["provider_id_present_in_other_local_rows"] += any(
-                          str(reference.get("verify_id")) == h["verify_id"] for h in history
-                      )
-                      verify_identity_comparison["provider_time_present_in_other_local_rows"] += any(
-                          provider_time and provider_time == h["verify_time"] for h in history
-                      )
-                      if not provider_time or row["verification_time"] is None:
-                          verify_identity_comparison["missing_time"] += 1
-                      else:
-                          delta = abs((provider_time - row["verification_time"]).total_seconds())
-                          verify_identity_comparison["within_minute"] += delta <= 60
-                          verify_identity_comparison["within_hour"] += delta <= 3600
-                          verify_identity_comparison["within_day"] += delta <= 86400
-                      verify_identity_comparison[f"ledger_state_{reference.get('ledger_status')}"] += 1
-          print(json.dumps({"historical_verify_identity_comparison": verify_identity_comparison}))
+                  by_coupon = defaultdict(list)
+                  for record in records:
+                      by_coupon[str(record.get("certificate_id") or "")].append(record)
+                  for coupon_id in chunk:
+                      for coupon,order,verify,rowset in valid_by_coupon[coupon_id]:
+                          evidence,reason = normalize_ledger_entries(by_coupon[coupon_id],order,coupon,verify,attrs[order.id])
+                          findings[reason] += 1
+                          if evidence is None:
+                              continue
+                          verified.add(coupon_id)
+                          basis = evidence["ledger_total"]
+                          for row in rowset:
+                              findings["matched_result_rows"] += 1
+                              d = "promotion" if row["fee_direction"]==1 else "management"
+                              p = "posted" if row["posted"] else "current_unposted"
+                              findings[f"basis_{p}_{d}_changed_rows"] += basis != row["source_amount_cent"]
+                              findings[f"basis_{p}_{d}_delta_cent"] += basis - row["source_amount_cent"]
+                              if row["refunded_amount_cent"]:
+                                  findings[f"gross_only_needs_refund_netting_{p}_{d}"] += 1
+                                  continue
+                              quoted = int((Decimal(basis) * row["fee_rate"]).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+                              findings[f"gross_{p}_{d}_before_cent"] += row["fee_amount_cent"]
+                              findings[f"gross_{p}_{d}_quote_cent"] += quoted
+                  time.sleep(0.2)
+              findings["matched_unique_coupons"] = len(verified)
+              findings["unmatched_unique_coupons"] = len(coupon_ids)-len(verified)
+              print(json.dumps({"historical_ledger_preflight_month":month,"summary":findings},sort_keys=True),flush=True)
+
           PY
