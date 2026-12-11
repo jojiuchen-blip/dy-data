@@ -204,58 +204,43 @@ jobs:
               stats["native_user_plus_platform_cent"] += user + platform
               stats["original_ledger_gross_cent"] += basis
           print(json.dumps({"refund_field_crosscheck": evidence}))
-          from zoneinfo import ZoneInfo
-          confirmed_posting_months = defaultdict(Counter)
-          stored_adjustments = defaultdict(Counter)
-          unmatched_originals = defaultdict(Counter)
-          business_tz = ZoneInfo("Asia/Shanghai")
+          verify_identity_comparison = Counter()
           with get_session_factory()(autoflush=False) as session:
               session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
               session.execute(text("SET LOCAL statement_timeout = '12s'"))
               for row in result:
-                  by_coupon = [entry for entry in returned if str(entry.get("certificate_id")) == row["coupon_id"]]
-                  by_order = [entry for entry in by_coupon if str(entry.get("order_id")) == row["order_id"]]
-                  by_verify = [entry for entry in by_order if str(entry.get("verify_id")) in (row["verify_ids"] or [])]
-                  exact = {entry.get("ledger_id"): entry for entry in by_verify
-                           if source_datetime(entry.get("verify_time")) == row["verification_time"]}
-                  if len(exact) != 1:
-                      stats = unmatched_originals[row["month"]]
-                      stats["cases"] += 1
-                      stats["returned_any_coupon_record"] += bool(by_coupon)
-                      stats["returned_matching_order"] += bool(by_order)
-                      stats["returned_matching_verify_id"] += bool(by_verify)
-                      stats["multiple_exact_ledger_ids"] += len(exact) > 1
+                  if row["month"] != "2026-08":
                       continue
-                  if len(row["refund_lines"]) != 1:
+                  found = [record for record in returned if str(record.get("certificate_id")) == row["coupon_id"]
+                           and str(record.get("order_id")) == row["order_id"]]
+                  if not found or any(str(record.get("verify_id")) in (row["verify_ids"] or []) for record in found):
                       continue
-                  refund = row["refund_lines"][0]
-                  completed_at = source_datetime(refund["complete_time"])
-                  amount = next(iter(exact.values()))["amount"]
-                  gross = parse_receipt_amount_cent(amount.get("ledger_total"))
-                  pay = parse_receipt_amount_cent(amount.get("pay"))
-                  user = parse_receipt_amount_cent(refund["user_refund_amount"])
-                  platform = parse_receipt_amount_cent(refund["platform_market_refund_amount"])
-                  if (refund["raw_status"] != "500" or completed_at is None
-                          or row["verification_time"] is None or completed_at < row["verification_time"]
-                          or None in (gross, pay, user, platform) or gross <= 0
-                          or user != pay or platform != gross - pay):
-                      continue
-                  posting_month = completed_at.astimezone(business_tz).strftime("%Y-%m")
-                  stats = confirmed_posting_months[f"{row['month']}->{posting_month}"]
-                  stats["confirmed_full_coupons"] += 1
-                  stats["full_refund_basis_cent"] += gross
-                  stats["posted_promotion_cent"] += int(row["posted_promotion_cent"])
-                  stats["posted_management_cent"] += int(row["posted_management_cent"])
-                  current = stored_adjustments[row["month"]]
-                  for table in ("settlement_fee_adjustment", "settlement_carryforward_source"):
-                      count = session.scalar(text(
-                          "SELECT COUNT(*) FROM " + table + " x "
-                          "JOIN settlement_fee_result f ON f.fee_result_id=x.original_fee_result_id "
-                          "WHERE f.coupon_id=:coupon AND f.original_business_month=:month "
-                          "AND x.adjustment_type IN (1,2)"
-                      ), {"coupon": row["coupon_id"], "month": row["month"]})
-                      current[table + "_matching_refund_rows"] += count
-          print(json.dumps({"refund_posting_months": confirmed_posting_months,
-                            "existing_refund_adjustments": stored_adjustments,
-                            "original_ledger_coverage_gap": unmatched_originals}))
+                  verify_identity_comparison["historical_coupon_with_different_ledger_verify_id"] += 1
+                  history = session.execute(text(
+                      "SELECT verify_id, verify_time, cancel_time, verify_status "
+                      "FROM raw_douyin_verify_records WHERE coupon_id=:coupon LIMIT 50"
+                  ), {"coupon":row["coupon_id"]}).mappings().all()
+                  verify_identity_comparison["coupons_with_one_raw_history"] += len(history) == 1
+                  verify_identity_comparison["coupons_with_canceled_history"] += any(h["cancel_time"] for h in history)
+                  for reference in found:
+                      provider_time = source_datetime(reference.get("verify_time"))
+                      verify_identity_comparison["different_verify_id_records"] += 1
+                      verify_identity_comparison["provider_record_exact_frozen_time"] += bool(
+                          provider_time and provider_time == row["verification_time"]
+                      )
+                      verify_identity_comparison["provider_id_present_in_other_local_rows"] += any(
+                          str(reference.get("verify_id")) == h["verify_id"] for h in history
+                      )
+                      verify_identity_comparison["provider_time_present_in_other_local_rows"] += any(
+                          provider_time and provider_time == h["verify_time"] for h in history
+                      )
+                      if not provider_time or row["verification_time"] is None:
+                          verify_identity_comparison["missing_time"] += 1
+                      else:
+                          delta = abs((provider_time - row["verification_time"]).total_seconds())
+                          verify_identity_comparison["within_minute"] += delta <= 60
+                          verify_identity_comparison["within_hour"] += delta <= 3600
+                          verify_identity_comparison["within_day"] += delta <= 86400
+                      verify_identity_comparison[f"ledger_state_{reference.get('ledger_status')}"] += 1
+          print(json.dumps({"historical_verify_identity_comparison": verify_identity_comparison}))
           PY
