@@ -36,6 +36,7 @@ jobs:
             -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-worker-1 python -' <<'PY'
           import json
+          from collections import Counter, defaultdict
           from sqlalchemy import text
           from apps.api.dy_api.db import get_session_factory
 
@@ -86,15 +87,42 @@ jobs:
             FROM coupons x
             LEFT JOIN raw_douyin_order_coupons q ON q.coupon_id = x.coupon_id AND q.order_id = x.order_id
           )
-          SELECT month, COUNT(*) AS charged_coupons,
-            COUNT(*) FILTER (WHERE verifications <> 1) AS nonunique_verification,
-            COUNT(*) FILTER (WHERE refund_on_coupon) AS refund_signaled_by_coupon,
-            COUNT(*) FILTER (WHERE raw_refund_on_order) AS successful_after_sale_order,
-            COUNT(*) FILTER (WHERE raw_refund_on_coupon) AS successful_after_sale_coupon,
-            COUNT(*) FILTER (WHERE explicit_refund_event) AS verified_refund_events,
-            COUNT(*) FILTER (WHERE (refund_on_coupon OR raw_refund_on_coupon)
-                             AND NOT explicit_refund_event) AS coupon_without_verified_refund_event
-          FROM sources GROUP BY month ORDER BY month
+          SELECT x.month, q.coupon_status_normalized,
+            COALESCE(NULLIF(q.coupon_refunded_amount_cent,0), q.coupon_refunded_cent, 0) AS refund_snapshot,
+            q.coupon_paid_amount_cent AS buyer_amount,
+            (q.latest_refund_at IS NOT NULL OR q.coupon_refund_time IS NOT NULL) AS coupon_refund_date_known,
+            (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'raw_status', child->>'refund_status',
+                'complete_time_known', COALESCE(NULLIF(child->>'complete_time','0'),NULLIF(r.raw_payload->>'complete_time','0')) IS NOT NULL,
+                'user_refund_amount', child->>'user_refund_amount',
+                'real_refund_amount', child->>'real_refund_amount',
+                'total_refund_amount', child->>'total_refund_amount',
+                'platform_market_refund_amount', child->>'platform_market_refund_amount'
+             )), '[]'::jsonb)
+             FROM raw_douyin_refund_records r
+             CROSS JOIN LATERAL jsonb_array_elements(
+               CASE WHEN jsonb_typeof(r.raw_payload->'refund_info_list')='array'
+                    THEN r.raw_payload->'refund_info_list' ELSE '[]'::jsonb END
+             ) AS child
+             WHERE r.order_id=x.order_id AND r.normalized_refund_status=2 AND child->>'certificate_id'=x.coupon_id
+            ) AS refund_lines,
+            (SELECT COUNT(DISTINCT s.store_id)
+             FROM settlement_statement s
+             JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
+             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
+                   AND e.original_business_month=x.month) AS statements_affected,
+            (SELECT COALESCE(SUM(e.fee_amount_cent),0)
+             FROM settlement_statement s JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
+             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
+                   AND e.original_business_month=x.month AND e.fee_direction=1) AS posted_promotion_cent,
+            (SELECT COALESCE(SUM(e.fee_amount_cent),0)
+             FROM settlement_statement s JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
+             WHERE s.is_current AND s.statement_status>=2 AND e.coupon_id=x.coupon_id
+                   AND e.original_business_month=x.month AND e.fee_direction=2) AS posted_management_cent
+          FROM sources x
+          JOIN raw_douyin_order_coupons q ON q.coupon_id=x.coupon_id AND q.order_id=x.order_id
+          WHERE (x.refund_on_coupon OR x.raw_refund_on_coupon) AND NOT x.explicit_refund_event
+          ORDER BY x.month, x.coupon_id
           """
           with get_session_factory()(autoflush=False) as session:
               session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
@@ -103,5 +131,25 @@ jobs:
               if revision != "20261206_0077":
                   raise SystemExit("Unexpected revision in production source; verify deployment first")
               result = [dict(r) for r in session.execute(text(query)).mappings()]
-              print(json.dumps({"revision": revision, "refund_coverage": result}))
+              stats = defaultdict(Counter)
+              for row in result:
+                  totals = stats[row["month"]]
+                  totals["unresolved"] += 1
+                  totals["coupon_status_" + str(row["coupon_status_normalized"])] += 1
+                  totals["coupon_amount_known"] += row["refund_snapshot"] > 0
+                  totals["coupon_amount_equals_buyer"] += row["refund_snapshot"] > 0 and row["refund_snapshot"] == row["buyer_amount"]
+                  totals["coupon_refund_date_known"] += row["coupon_refund_date_known"]
+                  totals["posted_statement_coupons"] += row["statements_affected"] > 0
+                  totals["posted_promotion_cent_before_review"] += int(row["posted_promotion_cent"])
+                  totals["posted_management_cent_before_review"] += int(row["posted_management_cent"])
+                  lines = row["refund_lines"]
+                  totals["matched_native_lines"] += len(lines)
+                  for line in lines:
+                      totals["native_status_" + str(line["raw_status"])] += 1
+                      totals["native_refund_completion_known"] += line["complete_time_known"]
+                      for field in ("user_refund_amount", "real_refund_amount", "total_refund_amount", "platform_market_refund_amount"):
+                          value = line[field]
+                          totals[field + "_present"] += value not in (None, "")
+                          totals[field + "_matches_coupon"] += row["refund_snapshot"] > 0 and value == str(row["refund_snapshot"])
+              print(json.dumps({"revision": revision, "refund_detail": stats}))
           PY
