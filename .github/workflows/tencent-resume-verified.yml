@@ -88,6 +88,11 @@ jobs:
             LEFT JOIN raw_douyin_order_coupons q ON q.coupon_id = x.coupon_id AND q.order_id = x.order_id
           )
           SELECT x.month, x.coupon_id, x.order_id, q.coupon_status_normalized,
+            (SELECT array_agg(DISTINCT a.qualifying_verify_id) FILTER (WHERE a.qualifying_verify_id IS NOT NULL)
+             FROM active a WHERE a.coupon_id = x.coupon_id AND a.month = x.month) AS verify_ids,
+            (SELECT MAX(v.verify_time) FROM active a JOIN raw_douyin_verify_records v
+               ON v.verify_id = a.qualifying_verify_id
+             WHERE a.coupon_id = x.coupon_id AND a.month = x.month) AS verification_time,
             COALESCE(NULLIF(q.coupon_refunded_amount_cent,0), q.coupon_refunded_cent, 0) AS refund_snapshot,
             q.coupon_paid_amount_cent AS buyer_amount,
             (q.latest_refund_at IS NOT NULL OR q.coupon_refund_time IS NOT NULL) AS coupon_refund_date_known,
@@ -153,66 +158,50 @@ jobs:
                           totals[field + "_present"] += value not in (None, "")
                           totals[field + "_matches_coupon"] += row["refund_snapshot"] > 0 and value == str(row["refund_snapshot"])
               print(json.dumps({"revision": revision, "refund_detail": stats}))
-          from datetime import timedelta
-          from zoneinfo import ZoneInfo
-          import re
           from apps.worker.collectors.normalizers import source_datetime
           from apps.worker.pipeline import build_douyin_client_from_env
-          from src.dy_data.douyin_client import DouyinApiError
+          from apps.worker.receipt_amounts import parse_receipt_amount_cent
           client = build_douyin_client_from_env()
-          account = client.credentials.account_id
-          dates = defaultdict(set)
+          coupon_ids = sorted({row["coupon_id"] for row in result})
+          assert 1 <= len(coupon_ids) <= 20
+          payload = client._get_json("https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/",
+              {"certificate_ids": ",".join(coupon_ids)})
+          returned = (payload.get("data") or {}).get("records") or []
+          evidence = defaultdict(Counter)
           for row in result:
-              if row["month"] != "2026-11":
+              stats = evidence[row["month"]]
+              stats["cases"] += 1
+              records = {entry.get("ledger_id"):entry for entry in returned
+                         if str(entry.get("certificate_id")) == row["coupon_id"]
+                         and str(entry.get("order_id")) == row["order_id"]
+                         and str(entry.get("verify_id")) in (row["verify_ids"] or [])
+                         and source_datetime(entry.get("verify_time")) == row["verification_time"]}
+              stats["with_exact_time_ledger"] += bool(records)
+              if len(records) != 1 or len(row["refund_lines"]) != 1:
                   continue
-              for item in row["refund_lines"]:
-                  complete = source_datetime(item["complete_time"])
-                  if complete is not None:
-                      day = complete.astimezone(ZoneInfo("Asia/Shanghai")).date()
-                      dates[day].add(row["coupon_id"])
-                      dates[day + timedelta(days=1)].add(row["coupon_id"])
-          assert 1 <= len(dates) <= 8
-          findings = Counter()
-          permissions = set()
-          found = set()
-          for day, ids in sorted(dates.items()):
-              cursor = "0"
-              searched = set()
-              response_complete = False
-              for _ in range(20):
-                  try:
-                      payload = client._get_json(
-                          "https://open.douyin.com/goodlife/v1/settle/bill/composite_query/",
-                          {"account_id": account, "root_account_id": account, "bill_date": day.isoformat(),
-                           "cursor": cursor, "size": 50, "biz_type": 1},
-                      )
-                  except DouyinApiError as exc:
-                      codes = re.findall(r"(?<![0-9])(?:21|28)[0-9]{5}(?![0-9])", str(exc))
-                      permissions.update(codes or ["transport_or_unknown"])
-                      break
-                  data = payload.get("data") or {}
-                  extra = payload.get("extra") or {}
-                  code = data.get("error_code") or extra.get("error_code")
-                  if code not in (None, 0, "0"):
-                      permissions.add(str(code))
-                      break
-                  findings["pages_read"] += 1
-                  for record in data.get("ledger_records") or []:
-                      certificate = str(record.get("certificate_id") or "")
-                      if certificate in ids:
-                          found.add(certificate)
-                          findings["matched_settle_type_" + str(record.get("settle_type"))] += 1
-                  if not data.get("has_more"):
-                      response_complete = True
-                      break
-                  cursor = str(data.get("cursor") or "")
-                  if not cursor or cursor in searched:
-                      break
-                  searched.add(cursor)
-              findings["dates_complete"] += response_complete
-              if permissions:
-                  break
-          print(json.dumps({"reverse_billing_probe": {"candidate_dates": len(dates),
-              "candidate_coupons": len(set().union(*dates.values())), "findings": findings,
-              "matched_coupons": len(found), "api_errors": sorted(permissions)}}))
+              amount = next(iter(records.values()))["amount"]
+              basis = parse_receipt_amount_cent(amount.get("ledger_total"))
+              pay = parse_receipt_amount_cent(amount.get("pay"))
+              if basis is None or pay is None or basis < pay:
+                  stats["unexpected_gross_relationship"] += 1
+                  continue
+              refund = row["refund_lines"][0]
+              user = parse_receipt_amount_cent(refund["user_refund_amount"])
+              platform = parse_receipt_amount_cent(refund["platform_market_refund_amount"])
+              total = parse_receipt_amount_cent(refund["total_refund_amount"])
+              real = parse_receipt_amount_cent(refund["real_refund_amount"])
+              if user is None or platform is None:
+                  continue
+              stats["user_refund_positive"] += user > 0
+              stats["platform_refund_positive"] += platform > 0
+              stats["gross_has_eligible_platform_subsidy"] += basis > pay
+              stats["user_refund_matches_paid"] += user > 0 and user == pay
+              stats["user_refund_below_paid"] += 0 < user < pay
+              stats["user_refund_above_paid"] += user > pay
+              stats["platform_refund_exceeds_eligible_subsidy"] += platform > basis - pay
+              stats["total_refund_equals_original_gross"] += total == basis
+              stats["actual_refund_equals_user_plus_platform"] += real == user + platform
+              stats["native_user_plus_platform_cent"] += user + platform
+              stats["original_ledger_gross_cent"] += basis
+          print(json.dumps({"refund_field_crosscheck": evidence}))
           PY
