@@ -82,6 +82,8 @@ from apps.worker.historical_sale_attribution import (
 from apps.worker.receipt_amounts import (
     load_order_attributions,
     resolve_coupon_receipt_cent,
+    settlement_ledger_basis_required,
+    verified_ledger_basis_cent,
 )
 from apps.worker.repositories import (
     finish_job_run,
@@ -3095,7 +3097,7 @@ def _materialize_coupon(
     if calculate_commission:
         # DYDATA-97: commission uses a separate receipt basis. The paid amount above
         # stays a verbatim fact on the detail and is never the fee basis.
-        receipt_amount_cent = resolve_coupon_receipt_cent(session, order, coupon)
+        receipt_amount_cent = _direction_source_amount(session, order, coupon, verify)
         configured_commission_rate = (
             Decimal(sku_rule.commission_rate) if sku_rule else Decimal("0")
         )
@@ -4914,14 +4916,9 @@ def _direction_source_amount(
     coupon: RawDouyinOrderCoupon,
     verify: RawDouyinVerifyRecord | None,
 ) -> int | None:
-    """Receipt basis for both fee directions.
-
-    The verification proves eligibility and timing, but its ``paid`` amount is
-    not a receipt and must never become the fee basis. DYDATA-97 resolves the
-    receipt from the saved order/coupon payload only.
-    """
-
-    del verify
+    """Resolve the configured coupon basis for both fee directions."""
+    if settlement_ledger_basis_required():
+        return verified_ledger_basis_cent(verify, coupon_id=coupon.coupon_id, order_id=order.order_id)
     return resolve_coupon_receipt_cent(session, order, coupon)
 
 
@@ -7634,6 +7631,20 @@ def _receipt_amounts_for_details(
     optional context; nothing is cached across runs.
     """
 
+    if settlement_ledger_basis_required():
+        ids = sorted({detail.verify_id for detail in details if detail.verify_id})
+        verifies = {}
+        for start in range(0, len(ids), RECEIPT_COUPON_BATCH_SIZE):
+            rows = session.scalars(select(RawDouyinVerifyRecord).where(
+                RawDouyinVerifyRecord.verify_id.in_(ids[start : start + RECEIPT_COUPON_BATCH_SIZE])
+            ))
+            verifies.update({row.verify_id: row for row in rows})
+        return {
+            detail.coupon_id: verified_ledger_basis_cent(
+                verifies.get(detail.verify_id), coupon_id=detail.coupon_id, order_id=detail.order_id,
+            )
+            for detail in details
+        }
     coupon_ids = sorted({detail.coupon_id for detail in details})
     if not coupon_ids:
         return {}

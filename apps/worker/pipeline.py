@@ -187,6 +187,10 @@ class EmptyDouyinClient:
     ) -> dict[str, Any]:
         return {"data": {"verify_records": [], "has_more": False}}
 
+    def query_coupon_ledgers(self, certificate_ids: list[str]) -> dict[str, Any]:
+        _ = certificate_ids
+        return {"data": {"records": []}}
+
     def query_craftsman_bind_info(self, *, cursor: str | int | None = None, size: int = 50) -> dict[str, Any]:
         return {"data": {"openapi_merchat_craftsman_info": [], "has_more": False}}
 

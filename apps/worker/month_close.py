@@ -99,6 +99,7 @@ ACTIVE_REBUILD = "active_rebuild"
 READY = "ready"
 QUALIFICATION_NOT_READY = "account_qualification_not_ready"
 STORE_EVIDENCE_NOT_READY = "store_evidence_not_ready"
+COUPON_LEDGER_NOT_READY = "coupon_ledger_not_ready"
 CALCULATION_READY = "calculation_ready"
 CALCULATION_INPUT_PROTOCOL = "month-close-calculation-v1"
 MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
@@ -106,7 +107,10 @@ MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
 # Operator-visible readiness alert type.  One row per (business_month, state),
 # removed again as soon as the month becomes dispatchable.
 READINESS_ISSUE_TYPE = "month_close_source_not_ready"
-_NOT_READY_STATES = (WATERMARK_INCOMPLETE, NO_CURRENT_RESULTS, LOCKED, QUALIFICATION_NOT_READY, STORE_EVIDENCE_NOT_READY)
+_NOT_READY_STATES = (
+    WATERMARK_INCOMPLETE, NO_CURRENT_RESULTS, LOCKED, QUALIFICATION_NOT_READY,
+    STORE_EVIDENCE_NOT_READY, COUPON_LEDGER_NOT_READY,
+)
 
 _logger = logging.getLogger("apps.worker.month_close")
 
@@ -332,6 +336,7 @@ def _calculation_inputs_digest(
 ) -> str:
     """Stream only the month's source graph; fee outputs never advance this key."""
     from apps.worker.monthly_personal_exclusions import load_reviewed_coupon_exclusions
+    from apps.worker.receipt_amounts import settlement_ledger_basis_required
     from apps.worker.standalone_month_close import standalone_close_month
 
     version = frozen_version(session, business_month)
@@ -514,10 +519,14 @@ def _calculation_inputs_digest(
           *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS, *ORDER_SALE_CHANNEL_PATHS))))
     feed(RawDouyinOrderCoupon, in_ids(RawDouyinOrderCoupon.order_id, orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
+    verify_digest_fields = (func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",)
+    if settlement_ledger_basis_required():
+        digest.update(b"\0coupon_verified_ledger_total_v1")
+        verify_digest_fields += (RawDouyinVerifyRecord.settlement_ledger,)
     feed(RawDouyinVerifyRecord, verify_scope_condition,
          ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"),
          tuple((key,) for key in ("verify_id", "id", "coupon_id", "certificate_id", "code", "verify_time", "cancel_time")),
-         extra=(func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",))
+         extra=verify_digest_fields)
     feed(clue, clue_scope, ("clue_row_key", "order_id", "author_nickname", "create_time_detail"),
          (("order_id",), ("author_nickname",), ("author_douyin_id",)))
     pairing_fields = tuple(tuple(path.split(".")) for path in ("owner_account_id", "sale_info.account_id",
@@ -911,6 +920,8 @@ def _certified_month_inputs(
     from apps.worker.monthly_store_evidence import (
         MissingStoreEvidenceError, StoreEvidenceError, freeze_store_evidence, frozen_store_evidence,
     )
+    from apps.worker.monthly_ledger_collection import monthly_coupon_ledgers_collected
+    from apps.worker.receipt_amounts import settlement_ledger_basis_required
 
     prior = session.get(SettlementMonthClose, month)
     if prior is not None and prior.is_complete:
@@ -918,6 +929,9 @@ def _certified_month_inputs(
     revisions = published_days_revisions(session, month)
     if revisions is None:
         _sync_readiness_issue(session, month, WATERMARK_INCOMPLETE)
+        return None
+    if settlement_ledger_basis_required() and not monthly_coupon_ledgers_collected(session, month, revisions):
+        _sync_readiness_issue(session, month, COUPON_LEDGER_NOT_READY)
         return None
     qualification = _qualification_for_discovery(session, month, now=now, phase=phase)
     if qualification is None:

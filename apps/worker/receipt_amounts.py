@@ -37,6 +37,7 @@ strings and absent values are rejected.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Mapping
@@ -44,7 +45,8 @@ from typing import Any, Iterable, Mapping
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon
+from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord
+from apps.worker.collectors.normalizers import source_datetime
 
 RECEIPT_AMOUNT_FIELD = "receipt_amount"
 SUB_ORDER_AMOUNT_FIELD = "sub_order_amount_infos"
@@ -53,6 +55,32 @@ SUB_ORDER_ID_FIELD = "sub_order_id"
 # The order payload's own purchase-quantity field ("购买数量"). It is the only
 # unit-count evidence we trust when deciding a single-coupon order total.
 INTERFACE_COUNT_FIELD = "count"
+
+
+def settlement_ledger_basis_required() -> bool:
+    return os.getenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def verified_ledger_basis_cent(
+    verify: RawDouyinVerifyRecord | None, *, coupon_id: str, order_id: str,
+) -> int | None:
+    """Use the ledger total bound to the exact coupon, order and verification."""
+    if verify is None or verify.coupon_id != coupon_id:
+        return None
+    evidence = verify.settlement_ledger
+    if not isinstance(evidence, dict) or (
+        evidence.get("certificate_id"), evidence.get("order_id"), evidence.get("verify_id")
+    ) != (coupon_id, order_id, verify.verify_id):
+        return None
+    evidence_time = evidence.get("verify_time")
+    if verify.verify_time is None or not isinstance(evidence_time, str) or (
+        source_datetime(evidence_time) != source_datetime(verify.verify_time)
+    ):
+        return None
+    total = evidence.get("ledger_total")
+    if type(total) is int and 0 <= total <= 2_147_483_647:
+        return total
+    return None
 
 
 def parse_receipt_amount_cent(value: Any) -> int | None:

@@ -85,6 +85,18 @@ def test_client_token_request_uses_client_credentials():
     client = client_with(http)
 
     assert client.get_client_token() == "token-1"
+
+
+def test_coupon_ledger_query_rejects_authorization_errors_in_extra():
+    http = FakeHttp([
+        FakeResponse({"data": {"access_token": "token-1"}}),
+        FakeResponse({"data": {"error_code": 0, "records": []}, "extra": {"error_code": 2190004}}),
+    ])
+
+    with pytest.raises(DouyinApiError, match="2190004"):
+        client_with(http).query_coupon_ledgers(["cert-1", "cert-2"])
+
+    assert http.calls[-1]["params"] == {"certificate_ids": "cert-1,cert-2"}
     assert http.calls[0]["json"] == {
         "client_key": "app-1",
         "client_secret": "secret-1",

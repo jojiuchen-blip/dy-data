@@ -35,6 +35,7 @@ from apps.api.dy_api.models import (
     DouyinRefundEvent,
     RawDouyinOrder,
     RawDouyinOrderCoupon,
+    RawDouyinVerifyRecord,
     SettlementFeeResult,
     SettlementFeeResultCurrent,
     SettlementOrderDetail,
@@ -321,6 +322,131 @@ def test_zero_receipt_is_preserved_as_zero(db_session: Session) -> None:
         assert result.fee_base_cent == 0
         assert result.fee_amount_cent == 0
     assert not _has_issue(db_session, "dual_fee_missing_coupon_amount", "coupon-receipt-zero")
+
+
+def test_ledger_basis_required_rejects_order_receipt_without_ledger(db_session, monkeypatch):
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    _seed_dual_base(db_session)
+    _add_dual_order(
+        db_session,
+        "order-no-ledger",
+        paid_cent=11800,
+        coupons=[{"coupon_id": "coupon-no-ledger", "order_item_id": "item-1"}],
+        order_payload={"receipt_amount": 11800},
+    )
+
+    rebuild_dual_fee_results(db_session, calculation_run_id="ledger-required")
+
+    assert _fee_result(db_session, "coupon-no-ledger", PROMOTION_FEE) is None
+    assert _fee_result(db_session, "coupon-no-ledger", MANAGEMENT_FEE) is None
+    assert _has_issue(db_session, "dual_fee_missing_coupon_amount", "coupon-no-ledger")
+
+
+@pytest.mark.parametrize("ledger_total, promotion_cent", [(16800, 1680), (0, 0)])
+def test_ledger_basis_uses_the_exact_redemption_amount(
+    db_session, monkeypatch, ledger_total, promotion_cent,
+):
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    _seed_dual_base(db_session)
+    _add_dual_order(
+        db_session,
+        "order-ledger",
+        paid_cent=11800,
+        coupons=[{"coupon_id": "coupon-ledger", "order_item_id": "item-1"}],
+        order_payload={"receipt_amount": 11800},
+    )
+    verify = db_session.get(RawDouyinVerifyRecord, "verify-coupon-ledger")
+    verify.settlement_ledger = {
+        "certificate_id": "coupon-ledger",
+        "order_id": "order-ledger",
+        "verify_id": "verify-coupon-ledger",
+        "verify_time": verify.verify_time.isoformat(),
+        "ledger_total": ledger_total,
+        "ledger_ids": ["ledger-1"],
+    }
+
+    rebuild_dual_fee_results(db_session, calculation_run_id="ledger-proof")
+
+    promotion = _fee_result(db_session, "coupon-ledger", PROMOTION_FEE)
+    management = _fee_result(db_session, "coupon-ledger", MANAGEMENT_FEE)
+    assert promotion.source_amount_cent == management.source_amount_cent == ledger_total
+    assert promotion.fee_amount_cent == promotion_cent
+    assert management.fee_amount_cent == promotion_cent * 2
+
+
+def test_coupon_ledger_collects_one_proven_basis_for_repeated_order_lines(db_session, monkeypatch):
+    from apps.worker.collectors.coupon_ledgers import collect_coupon_ledgers
+
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    _seed_dual_base(db_session)
+    _add_dual_order(
+        db_session, "order-repeated-ledger", paid_cent=133200,
+        coupons=[{"coupon_id": "coupon-repeated-ledger", "order_item_id": "item-1"}],
+        order_payload={
+            "count": 2,
+            "receipt_amount": 133200,
+            "sub_order_amount_infos": [
+                {"order_item_id": "item-1", "receipt_amount": 66600},
+                {"order_item_id": "item-2", "receipt_amount": 66600},
+            ],
+        },
+    )
+    ledger_line = {
+        "certificate_id": "coupon-repeated-ledger",
+        "order_id": "order-repeated-ledger",
+        "verify_id": "verify-coupon-repeated-ledger",
+        "verify_time": _dt(5).timestamp(),
+        "amount": {"ledger_total": 67000, "pay": 66600},
+    }
+
+    class Client:
+        def query_coupon_ledgers(self, certificate_ids):
+            assert certificate_ids == ["coupon-repeated-ledger"]
+            return {"data": {"records": [
+                {**ledger_line, "ledger_id": "entry-1"},
+                {**ledger_line, "ledger_id": "entry-1"},
+                {**ledger_line, "ledger_id": "entry-2"},
+                {**ledger_line, "ledger_id": "other-verification", "verify_id": "historical-reversal"},
+                {**ledger_line, "ledger_id": "reused-verification", "verify_time": _dt(4).timestamp()},
+            ]}}
+
+    stats = collect_coupon_ledgers(
+        db_session, Client(), start=_dt(4), end=_dt(6), now=_dt(7), apply=True,
+    )
+    db_session.flush()
+    assert stats["repeated_order_lines"] == 1
+    verify = db_session.get(RawDouyinVerifyRecord, "verify-coupon-repeated-ledger")
+    assert verify.settlement_ledger["ledger_ids"] == ["entry-1", "entry-2"]
+
+    rebuild_dual_fee_results(db_session, calculation_run_id="ledger-repeat")
+
+    result = _fee_result(db_session, "coupon-repeated-ledger", PROMOTION_FEE)
+    assert result.source_amount_cent == 67000
+    assert result.fee_amount_cent == 6700
+
+
+def test_ledger_evidence_does_not_follow_a_reused_verification_id(db_session, monkeypatch):
+    from apps.worker.receipt_amounts import verified_ledger_basis_cent
+
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    _seed_dual_base(db_session)
+    _add_dual_order(
+        db_session, "order-reused-ledger", paid_cent=11800,
+        coupons=[{"coupon_id": "coupon-reused-ledger", "order_item_id": "item-1"}],
+        order_payload={"receipt_amount": 11800},
+    )
+    verify = db_session.get(RawDouyinVerifyRecord, "verify-coupon-reused-ledger")
+    verify.settlement_ledger = {
+        "certificate_id": verify.coupon_id,
+        "order_id": "order-reused-ledger",
+        "verify_id": verify.verify_id,
+        "verify_time": verify.verify_time.isoformat(),
+        "ledger_total": 16800,
+    }
+
+    assert verified_ledger_basis_cent(verify, coupon_id=verify.coupon_id, order_id="order-reused-ledger") == 16800
+    verify.verify_time = _dt(6)
+    assert verified_ledger_basis_cent(verify, coupon_id=verify.coupon_id, order_id="order-reused-ledger") is None
 
 
 @pytest.mark.parametrize(
@@ -896,25 +1022,43 @@ def test_single_coupon_partial_sub_order_total_is_not_used(
     )
 
 
+@pytest.mark.parametrize(
+    "ledger_gross, refund_type, refund_cent, net_base",
+    [
+        pytest.param(None, 1, 3000, 5000, id="order-receipt-partial"),
+        pytest.param(16800, 1, 3000, 13800, id="coupon-ledger-partial"),
+        pytest.param(16800, 2, 11800, 0, id="coupon-ledger-full-with-subsidy"),
+    ],
+)
 def test_refund_uses_receipt_base_without_double_subtracting_paid(
-    db_session: Session,
+    db_session: Session, monkeypatch, ledger_gross, refund_type, refund_cent, net_base,
 ) -> None:
     _seed_dual_base(db_session)
     _add_dual_order(
         db_session,
         "order-receipt-refund",
-        paid_cent=10000,
+        paid_cent=11800,
         coupons=[{"coupon_id": "coupon-receipt-refund", "order_item_id": "item-r"}],
         order_payload={"receipt_amount": 8000},
     )
+    if ledger_gross is not None:
+        monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+        verify = db_session.get(RawDouyinVerifyRecord, "verify-coupon-receipt-refund")
+        verify.settlement_ledger = {
+            "certificate_id": "coupon-receipt-refund",
+            "order_id": "order-receipt-refund",
+            "verify_id": verify.verify_id,
+            "verify_time": verify.verify_time.isoformat(),
+            "ledger_total": ledger_gross,
+        }
     db_session.add(
         DouyinRefundEvent(
             refund_event_id="refund-receipt",
             order_id="order-receipt-refund",
             coupon_id="coupon-receipt-refund",
-            refund_type=1,
+            refund_type=refund_type,
             refund_status=2,
-            refund_amount_cent=3000,
+            refund_amount_cent=refund_cent,
             occurred_at=_dt(10),
             source_run_id="receipt-refund",
             raw_payload={},
@@ -927,15 +1071,12 @@ def test_refund_uses_receipt_base_without_double_subtracting_paid(
     promotion = _fee_result(db_session, "coupon-receipt-refund", PROMOTION_FEE)
     management = _fee_result(db_session, "coupon-receipt-refund", MANAGEMENT_FEE)
     assert promotion is not None and management is not None
-    # One receipt base (8000, not paid 10000) minus the refund once.
-    assert promotion.source_amount_cent == 8000
-    assert promotion.refunded_amount_cent == 3000
-    assert promotion.fee_base_cent == 5000
-    assert promotion.fee_amount_cent == 500
-    assert management.source_amount_cent == 8000
-    assert management.refunded_amount_cent == 3000
-    assert management.fee_base_cent == 5000
-    assert management.fee_amount_cent == 1000
+    gross = ledger_gross if ledger_gross is not None else 8000
+    assert promotion.source_amount_cent == management.source_amount_cent == gross
+    assert promotion.refunded_amount_cent == management.refunded_amount_cent == gross - net_base
+    assert promotion.fee_base_cent == management.fee_base_cent == net_base
+    assert promotion.fee_amount_cent == net_base // 10
+    assert management.fee_amount_cent == net_base // 5
 
 
 # ---------------------------------------------------------------------------

@@ -158,6 +158,7 @@ class RawDouyinVerifyRecord(Base):
     paid_amount_cent: Mapped[int | None] = mapped_column(Integer)
     cancel_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw_payload: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, default=dict)
+    settlement_ledger: Mapped[dict[str, Any] | None] = mapped_column(JSON_TYPE, nullable=True)
     source_run_id: Mapped[str | None] = mapped_column(Text, index=True)
     payload_fingerprint: Mapped[str | None] = mapped_column(String(64))
     source_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

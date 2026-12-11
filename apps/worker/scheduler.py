@@ -588,6 +588,7 @@ def _month_close_discovery_deferred(factory) -> bool:
 def _month_close_discovery_loop(factory, stop: Event) -> None:
     """Queue eligible month closes at a separate cadence from daily claims."""
     from apps.ops_agent.resources import ResourceAction
+    from apps.worker.monthly_ledger_collection import advance_monthly_coupon_ledgers
     from apps.worker.resource_monitor import current_resource_decision
 
     while not stop.is_set() and not _STOP:
@@ -596,12 +597,15 @@ def _month_close_discovery_loop(factory, stop: Event) -> None:
             if (current_resource_decision().action is ResourceAction.ALLOW
                     and not _month_close_discovery_deferred(factory)
                     and not stop.is_set() and not _STOP):
-                delay = MONTH_CLOSE_DISCOVERY_INTERVAL_SECONDS
-                started_at = time.monotonic()
-                _log("month_close_discovery_started")
-                job_id = ensure_month_close_job(factory, bounded=True)
-                elapsed_seconds = round(time.monotonic() - started_at, 1)
-                _log(f"month_close_discovery_finished job_available={job_id is not None} elapsed_seconds={elapsed_seconds}")
+                if advance_monthly_coupon_ledgers(factory):
+                    _log("month_close_coupon_ledger_day_finished")
+                else:
+                    delay = MONTH_CLOSE_DISCOVERY_INTERVAL_SECONDS
+                    started_at = time.monotonic()
+                    _log("month_close_discovery_started")
+                    job_id = ensure_month_close_job(factory, bounded=True)
+                    elapsed_seconds = round(time.monotonic() - started_at, 1)
+                    _log(f"month_close_discovery_finished job_available={job_id is not None} elapsed_seconds={elapsed_seconds}")
         except Exception as exc:  # noqa: BLE001 - a failed scan stays off the daily scheduler.
             _log(f"month_close_discovery_failed type={type(exc).__name__}")
         stop.wait(delay)
@@ -806,6 +810,10 @@ def _process_settlement_and_finance_queue(
     if process_due_auto_confirmations(factory):
         return True
     if discover_month_close:
+        from apps.worker.monthly_ledger_collection import advance_monthly_coupon_ledgers
+
+        if allow_automatic_month_close and advance_monthly_coupon_ledgers(factory):
+            return True
         ensure_month_close_job(factory)
     rebuild_options = {} if allow_automatic_month_close else {"allow_automatic_month_close": False}
     rebuild = process_queued_settlement_rebuilds(factory, **rebuild_options)
