@@ -1,88 +1,107 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
+
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: dydata-production-release-observe
   cancel-in-progress: false
+
 jobs:
-  resume:
+  coupon-refund-coverage:
+    if: github.ref == 'refs/heads/codex/dydata-134-readonly-refund-audit'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: Read refund coverage from the deployed settlement database
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" 'docker exec -i dy-dashboard-worker-1 python -' <<'PY'
+          import json
+          from sqlalchemy import text
+          from apps.api.dy_api.db import get_session_factory
+
+          query = """
+          WITH active AS (
+            SELECT f.original_business_month AS month, f.coupon_id, f.order_id,
+                   f.qualifying_verify_id
+            FROM settlement_fee_result_current c
+            JOIN settlement_fee_result f ON f.fee_result_id = c.fee_result_id
+            WHERE f.original_business_month BETWEEN '2026-08' AND '2026-11'
+            UNION
+            SELECT f.original_business_month, f.coupon_id, f.order_id, f.qualifying_verify_id
+            FROM settlement_statement s
+            JOIN settlement_statement_entry e ON e.statement_id = s.statement_id
+            JOIN settlement_fee_result f ON f.fee_result_id = e.original_fee_result_id
+            WHERE s.statement_month BETWEEN '2026-08' AND '2026-11' AND
+                  s.is_current AND s.statement_status >= 2 AND e.source_type = 1
+          ), coupons AS (
+            SELECT month, coupon_id, order_id, COUNT(DISTINCT qualifying_verify_id) AS verifications
+            FROM active GROUP BY month, coupon_id, order_id
+          ), sources AS (
+            SELECT x.*,
+              (q.coupon_status_normalized = 'refunded' OR
+               COALESCE(q.coupon_refunded_amount_cent, q.coupon_refunded_cent, 0) > 0 OR
+               q.coupon_refund_time IS NOT NULL OR q.latest_refund_at IS NOT NULL) AS refund_on_coupon,
+              EXISTS (
+                SELECT 1 FROM raw_douyin_refund_records r
+                WHERE r.order_id = x.order_id AND r.normalized_refund_status = 2
+              ) AS raw_refund_on_order,
+              EXISTS (
+                SELECT 1 FROM raw_douyin_refund_records r
+                WHERE r.order_id = x.order_id AND r.normalized_refund_status = 2 AND
+                (r.raw_payload->>'certificate_id' = x.coupon_id OR
+                 r.raw_payload->>'coupon_id' = x.coupon_id OR
+                 EXISTS (
+                   SELECT 1 FROM jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(r.raw_payload->'refund_info_list') = 'array'
+                          THEN r.raw_payload->'refund_info_list' ELSE '[]'::jsonb END
+                   ) AS child
+                   WHERE child->>'certificate_id' = x.coupon_id
+                 ))
+              ) AS raw_refund_on_coupon,
+              EXISTS (
+                SELECT 1 FROM douyin_refund_event e
+                WHERE e.order_id = x.order_id AND e.coupon_id = x.coupon_id AND
+                      e.refund_status = 2
+              ) AS explicit_refund_event
+            FROM coupons x
+            LEFT JOIN raw_douyin_order_coupons q ON q.coupon_id = x.coupon_id AND q.order_id = x.order_id
+          )
+          SELECT month, COUNT(*) AS charged_coupons,
+            COUNT(*) FILTER (WHERE verifications <> 1) AS nonunique_verification,
+            COUNT(*) FILTER (WHERE refund_on_coupon) AS refund_signaled_by_coupon,
+            COUNT(*) FILTER (WHERE raw_refund_on_order) AS successful_after_sale_order,
+            COUNT(*) FILTER (WHERE raw_refund_on_coupon) AS successful_after_sale_coupon,
+            COUNT(*) FILTER (WHERE explicit_refund_event) AS verified_refund_events,
+            COUNT(*) FILTER (WHERE (refund_on_coupon OR raw_refund_on_coupon)
+                             AND NOT explicit_refund_event) AS coupon_without_verified_refund_event
+          FROM sources GROUP BY month ORDER BY month
+          """
+          with get_session_factory()(autoflush=False) as session:
+              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+              session.execute(text("SET LOCAL statement_timeout = '15s'"))
+              revision = session.scalar(text("SELECT version_num FROM alembic_version"))
+              if revision != "20261206_0077":
+                  raise SystemExit("Unexpected revision in production source; verify deployment first")
+              result = [dict(r) for r in session.execute(text(query)).mappings()]
+              print(json.dumps({"revision": revision, "refund_coverage": result}))
+          PY
