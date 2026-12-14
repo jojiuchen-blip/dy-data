@@ -25,6 +25,7 @@ from apps.api.dy_api.models import (  # noqa: E402
     ClueFollowUpRecord,
     ClueMasterLead,
     DimStore,
+    DimStoreOrgAssignment,
     RawDouyinClue,
     RawDouyinOrder,
     User,
@@ -766,6 +767,57 @@ def test_clue_store_filter_options_are_limited_searchable_and_scope_safe(
     assert forbidden_selected.json()["data"]["stores"] == [
         {"store_id": "store-1", "store_name": "Store One"}
     ]
+
+
+def test_clue_names_follow_store_identity_after_renames(
+    client: TestClient, db_session: Session
+) -> None:
+    _seed_clue_center(db_session)
+    _seed_store_two_clue(db_session)
+    first = db_session.get(DimStore, "store-1")
+    second = db_session.get(DimStore, "store-2")
+    first.store_name = second.store_name = "Shared Place"
+    first.service_store_code = "service-store-1"
+    db_session.add(
+        DimStoreOrgAssignment(
+            service_store_code="service-store-1", service_store_name="Ocean Outlet"
+        )
+    )
+    original = db_session.get(ClueAssignmentRound, "order-2-1")
+    original.assigned_store_name = "Old Ocean Outlet"
+    db_session.commit()
+    _login(client)
+
+    expected = {
+        "store-1": "Ocean Outlet (store-1)",
+        "store-2": "Shared Place (store-2)",
+    }
+    for path, key in (
+        ("/api/v1/clues/filters", "assigned_stores"),
+        ("/api/v1/clues/filter-options/stores", "stores"),
+    ):
+        response = client.get(path)
+        assert response.status_code == 200
+        options = response.json()["data"][key]
+        assert len(options) == 2
+        assert {row["store_id"]: row["store_name"] for row in options} == expected
+
+    for keyword in ("Old Ocean Outlet", "Ocean Outlet", "store-1"):
+        response = client.get("/api/v1/clues/filter-options/stores", params={"q": keyword})
+        assert response.status_code == 200
+        assert response.json()["data"]["stores"] == [
+            {"store_id": "store-1", "store_name": expected["store-1"]}
+        ]
+
+    response = client.get("/api/v1/clues/assignment-rounds/export")
+    assert response.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(response.content.decode("utf-8-sig"))))
+    assert {row["assignment_round_id"] for row in rows} == {
+        "order-1-1", "order-2-1", "order-store-2-1"
+    }
+    assert all(row["assigned_store_name"] == expected[row["assigned_store_id"]] for row in rows)
+    db_session.refresh(original)
+    assert original.assigned_store_name == "Old Ocean Outlet"
 
 
 def test_clue_overview_separates_action_and_effective_follow_rates(
