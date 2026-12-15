@@ -22,6 +22,11 @@
 - **目标**：分账按有效核销汇总，退款与带货资格按原券验证
 - **操作**：复核订单、分账流水和冻结名册，按受审查的摘要追加两条当期门店绑定，接入原生退款事件及职人排除，修复旧迁移测试的历史样本
 - **结果**：8 笔对应 20 个分账流水，9 张区域券回读有效。9 个金额和核销用例、8 个资格回归通过。较早一轮的 6 个旧审核流程用例改用历史输入重测。完整 CI 与上线读回待核。
+- **17:02 生产发布及 11 月核验**
+  - 生产源码为 `f46c5ce7c749a0bc09fb799394b06e3c37cf5140`。[发布记录](https://github.com/jojiuchen-blip/dy-data/actions/runs/49474161691) 包含备份、迁移至 20261211_0078、五模块预热及服务验证。通过 `git diff --check`，本地聚焦回归 288 项通过、10 项跳过，CI 全量 6320 项通过、639 项跳过。
+  - 切换工具改用调度器实际心跳并隔离命令标准输入。[启用分账](https://github.com/jojiuchen-blip/dy-data/actions/runs/49495522488) 后已回读三个服务和持久配置。异常时可关闭分账开关并保留新增字段、退款及原始凭证。
+  - [采集](https://github.com/jojiuchen-blip/dy-data/actions/runs/49498981501) 覆盖 30 日，810 张对账券全匹配。整月另有 3 张无分账流水，重查后确认原订单 SKU 无生效费率。
+  - [月结派发](https://github.com/jojiuchen-blip/dy-data/actions/runs/49500824368) 后于 16:54 完成重算。[生产回读](https://github.com/jojiuchen-blip/dy-data/actions/runs/49502675602) 核实 8 张全退按有效冲减后均为零，其中 4 张尚未反映在已发布原账单。既有账单指纹、确认及发票关联数量保持，未新记跨期补差。
 - **涉及文件**：apps/worker/collectors/coupon_ledgers.py、apps/worker/collectors/ledger_refunds.py、apps/worker/collectors/refunds.py、apps/worker/settlement.py、apps/worker/month_close.py、apps/worker/receipt_amounts.py
 
 <!-- 复杂决策型任务可展开分析：
@@ -83,4 +88,5 @@
 
 ## 六、待跟进事项
 
-- [ ] 核对正式发布版本、分账采集覆盖及受保护账期差额。
+- [x] 核对正式发布版本、分账采集覆盖及受保护账期差额。
+- [ ] 复核 11 月原期更正路径、收款门店及资格例外，另跟踪 DYDATA-131 月榜销售基数归月。业务验收前保持工单开放。
