@@ -200,7 +200,7 @@ jobs:
                   tracked_by_month=[]
                   for ap,ty,count,total in session.execute(select(A.adjustment_posting_month,A.adjustment_type,func.count(),func.sum(A.adjustment_fee_cent)).where(
                       A.original_business_month==m).group_by(A.adjustment_posting_month,A.adjustment_type)):
-                      tracked_by_month.append([ap,ty,count,total])
+                      tracked_by_month.append([ap,ty,int(count),int(total)])
                   stage['month_deltas']=tracked_by_month
                   stage['latest_adjustments']=more
                   stage['latest_issues']=[[pos(c),it,num] for c,it,num in session.execute(select(D.coupon_id,D.issue_type,func.count()).where(
