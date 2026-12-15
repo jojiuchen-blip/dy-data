@@ -2,6 +2,11 @@ name: Resume verified Tencent deployment
 
 "on":
   workflow_dispatch:
+    inputs:
+      receipt_probe_scope:
+        description: Fixed digest of November reconciliation rows
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,13 +21,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      PROBE_SCOPE: ${{ inputs.receipt_probe_scope }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Read refund coverage from the deployed settlement database
+      - name: Check exact redemption groups, source channels and refund coverage
         shell: bash
         run: |
           set -euo pipefail
@@ -31,246 +37,69 @@ jobs:
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
+          [[ "$PROBE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ ]]
+          { printf 'scope = "%s"\n' "$PROBE_SCOPE"; cat <<'PY'
+          import json, base64, hashlib, time, signal
+          from datetime import timedelta
+          from collections import Counter
+          from sqlalchemy import func, select, text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import RawDouyinOrder as O, RawDouyinOrderCoupon as C, RawDouyinVerifyRecord as V, RawDouyinRefundRecord as R, StoreFinanceProfile as F, DimStore as S
+          from apps.worker.collectors.normalizers import get_path, source_datetime
+          from apps.worker.collectors.orders import ORDER_SALE_CHANNEL_PATHS as paths
+          from apps.worker.pipeline import build_douyin_client_from_env
+          from apps.worker import account_qualification as q
+          signal.alarm(155)
+          blob=base64.b64decode(scope,validate=True)
+          if hashlib.sha256(blob).hexdigest()!='45ee5755d78db37e7bcd3472ee94346cf00375c51bb8e7fa51e91e72561b3eab': raise SystemExit("Scope differs")
+          targets, subjects, handle=json.loads(blob)
+          def h(v):return hashlib.sha256(str(v).encode()).hexdigest()[:24]
+          def channels(payload):
+              allowed={'直播','短视频','货架','商品卡','商家','职人','live','live_stream','livestream','short_video','video','其他','达人','live_room','门店','搜索','店铺','货架场景'}
+              return [v if v in allowed or v is None else 'other' for v in [get_path(payload or {},p) for p in (*paths,'order_sale_info.sale_role')]]
+          client=build_douyin_client_from_env()
+          with get_session_factory()(autoflush=False) as session:
+              session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY'))
+              session.execute(text("SET LOCAL statement_timeout = '15s'"))
+              rev=session.scalar(text("SELECT version_num FROM alembic_version"))
+              if rev != "20261206_0077": raise SystemExit('Production revision changed')
+              roster=session.get(q.Snapshot,q.frozen_version(session,'2026-11').content_sha256).records_json
+              names=[(h(r.get('douyin_nickname')),r.get('account_type'),r.get('binding_status')) for r in roster if h(r.get('douyin_id'))==handle]
+              profiles=list(session.scalars(select(F).where(F.is_current,F.is_tombstone.is_(False))))
+              stores=list(session.scalars(select(S).where(S.is_active)))
+              mapped=[]
+              for sap,code,name in subjects:
+                  mapped.append([sorted({h(s.store_id) for s in stores if h(s.service_store_code)==code or h(s.certified_subject_name)==name}),sorted({h(r.store_id) for r in profiles if h(r.service_store_code)==code or h(str(r.sap_code or '').lstrip('0'))==sap or h(str(r.initial_sap_code or '').lstrip('0'))==sap})])
+              print(json.dumps({'proof134':'roster','rev':rev,'sample':names,'stores':mapped}),flush=True)
+              key=func.left(func.encode(func.sha256(func.convert_to(C.coupon_id,"UTF8")),"hex"),12)
+              rows=list(session.execute(select(O,C,V).join_from(O,C,C.raw_order_id==O.id).join_from(C,V,V.coupon_id==C.coupon_id).where(key.in_([k for n,k in targets]),V.cancel_time.is_(None),V.verify_time>=source_datetime('2026-11-01T00:00:00+08:00'),V.verify_time<source_datetime('2026-12-01T00:00:00+08:00'))))
+              index={k:n for n,k in targets}
+              if len(rows)!=len(index) or len({h(c.coupon_id)[:12] for o,c,v in rows})!=len(rows): raise SystemExit('Source mismatch')
+              rfs=list(session.scalars(select(R).where(R.order_id.in_([o.order_id for o,c,v in rows]))))
+              session.expunge_all()
+          batch={}
+          for offset in range(0,len(rows),5):
+              chunk=rows[offset:offset+5]
+              resp=client._get_json("https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/",{"certificate_ids":",".join(c.coupon_id for o,c,v in chunk)})
+              for o,c,v in chunk:
+                  n=index[h(c.coupon_id)[:12]]
+                  matched=[r for r in resp["data"]["records"] if str(r.get("order_id"))==o.order_id and str(r.get('certificate_id'))==c.coupon_id and str(r.get('verify_id'))==v.verify_id and source_datetime(r.get('verify_time'))==source_datetime(v.verify_time)]
+                  ledgers={str(r.get('ledger_id')):r for r in matched if r.get('ledger_id')}
+                  receipt={'fields':channels(o.raw_payload),'n':len(matched),'ids':len(ledgers),'status':[r.get('status') for r in ledgers.values()],'balanced':all(r['amount']['ledger_total']==r['fund_amount']['goods']+r['fund_amount']['total_commission'] for r in ledgers.values()),'k':{k:len({str(r.get(k)) for r in ledgers.values()}) for k in ('order_item_id','order_id','verify_id','certificate_id','ledger_id','sub_order_id','merchant_id') if any(r.get(k) for r in matched)}}
+                  if len(ledgers)>1:
+                      receipt.update({'different':[k for k in matched[0] if len({str(r.get(k)) for r in ledgers.values()})>1], 'verifyCounts':{k:x for k,x in (v.raw_payload or {}).items() if ('count' in k or 'num' in k) and type(x)==int and x<100},'declared':o.raw_payload.get('count'),'components':len(o.raw_payload.get('sub_order_amount_infos') or [])})
+                  if o.create_order_time and o.order_id not in batch:
+                      try:
+                          matches=[x for x in client.iter_orders(o.create_order_time-timedelta(seconds=2),o.create_order_time+timedelta(seconds=2)) if str(x.get('order_id'))==o.order_id]
+                          batch[o.order_id]=channels(matches[0]) if len(matches)==1 else 'missing'
+                      except Exception as err:batch[o.order_id]=type(err).__name__
+                      time.sleep(0.19)
+                  receipt['fresh']=batch.get(o.order_id)
+                  receipt['refunds']=[(rr.normalized_refund_status,str(rc.get('refund_status')),str(rc.get('complete_time') or '')[:10],rc.get('user_refund_amount')==sum(r['amount'].get('pay',0) for r in ledgers.values()),rc.get('platform_market_refund_amount')==sum(r['amount']['ledger_total']-r['amount'].get('pay',0) for r in ledgers.values())) for rr in rfs if rr.order_id==o.order_id for rc in (rr.raw_payload or {}).get('refund_info_list') or [] if str(rc.get("certificate_id"))==c.coupon_id]
+                  print(json.dumps({'proof134':n,'proof':receipt}),flush=True)
+              time.sleep(.2)
+          PY
+          } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-worker-1 python -' <<'PY'
-          from collections import Counter, defaultdict
-          from datetime import timezone
-          from decimal import Decimal, ROUND_HALF_UP
-          import json
-          import time
-          from typing import Any
-
-          from sqlalchemy import select, text
-          from apps.api.dy_api.db import get_session_factory
-          from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord
-          from apps.worker.collectors.normalizers import source_datetime
-          from apps.worker.pipeline import build_douyin_client_from_env
-          from apps.worker.receipt_amounts import (
-              INTERFACE_COUNT_FIELD, RECEIPT_AMOUNT_FIELD, OrderAttribution, SubOrderReceipts,
-              load_order_attributions, parse_receipt_amount_cent,
-          )
-
-          _MAX_CENTS = 2_147_483_647
-
-          def _amount(record: dict[str, Any], section: str, name: str) -> int | None:
-              values = record.get(section)
-              amount = parse_receipt_amount_cent(values.get(name)) if isinstance(values, dict) else None
-              return amount if amount is not None and amount <= _MAX_CENTS else None
-
-          def _order_item_receipt(
-              order: RawDouyinOrder, coupon: RawDouyinOrderCoupon, attribution: OrderAttribution,
-          ) -> int | None:
-              if not coupon.order_item_id or attribution.item_share_counts.get(coupon.order_item_id) != 1:
-                  return None
-              payload = order.raw_payload or {}
-              receipts = SubOrderReceipts.from_payload(payload)
-              order_receipt = parse_receipt_amount_cent(payload.get(RECEIPT_AMOUNT_FIELD))
-              if receipts.corrupt or order_receipt is None or receipts.complete_total != order_receipt:
-                  return None
-              return receipts.unique.get(coupon.order_item_id)
-
-          def _amount_for_entries(
-              entries: list[dict[str, Any]], order: RawDouyinOrder, coupon: RawDouyinOrderCoupon,
-              verify: RawDouyinVerifyRecord, attribution: OrderAttribution,
-          ) -> tuple[int | None, str]:
-              totals = [_amount(row, "amount", "ledger_total") for row in entries]
-              if any(amount is None for amount in totals):
-                  return None, "missing_ledger_total"
-              if len(entries) == 1:
-                  return totals[0], "single_record"
-
-              paid = [_amount(row, "amount", "pay") for row in entries]
-              declared = parse_receipt_amount_cent((order.raw_payload or {}).get(INTERFACE_COUNT_FIELD))
-              item_receipt = _order_item_receipt(order, coupon, attribution)
-              if (
-                  declared == len(entries)
-                  and item_receipt is not None
-                  and len(set(totals)) == 1
-                  and set(paid) == {item_receipt}
-                  and all(row.get("amount") == entries[0].get("amount")
-                          and row.get("fund_amount") == entries[0].get("fund_amount") for row in entries[1:])
-              ):
-                  return totals[0], "repeated_order_lines"
-
-              # In a two-part settlement the provider can allocate funds across two
-              # merchant ledgers. Require independent evidence of one coupon and that
-              # the two amounts reconcile both to allocated funds and coupon payment.
-              if (len(entries) == 2 and declared == attribution.coupon_count == 1
-                      and None not in paid and verify.paid_amount_cent is not None):
-                  funds = [
-                      (_amount(row, "fund_amount", "goods"), _amount(row, "fund_amount", "total_commission"))
-                      for row in entries
-                  ]
-                  if all(goods is not None and commission is not None for goods, commission in funds):
-                      allocated = [goods + commission for goods, commission in funds]
-                      if allocated == totals and sum(paid) == verify.paid_amount_cent:
-                          total = sum(totals)
-                          if total <= _MAX_CENTS:
-                              return total, "split_fund_allocation"
-              return None, "ambiguous_ledger_entries"
-
-          def normalize_ledger_entries(
-              records: list[dict[str, Any]], order: RawDouyinOrder, coupon: RawDouyinOrderCoupon,
-              verify: RawDouyinVerifyRecord, attribution: OrderAttribution,
-          ) -> tuple[dict[str, Any] | None, str]:
-              identity = (coupon.coupon_id, order.order_id, verify.verify_id)
-              verify_time = source_datetime(verify.verify_time)
-              if verify_time is None:
-                  return None, "missing_verify_time"
-              entries: dict[str, dict[str, Any]] = {}
-              for record in records:
-                  record_identity = tuple(str(record.get(key) or "") for key in ("certificate_id", "order_id", "verify_id"))
-                  if record_identity != identity:
-                      continue
-                  try:
-                      record_time = source_datetime(record.get("verify_time"))
-                  except (OverflowError, OSError, ValueError):
-                      return None, "invalid_ledger_verify_time"
-                  if record_time != verify_time:
-                      continue
-                  ledger_id = str(record.get("ledger_id") or "")
-                  entry = {key: record.get(key) for key in ("amount", "fund_amount")}
-                  if not ledger_id or (ledger_id in entries and entries[ledger_id] != entry):
-                      return None, "conflicting_ledger_identity"
-                  entries[ledger_id] = entry
-              if not entries:
-                  return None, "missing_exact_ledger"
-              result, basis = _amount_for_entries(list(entries.values()), order, coupon, verify, attribution)
-              if result is None:
-                  return None, basis
-              return {
-                  "certificate_id": coupon.coupon_id,
-                  "order_id": order.order_id,
-                  "verify_id": verify.verify_id,
-                  "verify_time": verify_time.astimezone(timezone.utc).isoformat(),
-                  "ledger_total": result,
-                  "ledger_ids": sorted(entries),
-                  "aggregation": basis,
-                  "records": entries,
-              }, basis
-
-
-          pick = text("""
-          WITH candidate_fee_ids AS (
-           SELECT f.fee_result_id, FALSE AS posted
-           FROM settlement_fee_result_current c
-           JOIN settlement_fee_result f ON f.fee_result_id=c.fee_result_id
-           WHERE f.original_business_month=:month
-           UNION ALL
-           SELECT DISTINCT e.original_fee_result_id, TRUE
-           FROM settlement_statement s
-           JOIN settlement_statement_entry e ON e.statement_id=s.statement_id
-           WHERE s.statement_month=:month AND s.is_current AND s.statement_status>=2 AND e.source_type=1
-          ), eligible_ids AS (
-           SELECT fee_result_id, bool_or(posted) AS posted
-           FROM candidate_fee_ids GROUP BY fee_result_id
-          )
-          SELECT f.coupon_id, f.order_id, f.qualifying_verify_id, f.qualifying_verify_time,
-                 f.fee_direction, f.source_amount_cent, f.refunded_amount_cent, f.fee_rate,
-                 f.fee_amount_cent, f.result_status, e.posted
-          FROM eligible_ids e JOIN settlement_fee_result f ON f.fee_result_id=e.fee_result_id
-          WHERE f.original_business_month=:month
-          ORDER BY f.coupon_id, f.fee_direction
-          LIMIT 6001
-          """)
-          run_started = time.monotonic()
-          factory = get_session_factory()
-          client = build_douyin_client_from_env()
-          for month in ("2026-08", "2026-09", "2026-10", "2026-11"):
-              findings = Counter()
-              facts = {}
-              seen_directions = set()
-              with factory(autoflush=False, expire_on_commit=False) as session:
-                  session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-                  session.execute(text("SET LOCAL statement_timeout = '20s'"))
-                  revision = session.scalar(text("SELECT version_num FROM alembic_version"))
-                  if revision != "20261206_0077":
-                      raise SystemExit("Unexpected production revision, rerun against verified current base")
-                  rows = list(session.execute(pick,{"month":month}).mappings())
-                  if len(rows)>6000:
-                      raise SystemExit("Unexpected candidate count, narrow one period into ranges")
-                  for row in rows:
-                      identity = (row["coupon_id"],row["order_id"],row["qualifying_verify_id"],row["qualifying_verify_time"])
-                      facts.setdefault(identity,[]).append(row)
-                      seen_directions.add((row["coupon_id"],row["fee_direction"]))
-                  coupon_ids = sorted({i[0] for i in facts})
-                  verify_ids = sorted({i[2] for i in facts if i[2]})
-                  coupons = {}
-                  verifies = {}
-                  orders = {}
-                  for offset in range(0,len(coupon_ids),300):
-                      joined = session.execute(select(RawDouyinOrderCoupon,RawDouyinOrder)
-                                   .join(RawDouyinOrder,RawDouyinOrder.id==RawDouyinOrderCoupon.raw_order_id)
-                                   .where(RawDouyinOrderCoupon.coupon_id.in_(coupon_ids[offset:offset+300])))
-                      for coupon,order in joined:
-                          coupons[coupon.coupon_id] = coupon
-                          orders[coupon.raw_order_id] = order
-                  for offset in range(0,len(verify_ids),300):
-                      for verification in session.scalars(select(RawDouyinVerifyRecord)
-                              .where(RawDouyinVerifyRecord.verify_id.in_(verify_ids[offset:offset+300]))):
-                          verifies[verification.verify_id] = verification
-                  attrs = load_order_attributions(session,orders)
-                  session.expunge_all()
-              findings["unique_charge_coupons"] = len(coupon_ids)
-              findings["unique_charge_directions"] = len(seen_directions)
-              findings["source_facts"] = len(rows)
-              valid_by_coupon = defaultdict(list)
-              for identity, rowset in facts.items():
-                  coupon_id, order_id, verify_id, valid_at = identity
-                  coupon = coupons.get(coupon_id)
-                  verify = verifies.get(verify_id)
-                  if verify_id is None or valid_at is None:
-                      findings["missing_frozen_verify_identity"] += 1
-                  elif coupon is None or coupon.order_id != order_id:
-                      findings["missing_coupon_order"] += 1
-                  elif verify is None or verify.coupon_id != coupon_id or source_datetime(valid_at) != source_datetime(verify.verify_time):
-                      findings["missing_exact_redemption_anchor"] += 1
-                  elif verify.cancel_time is not None:
-                      findings["canceled_original_anchor"] += 1
-                  else:
-                      valid_by_coupon[coupon_id].append((coupon, orders[coupon.raw_order_id], verify, rowset))
-              verified = set()
-              viable_ids = sorted(valid_by_coupon)
-              for offset in range(0,len(viable_ids),20):
-                  if time.monotonic()-run_started>240:
-                      print(json.dumps({"historical_ledger_preflight_partial":month,"summary":findings}),flush=True)
-                      raise SystemExit("Read-only audit time cap; completed months remain verified")
-                  chunk = viable_ids[offset:offset+20]
-                  response = client._get_json("https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/",
-                                              {"certificate_ids":",".join(chunk)})
-                  records = (response.get("data") or {}).get("records")
-                  if not isinstance(records,list):
-                      findings["invalid_provider_batches"] += 1
-                      findings["coupons_in_invalid_batches"] += len(chunk)
-                      continue
-                  by_coupon = defaultdict(list)
-                  for record in records:
-                      by_coupon[str(record.get("certificate_id") or "")].append(record)
-                  for coupon_id in chunk:
-                      for coupon,order,verify,rowset in valid_by_coupon[coupon_id]:
-                          evidence,reason = normalize_ledger_entries(by_coupon[coupon_id],order,coupon,verify,attrs[order.id])
-                          findings[reason] += 1
-                          if evidence is None:
-                              continue
-                          verified.add(coupon_id)
-                          basis = evidence["ledger_total"]
-                          for row in rowset:
-                              findings["matched_result_rows"] += 1
-                              d = "promotion" if row["fee_direction"]==1 else "management"
-                              p = "posted" if row["posted"] else "current_unposted"
-                              findings[f"basis_{p}_{d}_changed_rows"] += basis != row["source_amount_cent"]
-                              findings[f"basis_{p}_{d}_delta_cent"] += basis - row["source_amount_cent"]
-                              if row["refunded_amount_cent"]:
-                                  findings[f"gross_only_needs_refund_netting_{p}_{d}"] += 1
-                                  continue
-                              quoted = int((Decimal(basis) * row["fee_rate"]).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
-                              findings[f"gross_{p}_{d}_before_cent"] += row["fee_amount_cent"]
-                              findings[f"gross_{p}_{d}_quote_cent"] += quoted
-                  time.sleep(0.2)
-              findings["matched_unique_coupons"] = len(verified)
-              findings["unmatched_unique_coupons"] = len(coupon_ids)-len(verified)
-              print(json.dumps({"historical_ledger_preflight_month":month,"summary":findings},sort_keys=True),flush=True)
-
-          PY
+            "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-worker-1 python -'
