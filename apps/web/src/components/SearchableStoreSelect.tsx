@@ -12,7 +12,7 @@ interface SearchableStoreSelectProps {
   onChange: (value: string) => void;
   onOpen?: () => void;
   onSearch?: (query: string) => void;
-  /** Server matches can include historical names and IDs absent from the visible label. */
+  /** Server search also matches historical names and identifiers absent from the label. */
   serverFiltered?: boolean;
   options: SelectOption[];
   placeholder?: string;
