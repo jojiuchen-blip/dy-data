@@ -8,7 +8,7 @@ name: Resume verified Tencent deployment
         type: choice
         required: true
         default: status
-        options: [progress, audit, enable, advance, status]
+        options: [progress, audit, enable, advance, close, status]
       receipt_probe_scope:
         description: Fixed digest of November reconciliation rows
         required: true
@@ -45,7 +45,7 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           [[ "$PROBE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ ]]
-          [[ "$OPERATION" =~ ^(progress|audit|enable|advance|status)$ ]]
+          [[ "$OPERATION" =~ ^(progress|audit|enable|advance|close|status)$ ]]
           { printf 'sample="%s"\noperation="%s"\n' "$PROBE_SCOPE" "$OPERATION"; cat <<'REMOTE'
           set -euo pipefail
           apply_verified_release(){
@@ -259,6 +259,36 @@ jobs:
                                   rec[label]=['not_available']
                           periods[mon]=rec
                       stage['periods']=periods
+                      if job and job.status=='success':
+                          from apps.api.dy_api.models import DimSkuProductRule as DS
+                          from apps.worker.settlement import _match_fee_rule
+                          from apps.worker.collectors.normalizers import get_path,source_datetime
+                          from zoneinfo import ZoneInfo
+                          gaps=[]
+                          for vr,cp,od in session.execute(coupon_ledger_targets(start,end).where(V.settlement_ledger['ledger_total'].as_integer().is_(None)).limit(5)):
+                              codes=[str(get_path(z or {},field) or '') for z in [cp.raw_payload,vr.raw_payload] for field in ('coupon_code','certificate_code','verify_code','code','certificate.code')]
+                              tail=next((q[-6:] for q in codes if len(q)==15 and q.isdigit()),None)
+                              issue_types=sorted(set(session.scalars(select(D.issue_type).where(D.source_run_id==close.source_job_id,D.coupon_id==cp.coupon_id))))
+                              sku=od.sku_id or vr.sku_id
+                              day=vr.verify_time.astimezone(ZoneInfo("Asia/Shanghai"))
+                              product=session.scalar(select(DS).where(DS.sku_id==sku).limit(1))
+                              rule=_match_fee_rule(session,sku,day.date())
+                              row={'tail':tail,'coupon':h(cp.coupon_id)[:12],'sku':sku,'order':od.order_id,'verify':day.isoformat(),'source':od.sale_channel_normalized,
+                                   'raw_source':od.sale_channel_raw,'role':od.sale_role,'name':od.product_name,'order_state':od.order_status_normalized,
+                                   'coupon_state':cp.coupon_status_normalized,'pay':od.pay_time.isoformat() if od.pay_time else None,
+                                   'sku_active':product.is_active_product if product else None,'rate':bool(rule),'issues':issue_types,
+                                   'visible_or_calculated':bool(session.scalar(select(F.id).where(F.coupon_id==cp.coupon_id,F.result_status==1).limit(1)))}
+                              try:
+                                  again=build_douyin_client_from_env().query_coupon_ledgers([cp.coupon_id])['data']['records']
+                                  found=[r for r in again if str(r.get('certificate_id'))==cp.coupon_id]
+                                  same_order=[r for r in found if str(r.get('order_id'))==od.order_id]
+                                  same_verify=[r for r in same_order if str(r.get('verify_id'))==vr.verify_id]
+                                  same_time=[r for r in same_verify if source_datetime(r.get('verify_time'))==source_datetime(vr.verify_time)]
+                                  row['retry']=[len(x) for x in (again,found,same_order,same_verify,same_time)]
+                              except Exception as error:
+                                  row['error']=type(error).__name__
+                              gaps.append(row)
+                          stage['missing']=gaps
                   output_sealed({'slots':slots,'stage':stage})
                   print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
               if action=='status':
@@ -318,6 +348,8 @@ jobs:
           ok=fingerprint(audit)==expected
           print(json.dumps({'check134':'november','scope':len(rows),'found':len(audit),'agreed':ok,'sources':stats,'refunds':refunds}),flush=True)
           if action in ('audit','enable') and (not ok or stats['multi_item_redemption']!=8):raise SystemExit('Exact ledger comparison failed')
+
+          if action=='close' and (not ok or stats['multi_item_redemption']!=8 or refunds['full']!=8):raise SystemExit('Incomplete accounting evidence')
           PY
           } | compose exec -T worker python -
           if [[ "$operation" == status ]]; then
@@ -327,6 +359,63 @@ jobs:
               if grep -qx 'SETTLEMENT_LEDGER_BASIS_REQUIRED=true' "$envfile"; then echo 'check134 persisted true'; else echo 'check134 persisted false'; fi
           fi
           if [[ "$operation" == audit || "$operation" == status ]]; then exit 0; fi
+          if [[ "$operation" == close ]]; then
+              compose exec -T worker python - <<'PY'
+          import os,json
+          from sqlalchemy import select,text
+          from apps.worker.month_close import ensure_month_close_job,published_days_revisions,previous_business_month
+          from apps.worker.monthly_ledger_collection import monthly_coupon_ledgers_collected
+          from apps.worker.scheduler import _month_close_discovery_deferred
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import JobRun,SettlementMonthClose
+          def scheduler_allows(factory,verbose=True):
+              from apps.worker.resource_monitor import guard_enabled, STALE_SECONDS
+              from apps.api.dy_api.models import ComponentHeartbeat as H
+              from sqlalchemy import select,text
+              from datetime import datetime,UTC,timedelta
+              import socket,json
+              if not guard_enabled():return True
+              with factory() as session:
+                  session.execute(text("SET TRANSACTION READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout='3s'"))
+                  now=datetime.now(UTC)
+                  matches=list(session.scalars(select(H).where(
+                      H.component_type=='worker',
+                      H.component_instance_id.startswith("worker-resource-monitor-"+socket.gethostname()+"-"),
+                      H.last_heartbeat_at>=now-timedelta(seconds=STALE_SECONDS))))
+                  if len(matches)!=1:
+                      print("check134 scheduler monitor count",len(matches),flush=True)
+                      return False
+                  row=matches[0]
+                  data=(row.activity_json or {}).get("resource_guard") or {}
+                  ready=row.status=="healthy" and data.get("state")=="normal" and data.get("allow_daily") is True and data.get("allow_history") is True
+                  if verbose or not ready:
+                      print(json.dumps({"check134":"scheduler","ready":ready,"state":data.get("state"),"daily":data.get("allow_daily"),"history":data.get("allow_history"),"duration":data.get("duration_seconds"),"reason":data.get("reasons")}),flush=True)
+                  return ready
+
+          factory=get_session_factory()
+          if previous_business_month()!="2026-11" or os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")!="true":raise SystemExit("Unexpected release")
+          with factory() as s:
+              s.execute(text("SET TRANSACTION READ ONLY"))
+              prior=s.get(SettlementMonthClose,"2026-11")
+              revs=published_days_revisions(s,"2026-11")
+              if not prior or not revs or not monthly_coupon_ledgers_collected(s,"2026-11",revs):raise SystemExit("November source not ready")
+              if prior.is_complete:raise SystemExit("November already closed")
+              old=prior.source_job_id
+              oct_revs=published_days_revisions(s,"2026-10")
+              if oct_revs and monthly_coupon_ledgers_collected(s,"2026-10",oct_revs):raise SystemExit("Next monthly batch ready; leave dispatch to scheduler")
+              if s.scalar(select(JobRun.job_id).where(JobRun.job_name=='settlement_rebuild',JobRun.status.in_(('queued','running'))).limit(1)):
+                  print("check134 scheduler already has work");raise SystemExit(0)
+          if not scheduler_allows(factory) or _month_close_discovery_deferred(factory):
+              print("check134 priority work in progress");raise SystemExit(0)
+          out=ensure_month_close_job(factory,bounded=True)
+          with factory() as s:
+              s.execute(text('SET TRANSACTION READ ONLY'))
+              j=s.get(JobRun,out) if out else None
+              print(json.dumps({'check134':'normal_monthly_dispatch','november':str(out).startswith('settlement-month-close-2026-11-'),'changed':bool(out and out!=old),'status':j.status if j else None}))
+          PY
+              exit 0
+          fi
           if [[ "$operation" == advance ]]; then
               compose exec -T worker python - <<'PY'
           import os, time, json
