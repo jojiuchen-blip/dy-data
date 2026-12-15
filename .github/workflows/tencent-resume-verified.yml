@@ -188,9 +188,52 @@ jobs:
                       'unmatched':dict(out),'last_close':close_job.status if close_job else None,'errors':qa,
                       'active':dict(Counter(session.scalars(select(JobRun.job_name).where(JobRun.status=='running')))),
                       'ledger_job_data':{k:(job.metadata_json or {}).get(k) for k in ('completed_days','totals','last_error_type')} if job else {}}
+                  from apps.worker.settlement import _effective_adjustment_totals
+                  more={}
+                  for c,d,uid,version,gross,rf,ts in session.execute(groups(F,F.fee_result_id,F.result_version,F.fee_amount_cent,F.refunded_amount_cent,F.calculated_at).join(
+                          T,T.fee_result_id==F.fee_result_id).where(F.result_status==1)):
+                      if pos(c)<0:continue
+                      t=slots[pos(c)][d-1]
+                      if any(x is not None for x in t[3:7]) or rf or c in events:
+                          extra=_effective_adjustment_totals(session,original_fee_result_id=uid)
+                          more[str(pos(c))+'-'+str(d)]=[version,gross,rf,*extra,ts.isoformat()]
+                  tracked_by_month=[]
+                  for ap,ty,count,total in session.execute(select(A.adjustment_posting_month,A.adjustment_type,func.count(),func.sum(A.adjustment_fee_cent)).where(
+                      A.original_business_month==m).group_by(A.adjustment_posting_month,A.adjustment_type)):
+                      tracked_by_month.append([ap,ty,count,total])
+                  stage['month_deltas']=tracked_by_month
+                  stage['latest_adjustments']=more
+                  stage['latest_issues']=[[pos(c),it,num] for c,it,num in session.execute(select(D.coupon_id,D.issue_type,func.count()).where(
+                      D.source_run_id==close.source_job_id,D.coupon_id.in_([x.coupon_id for v,x,o in rows]),D.severity=="error").group_by(D.coupon_id,D.issue_type)) if pos(c)>=0]
                   output_sealed({'slots':slots,'stage':stage})
                   print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
               session.expunge_all()
+          def scheduler_allows(factory,verbose=True):
+              from apps.worker.resource_monitor import guard_enabled, STALE_SECONDS
+              from apps.api.dy_api.models import ComponentHeartbeat as H
+              from sqlalchemy import select,text
+              from datetime import datetime,UTC,timedelta
+              import socket,json
+              if not guard_enabled():return True
+              with factory() as session:
+                  session.execute(text("SET TRANSACTION READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout='3s'"))
+                  now=datetime.now(UTC)
+                  matches=list(session.scalars(select(H).where(
+                      H.component_type=='worker',
+                      H.component_instance_id.startswith("worker-resource-monitor-"+socket.gethostname()+"-"),
+                      H.last_heartbeat_at>=now-timedelta(seconds=STALE_SECONDS))))
+                  if len(matches)!=1:
+                      print("check134 scheduler monitor count",len(matches),flush=True)
+                      return False
+                  row=matches[0]
+                  data=(row.activity_json or {}).get("resource_guard") or {}
+                  ready=row.status=="healthy" and data.get("state")=="normal" and data.get("allow_daily") is True and data.get("allow_history") is True
+                  if verbose or not ready:
+                      print(json.dumps({"check134":"scheduler","ready":ready,"state":data.get("state"),"daily":data.get("allow_daily"),"history":data.get("allow_history"),"duration":data.get("duration_seconds"),"reason":data.get("reasons")}),flush=True)
+                  return ready
+
+          if action in ('audit','status'): scheduler_allows(get_session_factory())
           client=build_douyin_client_from_env()
           audit=[]
           stats=Counter()
@@ -225,15 +268,37 @@ jobs:
           from apps.api.dy_api.db import get_session_factory
           from apps.api.dy_api.models import JobRun,SettlementMonthClose
           from apps.worker.scheduler import _month_close_discovery_deferred
-          from apps.worker.resource_monitor import current_resource_decision
-          from apps.ops_agent.resources import ResourceAction
+          def scheduler_allows(factory,verbose=True):
+              from apps.worker.resource_monitor import guard_enabled, STALE_SECONDS
+              from apps.api.dy_api.models import ComponentHeartbeat as H
+              from sqlalchemy import select,text
+              from datetime import datetime,UTC,timedelta
+              import socket,json
+              if not guard_enabled():return True
+              with factory() as session:
+                  session.execute(text("SET TRANSACTION READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout='3s'"))
+                  now=datetime.now(UTC)
+                  matches=list(session.scalars(select(H).where(
+                      H.component_type=='worker',
+                      H.component_instance_id.startswith("worker-resource-monitor-"+socket.gethostname()+"-"),
+                      H.last_heartbeat_at>=now-timedelta(seconds=STALE_SECONDS))))
+                  if len(matches)!=1:
+                      print("check134 scheduler monitor count",len(matches),flush=True)
+                      return False
+                  row=matches[0]
+                  data=(row.activity_json or {}).get("resource_guard") or {}
+                  ready=row.status=="healthy" and data.get("state")=="normal" and data.get("allow_daily") is True and data.get("allow_history") is True
+                  if verbose or not ready:
+                      print(json.dumps({"check134":"scheduler","ready":ready,"state":data.get("state"),"daily":data.get("allow_daily"),"history":data.get("allow_history"),"duration":data.get("duration_seconds"),"reason":data.get("reasons")}),flush=True)
+                  return ready
           from apps.worker.month_close import published_days_revisions,previous_business_month
           from apps.worker.monthly_ledger_collection import _job_id,advance_monthly_coupon_ledgers
           factory=get_session_factory()
           month='2026-11'
           if previous_business_month()!=month or os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")!="true":raise SystemExit('Not in the approved month or ledger disabled')
           for _ in range(30):
-              if current_resource_decision().action is not ResourceAction.ALLOW or _month_close_discovery_deferred(factory):
+              if not scheduler_allows(factory,False) or _month_close_discovery_deferred(factory):
                   print("check134 deferred to regular scheduler due to resources or source job");break
               with factory() as s:
                   s.execute(text('SET TRANSACTION READ ONLY'))
@@ -255,8 +320,30 @@ jobs:
           test "$operation" = enable
           compose exec -T worker python - <<'PY'
           from apps.api.dy_api.db import get_session_factory
-          from apps.worker.resource_monitor import current_resource_decision
-          from apps.ops_agent.resources import ResourceAction
+          def scheduler_allows(factory,verbose=True):
+              from apps.worker.resource_monitor import guard_enabled, STALE_SECONDS
+              from apps.api.dy_api.models import ComponentHeartbeat as H
+              from sqlalchemy import select,text
+              from datetime import datetime,UTC,timedelta
+              import socket,json
+              if not guard_enabled():return True
+              with factory() as session:
+                  session.execute(text("SET TRANSACTION READ ONLY"))
+                  session.execute(text("SET LOCAL statement_timeout='3s'"))
+                  now=datetime.now(UTC)
+                  matches=list(session.scalars(select(H).where(
+                      H.component_type=='worker',
+                      H.component_instance_id.startswith("worker-resource-monitor-"+socket.gethostname()+"-"),
+                      H.last_heartbeat_at>=now-timedelta(seconds=STALE_SECONDS))))
+                  if len(matches)!=1:
+                      print("check134 scheduler monitor count",len(matches),flush=True)
+                      return False
+                  row=matches[0]
+                  data=(row.activity_json or {}).get("resource_guard") or {}
+                  ready=row.status=="healthy" and data.get("state")=="normal" and data.get("allow_daily") is True and data.get("allow_history") is True
+                  if verbose or not ready:
+                      print(json.dumps({"check134":"scheduler","ready":ready,"state":data.get("state"),"daily":data.get("allow_daily"),"history":data.get("allow_history"),"duration":data.get("duration_seconds"),"reason":data.get("reasons")}),flush=True)
+                  return ready
           from apps.worker.scheduler import _month_close_discovery_deferred
           from sqlalchemy import text
           from apps.worker.month_close import previous_business_month
@@ -264,7 +351,8 @@ jobs:
           import os
           factory=get_session_factory()
           if previous_business_month()!='2026-11' or os.environ.get('SETTLEMENT_MONTHLY_MODE','').strip().lower() not in ('true','1','yes','on'):raise SystemExit("Unexpected mode or month")
-          if current_resource_decision().action is not ResourceAction.ALLOW or _month_close_discovery_deferred(factory):raise SystemExit('Wait for normal capacity')
+          if not scheduler_allows(factory):raise SystemExit('Wait for normal capacity')
+          if _month_close_discovery_deferred(factory):raise SystemExit('Priority sync pending')
           with factory() as s:
               s.execute(text('SET TRANSACTION READ ONLY'))
               if s.scalar(text("SELECT count(*) FROM job_runs WHERE status='running'")):raise SystemExit('Running source work')
