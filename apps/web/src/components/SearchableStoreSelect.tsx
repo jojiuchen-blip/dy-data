@@ -12,6 +12,8 @@ interface SearchableStoreSelectProps {
   onChange: (value: string) => void;
   onOpen?: () => void;
   onSearch?: (query: string) => void;
+  /** Server search also matches historical names and identifiers absent from the label. */
+  serverFiltered?: boolean;
   options: SelectOption[];
   placeholder?: string;
   value: string;
@@ -38,6 +40,7 @@ export function SearchableStoreSelect({
   onChange,
   onOpen,
   onSearch,
+  serverFiltered = false,
   options,
   placeholder = "输入门店名称",
   value,
@@ -80,14 +83,23 @@ export function SearchableStoreSelect({
     }
   }, [allOptions, isOpen, value]);
 
+  // Restore a pinned selection after searching for a different store and closing the menu.
+  useEffect(() => {
+    if (serverFiltered && !isOpen && value) onSearch?.("");
+  }, [isOpen, onSearch, serverFiltered, value]);
+
   const filteredOptions = useMemo(() => {
     const query = normalize(inputValue);
+    if (serverFiltered) {
+      if (loading) return [];
+      return query ? allOptions.filter((option) => option.value !== "") : allOptions;
+    }
     if (!query) {
       return allOptions;
     }
     return allOptions
       .filter((option) => normalize(optionText(option)).includes(query));
-  }, [allOptions, inputValue]);
+  }, [allOptions, inputValue, loading, serverFiltered]);
 
   const selectOption = (option: SelectOption) => {
     cancelPendingBlur();

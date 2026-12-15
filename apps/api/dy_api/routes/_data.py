@@ -80,6 +80,41 @@ BUSINESS_CLUE_EXECUTION_MODE = "formal"
 # Keep this display boundary separate from source collection, eligibility, and
 # audit data so historical records remain available to their existing owners.
 CLUE_VISIBLE_ASSIGNED_AT = datetime(2026, 9, 1, 0, 0, tzinfo=SHANGHAI_TZ)
+CLUE_ROUND_STORE_NAME_SQL = (
+    "COALESCE(round_store.display_name, NULLIF(r.assigned_store_name, ''), r.assigned_store_id)"
+)
+
+
+def _clue_store_names_cte(session: Any, params: dict[str, Any]) -> str:
+    """Match the effective roster as a whole. A missing store must not revive an old binding."""
+    from ..dashboard_publications.sources import effective_organization_version
+
+    mode, version = effective_organization_version(session, datetime.now(timezone.utc))
+    if mode == "history":
+        params["display_org_version"] = version
+        roster = """SELECT store_id, store_name AS service_name
+                    FROM ranking_store_org_history WHERE mapping_version = :display_org_version"""
+        join_key = "org.store_id = store.store_id"
+    else:
+        roster = """SELECT service_store_code, service_store_name AS service_name
+                    FROM dim_store_org_assignments WHERE is_active"""
+        join_key = "org.service_store_code = store.service_store_code"
+    return f"""
+    WITH clue_store_display_names AS (
+        SELECT store.store_id, store.store_name AS source_name,
+               CASE
+                   WHEN NULLIF(TRIM(store.store_name), '') IS NULL THEN NULL
+                   WHEN COUNT(*) OVER (PARTITION BY TRIM(store.store_name)) > 1 THEN
+                       COALESCE(NULLIF(TRIM(org.service_name), ''), store.store_name)
+                       || ' (' || store.store_id || ')'
+                   ELSE store.store_name
+               END AS display_name
+        FROM dim_stores store
+        LEFT JOIN ({roster}) org ON {join_key}
+    )
+    """
+
+
 _SESSION_FACTORY: Any | None = None
 FOLLOW_UP_RESULTS = {
     "appointment",
@@ -4621,6 +4656,22 @@ class DashboardDataStore:
 
         return current_product_type_sql()
 
+    def label_resolved_clue_stores(self, stores: list[dict[str, Any]]) -> None:
+        """Label only the account/POI matches already authorized by the resolver."""
+        if not stores:
+            return
+        display_params: dict[str, Any] = {}
+        cte = _clue_store_names_cte(self.session, display_params)
+        for offset in range(0, len(stores), 400):
+            batch = {s["store_id"]: s for s in stores[offset:offset + 400]}
+            placeholders, params = _in_clause_params("resolved_store", list(batch))
+            for row in self._execute(
+                f"""{cte} SELECT store_id, display_name FROM clue_store_display_names
+                    WHERE store_id IN ({placeholders}) AND display_name IS NOT NULL""",
+                {**params, **display_params},
+            ):
+                batch[row["store_id"]]["store_name"] = row["display_name"]
+
     def clue_store_options(
         self,
         scope_store_ids: tuple[str, ...] | None = None,
@@ -4656,16 +4707,20 @@ class DashboardDataStore:
         if visibility_sql:
             base_clauses.append(visibility_sql.strip().removeprefix("AND "))
 
+        display_names = _clue_store_names_cte(self.session, base_params)
+
         def query_rows(
             clauses: list[str], params: dict[str, Any], row_limit: int
         ) -> list[dict[str, Any]]:
             return self._execute(
                 f"""
+                {display_names}
                 SELECT r.assigned_store_id AS store_id,
-                       MAX(COALESCE(NULLIF(r.assigned_store_name, ''),
-                                    r.assigned_store_id)) AS store_name
+                       MAX({CLUE_ROUND_STORE_NAME_SQL}) AS store_name
                 FROM clue_assignment_rounds r
                 JOIN clue_center_orders c ON c.order_id = r.order_id
+                LEFT JOIN clue_store_display_names round_store
+                  ON round_store.store_id = r.assigned_store_id
                 WHERE {' AND '.join(f'({clause})' for clause in clauses)}
                 GROUP BY r.assigned_store_id
                 ORDER BY store_name, store_id
@@ -4689,6 +4744,8 @@ class DashboardDataStore:
         if query:
             clauses.append(
                 "(LOWER(COALESCE(r.assigned_store_name, '')) LIKE :query "
+                "OR LOWER(COALESCE(round_store.display_name, '')) LIKE :query "
+                "OR LOWER(COALESCE(round_store.source_name, '')) LIKE :query "
                 "OR LOWER(r.assigned_store_id) LIKE :query)"
             )
             params["query"] = f"%{query}%"
@@ -4770,17 +4827,21 @@ class DashboardDataStore:
             }
             for row in self._execute(
                 f"""
-                SELECT DISTINCT r.assigned_store_id AS store_id,
-                                r.assigned_store_name AS store_name
+                {_clue_store_names_cte(self.session, round_params)}
+                SELECT r.assigned_store_id AS store_id,
+                       MAX({CLUE_ROUND_STORE_NAME_SQL}) AS store_name
                 FROM clue_assignment_rounds r
                 JOIN clue_center_orders c ON c.order_id = r.order_id
+                LEFT JOIN clue_store_display_names round_store
+                  ON round_store.store_id = r.assigned_store_id
                 WHERE r.assigned_store_id IS NOT NULL
                   AND r.assigned_store_id != ''
                   AND r.execution_mode = 'formal'
                   AND r.assigned_at >= :clue_min_assigned_at
                   {round_scope_sql}
                   {round_visibility_sql}
-                ORDER BY r.assigned_store_name, r.assigned_store_id
+                GROUP BY r.assigned_store_id
+                ORDER BY store_name, store_id
                 """,
                 round_params,
             )
@@ -5068,10 +5129,12 @@ class DashboardDataStore:
         page_size = max(1, min(_to_int(filters.get("page_size"), 20), 100))
         offset = (page - 1) * page_size
         where_sql, params = self._clue_where(
-            filters, include_round=True, verification_store_fact=True,
+            filters, include_round=True, verification_store_fact=True, search_round_store=True,
         )
+        display_names = _clue_store_names_cte(self.session, params)
         total_rows = self._execute(
             f"""
+            {display_names if "q" in params else ""}
             SELECT COUNT(*) AS total
             FROM clue_assignment_rounds r
             JOIN clue_center_orders c ON c.order_id = r.order_id
@@ -5082,6 +5145,7 @@ class DashboardDataStore:
         total = _to_int(total_rows[0].get("total"), 0) if total_rows else 0
         rows = self._execute(
             f"""
+            {display_names}
             SELECT r.assignment_round_id,
                    r.order_id,
                    r.round_no,
@@ -5090,7 +5154,8 @@ class DashboardDataStore:
                    c.current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
-                   c.assigned_store_name AS current_assigned_store_name,
+                   COALESCE(current_store.display_name, c.assigned_store_name)
+                       AS current_assigned_store_name,
                     r.execution_mode,
                     r.lead_key,
                     lead.current_assignment_round_id AS master_current_assignment_round_id,
@@ -5118,7 +5183,7 @@ class DashboardDataStore:
                    r.closed_at,
                    r.terminal_reason,
                    r.assigned_store_id,
-                   r.assigned_store_name,
+                   {CLUE_ROUND_STORE_NAME_SQL} AS assigned_store_name,
                    COALESCE(c.phone_masked, '') AS phone_masked,
                    c.product_name,
                    {self._clue_product_type_sql()} AS product_type,
@@ -5134,6 +5199,8 @@ class DashboardDataStore:
             FROM clue_assignment_rounds r
              JOIN clue_center_orders c ON c.order_id = r.order_id
              LEFT JOIN clue_master_leads lead ON lead.lead_key = r.lead_key
+             LEFT JOIN clue_store_display_names round_store ON round_store.store_id = r.assigned_store_id
+             LEFT JOIN clue_store_display_names current_store ON current_store.store_id = c.assigned_store_id
             {where_sql}
             ORDER BY r.assigned_at DESC, r.assignment_round_id DESC
             LIMIT :limit OFFSET :offset
@@ -5164,10 +5231,11 @@ class DashboardDataStore:
         actor: dict[str, Any],
     ) -> str:
         where_sql, params = self._clue_where(
-            filters, include_round=True, verification_store_fact=True,
+            filters, include_round=True, verification_store_fact=True, search_round_store=True,
         )
         rows = self._execute(
             f"""
+            {_clue_store_names_cte(self.session, params)}
             SELECT r.assignment_round_id,
                    r.order_id,
                    r.round_no,
@@ -5176,7 +5244,8 @@ class DashboardDataStore:
                    c.current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
-                   c.assigned_store_name AS current_assigned_store_name,
+                   COALESCE(current_store.display_name, c.assigned_store_name)
+                       AS current_assigned_store_name,
                    r.execution_mode,
                    r.lead_key,
                    lead.current_assignment_round_id AS master_current_assignment_round_id,
@@ -5204,7 +5273,7 @@ class DashboardDataStore:
                    r.closed_at,
                    r.terminal_reason,
                    r.assigned_store_id,
-                   r.assigned_store_name,
+                   {CLUE_ROUND_STORE_NAME_SQL} AS assigned_store_name,
                    COALESCE(c.phone_plain, '') AS phone_plain,
                    COALESCE(c.phone_masked, '') AS phone_masked,
                    c.product_name,
@@ -5221,6 +5290,8 @@ class DashboardDataStore:
             FROM clue_assignment_rounds r
              JOIN clue_center_orders c ON c.order_id = r.order_id
              LEFT JOIN clue_master_leads lead ON lead.lead_key = r.lead_key
+             LEFT JOIN clue_store_display_names round_store ON round_store.store_id = r.assigned_store_id
+             LEFT JOIN clue_store_display_names current_store ON current_store.store_id = c.assigned_store_id
             {where_sql}
             ORDER BY r.assigned_at DESC, r.assignment_round_id DESC
             """,
@@ -5299,8 +5370,13 @@ class DashboardDataStore:
         if not orders:
             return None
 
+        round_params = {
+            "order_id": order_id,
+            "clue_min_assigned_at": self._clue_query_datetime(CLUE_VISIBLE_ASSIGNED_AT),
+        }
         rows = self._execute(
             f"""
+            {_clue_store_names_cte(self.session, round_params)}
             SELECT r.assignment_round_id,
                    r.order_id,
                    r.round_no,
@@ -5309,7 +5385,8 @@ class DashboardDataStore:
                    c.current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
-                   c.assigned_store_name AS current_assigned_store_name,
+                   COALESCE(current_store.display_name, c.assigned_store_name)
+                       AS current_assigned_store_name,
                    r.execution_mode,
                    r.lead_key,
                    lead.current_assignment_round_id AS master_current_assignment_round_id,
@@ -5337,7 +5414,7 @@ class DashboardDataStore:
                    r.closed_at,
                    r.terminal_reason,
                    r.assigned_store_id,
-                   r.assigned_store_name,
+                   {CLUE_ROUND_STORE_NAME_SQL} AS assigned_store_name,
                    COALESCE(c.phone_masked, '') AS phone_masked,
                    {self._clue_product_type_sql()} AS product_type,
                    c.author_nickname,
@@ -5352,15 +5429,14 @@ class DashboardDataStore:
             FROM clue_assignment_rounds r
              JOIN clue_center_orders c ON c.order_id = r.order_id
              LEFT JOIN clue_master_leads lead ON lead.lead_key = r.lead_key
+             LEFT JOIN clue_store_display_names round_store ON round_store.store_id = r.assigned_store_id
+             LEFT JOIN clue_store_display_names current_store ON current_store.store_id = c.assigned_store_id
             WHERE r.order_id = :order_id
               AND r.execution_mode = 'formal'
               AND r.assigned_at >= :clue_min_assigned_at
             ORDER BY r.round_no, r.assigned_at, r.assignment_round_id
             """,
-            {
-                "order_id": order_id,
-                "clue_min_assigned_at": self._clue_query_datetime(CLUE_VISIBLE_ASSIGNED_AT),
-            },
+            round_params,
         )
         if scope_store_ids is not None and any(row.get("routing_mode") is not None for row in rows):
             allowed_stores = set(scope_store_ids)
@@ -6087,7 +6163,7 @@ class DashboardDataStore:
 
     def _clue_where(
         self, filters: dict[str, Any], *, include_round: bool,
-        verification_store_fact: bool = False,
+        verification_store_fact: bool = False, search_round_store: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         clauses: list[str] = []
         params: dict[str, Any] = {}
@@ -6193,9 +6269,15 @@ class DashboardDataStore:
 
         query = _to_str(filters.get("q")).strip().lower()
         if query:
-            clauses.append(
-                "(lower(c.order_id) LIKE :q OR lower(c.assigned_store_name) LIKE :q)"
-            )
+            if search_round_store:
+                clauses.append(
+                    "(lower(c.order_id) LIKE :q OR lower(r.assigned_store_name) LIKE :q "
+                    "OR lower(r.assigned_store_id) LIKE :q OR r.assigned_store_id IN ("
+                    "SELECT store_id FROM clue_store_display_names "
+                    "WHERE lower(display_name) LIKE :q OR lower(source_name) LIKE :q))"
+                )
+            else:
+                clauses.append("(lower(c.order_id) LIKE :q OR lower(c.assigned_store_name) LIKE :q)")
             params["q"] = f"%{query}%"
 
         phone = filters.get("phone")

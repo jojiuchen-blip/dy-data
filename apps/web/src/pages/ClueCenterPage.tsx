@@ -511,21 +511,24 @@ export function ClueCenterPage({
     product_scope: !isDetailsView && productScope !== "all" ? productScope : undefined }), [productType, productScope, isDetailsView]);
   const liveStoreOptionsResource = useApiResource(
     () => fetchClueStoreOptions({ cacheScope: currentUser.user_id ?? currentUser.username,
-      city, limit: 50, province, q: debouncedStoreOptionQuery, selected_store_id: assignedStoreId }),
+      city, limit: 50, province, q: debouncedStoreOptionQuery,
+      selected_store_id: debouncedStoreOptionQuery.trim() ? "" : assignedStoreId }),
     [assignedStoreId, city, currentUser.user_id, currentUser.username, debouncedStoreOptionQuery, province],
-    { enabled: isDetailsView && showStoreLocationFilters && storeOptionsEnabled },
+    { enabled: isDetailsView && showStoreLocationFilters && storeOptionsEnabled, clearOnReload: true },
   );
   const publishedStoreOptionsResource = usePublishedResource(
     (publication_id) => fetchClueStoreOptions({
       // Each completed overview must recheck the current permission scope.
       cacheScope: `${currentUser.user_id ?? currentUser.username}:${crypto.randomUUID()}`,
-      publication_id, city, limit: 50, province, q: debouncedStoreOptionQuery, selected_store_id: assignedStoreId,
+      publication_id, city, limit: 50, province, q: debouncedStoreOptionQuery,
+      selected_store_id: debouncedStoreOptionQuery.trim() ? "" : assignedStoreId,
     }),
     [assignedStoreId, city, debouncedStoreOptionQuery, province, overviewResource.revision],
     { leader: false, publicationId: overviewResource.data?.meta.publication?.id,
       enabled: !isDetailsView && showStoreLocationFilters && storeOptionsEnabled && Boolean(overviewResource.data) },
   );
   const storeOptionsResource = isDetailsView ? liveStoreOptionsResource : publishedStoreOptionsResource;
+  const storeOptionsLoading = storeOptionQuery !== debouncedStoreOptionQuery || storeOptionsResource.loading;
   const storeOptions = isDetailsView
     ? liveStoreOptionsResource.data?.data.stores ?? meta?.assigned_stores ?? []
     : publishedStoreOptionsResource.data?.data.stores ?? [];
@@ -1390,12 +1393,13 @@ export function ClueCenterPage({
             <div className={`filter-field${isDetailsView ? " clue-store-filter-field" : ""}`} role="group" aria-label="门店筛选">
               <span>门店</span>
               {isDetailsView ? <ClueStoreFilter selection={selectedStores} options={storeOptions}
-                loading={storeOptionsResource.loading} scopeKey={currentUser.user_id ?? currentUser.username} resetKey={storeFilterResetKey}
+                loading={storeOptionsLoading} scopeKey={currentUser.user_id ?? currentUser.username} resetKey={storeFilterResetKey}
                 onOpen={() => setStoreOptionsEnabled(true)} onSearch={setStoreOptionQuery}
                 onChange={stores => { setPage(1); setSelectedStores(stores); }} /> : <SearchableStoreSelect
                 allowEmpty
                 emptyMessage="未找到门店"
-                loading={storeOptionsResource.loading}
+                serverFiltered
+                loading={storeOptionsLoading}
                 onOpen={() => setStoreOptionsEnabled(true)}
                 onSearch={setStoreOptionQuery}
                 options={storeOptions.map((store) => ({

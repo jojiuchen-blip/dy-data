@@ -75,7 +75,10 @@ def test_clue_store_options_load_lazily_with_debounce_and_user_cache_scope() -> 
     assert "cacheScope: currentUser.user_id ?? currentUser.username" in page
     assert "onOpen={() => setStoreOptionsEnabled(true)}" in page
     assert "onSearch={setStoreOptionQuery}" in page
-    assert "loading={storeOptionsResource.loading}" in page
+    # Both views must hide stale options during the debounce and the request.
+    assert "const storeOptionsLoading = storeOptionQuery !== debouncedStoreOptionQuery || storeOptionsResource.loading;" in page
+    assert page.count("loading={storeOptionsLoading}") == 2
+    assert "if (loading) return [];" in component
 
     assert "loading?: boolean" in component
     assert "onOpen?: () => void" in component

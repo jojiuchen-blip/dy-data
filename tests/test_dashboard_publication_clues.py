@@ -93,6 +93,21 @@ def test_clue_version_and_read_only(db_session, monkeypatch):
     assert all("clue_assignment_rounds" not in statement and "clue_center_orders" not in statement for statement in statements)
 
 
+def test_store_search_groups_renames_and_disambiguates_within_frozen_catalog(db_session):
+    prepare_clues(db_session)
+    db_session.execute(update(DimStore).values(store_name="Shared"))
+    clues.build(db_session, "c2", CUTOFF)
+    db_session.execute(update(DimStore).values(store_name="Not published"))
+    db_session.commit()
+    expected = [{"store_id": key, "store_name": f"Shared ({key})"} for key in ("A", "B")]
+    assert clues.read_filters(db_session, "c2")["assigned_stores"] == expected
+    assert clues.read_store_options(db_session, "c2", q="Shared")["stores"] == expected
+    assert clues.read_store_options(db_session, "c2", q="Alpha")["stores"] == expected[:1]
+    assert clues.read_store_options(db_session, "c2", q="Shared", scope_store_ids=["B"],
+                                    current_headquarters_order_ids=[])["stores"] == expected[1:]
+    assert clues.read_store_options(db_session, "c1", q="Shared")["stores"] == []
+
+
 def test_organization_catalog_is_versioned_but_account_scope_is_current(db_session):
     prepare_clues(db_session)
     key = '["Center-A","District","Area"]'

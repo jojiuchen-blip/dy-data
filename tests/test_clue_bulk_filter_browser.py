@@ -28,6 +28,7 @@ def bulk_backend(tmp_path, monkeypatch):
     with factory() as session:
         _seed_clue_center(session)
         _seed_store_two_clue(session)
+        session.get(ClueAssignmentRound, "order-store-2-1").assigned_store_name = "Former Shop"
         session.add_all([DimAwemeAccount(account_id="00000000000000000123", store_id="store-1"),
                          DimAwemeAccount(account_id="222", store_id="store-1"),
                          DimStorePoiMapping(poi_id="222", store_id="store-2")])
@@ -91,7 +92,10 @@ def test_bulk_name_merge_pagination_export_remove_clear_and_zero(browser, vite_r
         if width < 768:
             page.locator(".clue-filter-toggle").click()
         picker = page.get_by_placeholder("搜索门店名称并多选")
-        picker.fill("Store Two")
+        picker.fill("Former Shop")
+        expect(page.get_by_role("option")).to_have_text(["Store Two"])
+        picker.fill("store-2")
+        expect(page.get_by_role("option")).to_have_text(["Store Two"])
         page.get_by_role("option", name="Store Two", exact=True).click()
         expect(page.locator(".result-count")).to_have_text("共 1 条")
         page.get_by_role("button", name="批量粘贴 ID", exact=True).click()
