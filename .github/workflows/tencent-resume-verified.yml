@@ -207,6 +207,47 @@ jobs:
                   stage['latest_adjustments']=more
                   stage['latest_issues']=[[pos(c),it,num] for c,it,num in session.execute(select(D.coupon_id,D.issue_type,func.count()).where(
                       D.source_run_id==close.source_job_id,D.coupon_id.in_([x.coupon_id for v,x,o in rows]),D.severity=="error").group_by(D.coupon_id,D.issue_type)) if pos(c)>=0]
+                  if action=='status':
+                      from apps.api.dy_api.models import (RawDouyinVerifyRecord as V,SettlementStatementConfirmation as SC,
+                          InvoiceRecord as IR,PromotionInvoiceAllocation as IA)
+                      from apps.api.dy_api.dashboard_publications import commission_monthly as cm
+                      from apps.api.dy_api.dashboard_publications.lifecycle import PublicationError
+                      def total(q):return int(session.scalar(q) or 0)
+                      periods={}
+                      for mon in ('2026-08','2026-09','2026-10','2026-11','2026-12'):
+                          rec={}
+                          _,finish=month_bounds(mon)
+                          begin=datetime.fromisoformat(mon+'-01T00:00:00+08:00')
+                          vq=coupon_ledger_targets(begin,finish).order_by(None).with_only_columns(func.count(),func.count(func.distinct(V.coupon_id)),func.count(V.settlement_ledger['ledger_total'].as_integer()),maintain_column_froms=True)
+                          rec['raw']=list(session.execute(vq).one())
+                          mclose=session.get(SettlementMonthClose,mon)
+                          rec['close']=('complete' if mclose.is_complete else 'partial') if mclose else 'absent'
+                          rec['blocked']=len(mclose.blocked_store_ids or []) if mclose else None
+                          rec['sources']=len(published_days_revisions(session,mon) or []) if mon<'2026-12' else None
+                          pids=set(session.scalars(select(finance.monthly.c.statement['statement_id'].as_string()).where(
+                              finance.monthly.c.publication_id==pub,finance.monthly.c.month==mon,
+                              finance.monthly.c.product_scope=='all',finance.monthly.c.product_type=='all')))
+                          records=list(session.execute(select(S.statement_id,S.store_id,S.statement_status,S.promotion_net_fee_cent,S.management_net_fee_cent).where(
+                              S.statement_month==mon,S.is_current.is_(True),S.statement_status.in_((2,3,4)),_visible_billing_statement_condition(),S.statement_id.in_(pids))))
+                          statements={p[0] for p in records}
+                          rec['amounts']=[len(statements),len({p[1] for p in records}),sum(p[3] for p in records),sum(p[4] for p in records)]
+                          rec['bill_digest']=fingerprint([list(t) for t in records])
+                          rec['links']=[total(select(func.count()).select_from(tbl).where(tbl.statement_id.in_(statements),*tests)) for tbl,tests in (
+                              (SC,[]),(IR,[IR.is_current.is_(True),IR.is_tombstone.is_(False)]),(IA,[IA.is_current.is_(True)]))]
+                          rec['fees']=[list(map(int,g)) for g in session.execute(select(F.fee_direction,func.count(),func.sum(F.fee_amount_cent)).join(T,T.fee_result_id==F.fee_result_id).where(
+                              F.result_status==1,F.original_business_month==mon).group_by(F.fee_direction).order_by(F.fee_direction))]
+                          for inc in (True,False):
+                              label='all' if inc else 'formal'
+                              try:
+                                  page=cm.read(session,pub,month=mon,product_type='all',ranking_basis='PROMOTION_FEE_MONTH',
+                                      q=None,page=1,page_size=5000,scope_store_ids=None,include_calculated=inc)
+                                  amounts=page['totals']
+                                  check=page['total']==len(page['list']) and all(sum(v[k] for v in page['list'])==t for k,t in amounts.items())
+                                  rec[label]=[page['data_status'],page['total'],check,*[amounts[k] for k in cm.METRICS]]
+                              except PublicationError:
+                                  rec[label]=['not_available']
+                          periods[mon]=rec
+                      stage['periods']=periods
                   output_sealed({'slots':slots,'stage':stage})
                   print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
               if action=='status':
