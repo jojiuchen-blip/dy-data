@@ -209,6 +209,11 @@ jobs:
                       D.source_run_id==close.source_job_id,D.coupon_id.in_([x.coupon_id for v,x,o in rows]),D.severity=="error").group_by(D.coupon_id,D.issue_type)) if pos(c)>=0]
                   output_sealed({'slots':slots,'stage':stage})
                   print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
+              if action=='status':
+                  tasks=list(session.scalars(select(JobRun).where(JobRun.job_name=='settlement_rebuild').order_by(JobRun.started_at.desc()).limit(3)))
+                  def stamp(x):return x.isoformat(timespec='seconds') if x else None
+                  counts=[{'state':q.status,'start':stamp(q.started_at),'heartbeat':stamp(q.heartbeat_at),'end':stamp(q.finished_at),'progress':q.progress_current,'total':q.progress_total,'phase':(q.metadata_json or {}).get('month_close_phase')} for q in tasks]
+                  print(json.dumps({'check134':'rebuilds','recent':counts}),flush=True)
               session.expunge_all()
           def scheduler_allows(factory,verbose=True):
               from apps.worker.resource_monitor import guard_enabled, STALE_SECONDS
