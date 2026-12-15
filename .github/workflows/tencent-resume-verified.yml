@@ -95,6 +95,9 @@ jobs:
                       except Exception as err:batch[o.order_id]=type(err).__name__
                       time.sleep(0.19)
                   receipt['fresh']=batch.get(o.order_id)
+                  receipt['rfdetail']=[(str(rr.raw_payload.get('after_sale_id'))==rr.source_record_key, bool(rc.get('refund_id')), bool(rr.raw_payload.get('complete_time')), str(rr.raw_payload.get('complete_time',''))[:10],bool(rr.refund_completed_at), str(rr.refund_completed_at or '')[:10], str(rr.raw_payload.get('order_id'))==o.order_id, sorted(rc.keys())) for rr in rfs if rr.order_id==o.order_id for rc in (rr.raw_payload or {}).get('refund_info_list') or [] if str(rc.get("certificate_id"))==c.coupon_id]
+                  receipt['order_check']=[v.paid_amount_cent==o.order_paid_amount_cent, c.coupon_paid_amount_cent==o.order_paid_amount_cent, sum(r['amount'].get('pay',0) for r in ledgers.values())==o.raw_payload.get('receipt_amount'),sum(r['amount'].get('ledger_total',0) for r in ledgers.values())>=o.order_paid_amount_cent]
+                  receipt['other_channels']={k:channels({'sale_channel':p})[0] for source in (o.raw_payload,v.raw_payload,c.raw_payload,*ledgers.values()) if isinstance(source,dict) for k,p in source.items() if any(j in k for j in ('channel','scene','source','origin')) and isinstance(p,str)}
                   receipt['refunds']=[(rr.normalized_refund_status,str(rc.get('refund_status')),str(rc.get('complete_time') or '')[:10],rc.get('user_refund_amount')==sum(r['amount'].get('pay',0) for r in ledgers.values()),rc.get('platform_market_refund_amount')==sum(r['amount']['ledger_total']-r['amount'].get('pay',0) for r in ledgers.values())) for rr in rfs if rr.order_id==o.order_id for rc in (rr.raw_payload or {}).get('refund_info_list') or [] if str(rc.get("certificate_id"))==c.coupon_id]
                   print(json.dumps({'proof134':n,'proof':receipt}),flush=True)
               time.sleep(.2)
