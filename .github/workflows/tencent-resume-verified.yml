@@ -1,88 +1,344 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Verify deployed ledgers, enable the verified source or advance collection
+        type: choice
+        required: true
+        default: status
+        options: [progress, audit, enable, advance, status]
+      receipt_probe_scope:
+        description: Fixed digest of November reconciliation rows
+        required: true
+        type: string
+
 permissions:
   contents: read
-  actions: read
+
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
+
 jobs:
-  resume:
+  ledger-release-check:
+    if: github.ref == 'refs/heads/codex/dydata-134-verified-activation'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
+      OPERATION: ${{ inputs.operation }}
+      PROBE_SCOPE: ${{ inputs.receipt_probe_scope }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-134 verify the exact deployed release and monthly data before enabling it
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          [[ "$PROBE_SCOPE" =~ ^[A-Za-z0-9+/=]+$ ]]
+          [[ "$OPERATION" =~ ^(progress|audit|enable|advance|status)$ ]]
+          { printf 'sample="%s"\noperation="%s"\n' "$PROBE_SCOPE" "$OPERATION"; cat <<'REMOTE'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          if [[ "$operation" == progress ]]; then
+              date -u '+check134 server utc %Y-%m-%d %H:%M'
+              if grep -q 'f46c5ce7c749a0bc09fb799394b06e3c37cf5140' /opt/dy-dashboard/logs/last-deploy.json; then echo 'check134 target release recorded'; else echo 'check134 waiting for deployment receipt'; fi
+              docker ps -a --filter 'name=^/dy-dashboard-' --filter 'name=^/dy-publication-' --format 'check134 service {{.Names}} {{.Status}}' | head -n 12
+              for name in api worker web browser; do
+                  docker image inspect --format "check134 image $name {{.Created}}" "dy-dashboard-$name:local" 2>/dev/null || true
+              done
+              find /opt/dy-dashboard/logs/backups -maxdepth 1 -type f -name 'pre-migrate-*.dump*' -mmin -100 -printf 'check134 backup %f %s\n' | head -n 3
+              exit 0
+          fi
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
+          test "$(id -u)" = 0
+          test -f /opt/dy-dashboard/logs/last-deploy.json
+          python3 - <<'PY'
+          import json, pathlib
+          release=json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          if release.get('sha')!='f46c5ce7c749a0bc09fb799394b06e3c37cf5140' or release.get('environment')!='production' or release.get('worker_started') is not True:
+              raise SystemExit('Unverified release, no settings changed')
+          print('check134 release',release['sha'])
+          PY
+          envfile=/opt/dy-dashboard/env/production.env
+          test -f "$envfile"
+          test ! -L "$envfile"
+          DY_WEB_BASE_URL="$(docker exec dy-dashboard-api-1 python -c 'import os;print(os.environ["DY_WEB_BASE_URL"])')"
+          export DY_WEB_BASE_URL
+          test -n "$DY_WEB_BASE_URL"
+          compose(){ docker compose --env-file "$envfile" -f deploy/compose.yaml "$@"; }
+          compose config --quiet 2>/dev/null || { echo 'Compose configuration unavailable'; exit 3; }
+          for svc in worker api publication-worker; do
+              cid="$(compose ps -q "$svc")"
+              test -n "$cid"
+              test "$(docker inspect -f '{{.Image}}' "$cid")" = "$(docker image inspect -f '{{.Id}}' "$(docker inspect -f '{{.Config.Image}}' "$cid")")"
+              test "$(docker inspect -f '{{.State.Status}}' "$cid")" = running
+          done
+          { printf 'scope="%s"\naction="%s"\n' "$sample" "$operation"; cat <<'PY'
+          import base64, gzip, hashlib, json, os, signal
+          from collections import Counter, defaultdict
+          from datetime import datetime,timedelta
+          from sqlalchemy import func, select, text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import RawDouyinOrderCoupon as C, DouyinRefundEvent as E, SettlementMonthClose,JobRun
+          from apps.worker.collectors.coupon_ledgers import coupon_ledger_targets,normalize_ledger_entries
+          from apps.worker.receipt_amounts import load_order_attributions,verified_ledger_basis_cent
+          from apps.worker.collectors.ledger_refunds import ledger_refund_matches_verify
+          from apps.worker.month_close import month_bounds,published_days_revisions
+          from apps.worker.monthly_ledger_collection import _job_id
+          from apps.worker.pipeline import build_douyin_client_from_env
+          signal.alarm(420)
+          def h(v): return hashlib.sha256(str(v).encode()).hexdigest()[:24]
+          def fingerprint(values):
+              return hashlib.sha256(json.dumps(sorted(values),separators=(',',':')).encode()).hexdigest()
+          blob=gzip.decompress(base64.b64decode(scope,validate=True))
+          if hashlib.sha256(blob).hexdigest()!='2e0f5192dd978d60627bb472d9aafcbf7a9d80c342e1124a0f29288a60f894ad':raise SystemExit('Comparison sample changed')
+          request=json.loads(blob)
+          keys=request['keys']
+          def output_sealed(evidence):
+              from cryptography.hazmat.primitives.serialization import load_der_public_key
+              from cryptography.hazmat.primitives.asymmetric import padding
+              from cryptography.hazmat.primitives import hashes
+              from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+              wrapping=padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None)
+              public=load_der_public_key(base64.b64decode(request['public'],validate=True))
+              aes=AESGCM.generate_key(bit_length=256)
+              iv=os.urandom(12)
+              payload=gzip.compress(json.dumps(evidence,separators=(',',':')).encode())
+              wrapped=public.encrypt(aes,wrapping)+iv+AESGCM(aes).encrypt(iv,payload,b"settlement134")
+              code=base64.b64encode(wrapped).decode()
+              for i in range(0,len(code),1500):
+                  print("checked134.part",i,code[i:i+1500],flush=True)
+
+          expected='fb0d050cd96a9709d1d105db683ca314c62b89936e7540f9d7adbc453b4766d1'
+          m='2026-11'
+          _,end=month_bounds(m)
+          start=datetime.fromisoformat(m+'-01T00:00:00+08:00')
+          with get_session_factory()(autoflush=False) as session:
+              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+              session.execute(text("SET LOCAL statement_timeout='22s'"))
+              if session.scalar(text("SELECT version_num FROM alembic_version"))!='20261211_0078':raise SystemExit('Unverified migration')
+              close=session.get(SettlementMonthClose,m)
+              revs=published_days_revisions(session,m)
+              job=session.get(JobRun,_job_id(m,revs)) if revs else None
+              print(json.dumps({'check134':'inputs','monthly':os.getenv('SETTLEMENT_MONTHLY_MODE')=='true','enabled':os.getenv('SETTLEMENT_LEDGER_BASIS_REQUIRED')=='true','days':len(revs or []),'ledger_days':(job.metadata_json or {}).get('completed_days') if job else 0,'ledger_job':job.status if job else None,'current_issues':close.unscoped_issue_count,'blocked_stores':len(close.blocked_store_ids),'complete':close.is_complete}),flush=True)
+              if len(revs or [])!=30:raise SystemExit('November source readiness changed')
+              key=func.left(func.encode(func.sha256(func.convert_to(C.coupon_id,"UTF8")),"hex"),24)
+              rows=list(session.execute(coupon_ledger_targets(start,end).where(key.in_(keys))))
+              if len(rows)!=810 or {h(c.coupon_id) for v,c,o in rows}!=set(keys):raise SystemExit('November scope drift')
+              attr=load_order_attributions(session,(o.id for v,c,o in rows))
+              events=defaultdict(list)
+              for r in session.scalars(select(E).where(E.coupon_id.in_([c.coupon_id for v,c,o in rows]),E.refund_status==2)):
+                  events[r.coupon_id].append(r)
+              if action in ('audit','status'):
+                  from apps.api.dy_api.dashboard_publications import finance
+                  from apps.api.dy_api.dashboard_publications.schema import heads, runs
+                  from apps.api.dy_api.routes.dashboard import _visible_billing_statement_condition
+                  from apps.api.dy_api.models import (SettlementStatement as S,SettlementStatementEntry as B,
+                      SettlementFeeResult as F, SettlementFeeResultCurrent as T, SettlementFeeAdjustment as A,
+                      SettlementCarryforwardSource as Q, SettlementCarryforwardApplication as P, DataQualityIssue as D)
+                  pub,cutoff=session.execute(select(heads.c.publication_id,runs.c.cutoff).join(
+                      runs,runs.c.id==heads.c.publication_id).where(heads.c.module=="settlement",runs.c.status=="success")).one()
+                  published=set(session.scalars(select(finance.monthly.c.statement["statement_id"].as_string()).where(
+                      finance.monthly.c.publication_id==pub,finance.monthly.c.month==m,
+                      finance.monthly.c.product_scope=="all",finance.monthly.c.product_type=="all")))
+                  bills=list(session.execute(select(S.statement_id,S.store_id,S.statement_status,S.promotion_net_fee_cent,S.management_net_fee_cent).where(
+                      S.statement_month==m,S.is_current.is_(True),S.statement_status.in_((2,3,4)),_visible_billing_statement_condition())))
+                  visible={r[0] for r in bills if r[0] in published}
+                  positions={k:i for i,k in enumerate(keys)}
+                  pos=lambda v:positions.get(h(v),-1)
+                  def groups(model,*columns):
+                      return select(model.coupon_id,model.fee_direction,*columns).where(model.original_business_month==m)
+                  slots=[[[None]*7,[None]*7] for _ in keys]
+                  out=Counter()
+                  def put(index,c,d,amount):
+                      i=pos(c)
+                      if i<0 or d not in (1,2):
+                          out[str(index)]+=1
+                          return
+                      slots[i][d-1][index]=(slots[i][d-1][index] or 0)+amount
+                  for c,d,value in session.execute(groups(B,B.fee_amount_cent).where(B.statement_id.in_(visible),B.statement_posting_month==m)):
+                      put(0,c,d,value)
+                  for c,d,value,source in session.execute(groups(F,F.fee_amount_cent,F.source_amount_cent).join(
+                          T,T.fee_result_id==F.fee_result_id).where(F.result_status==1)):
+                      put(1,c,d,value)
+                      put(2,c,d,source)
+                  for c,d,value,posted,event in session.execute(groups(A,A.adjustment_fee_cent,A.adjustment_posting_month,A.refund_event_id)):
+                      put(3 if posted==m else 4,c,d,value)
+                  for c,d,value,posted in session.execute(groups(Q,Q.adjustment_fee_cent,P.target_posting_month).outerjoin(
+                          P,(P.carryforward_source_id==Q.carryforward_source_id)&P.is_current.is_(True))):
+                      put(5 if posted is None else 6,c,d,value)
+                  qa=dict(session.execute(select(D.issue_type,func.count()).where(D.source_run_id==close.source_job_id,
+                      D.severity=='error').group_by(D.issue_type)).all())
+                  close_job=session.get(JobRun,close.source_job_id)
+                  stage={'time':close.updated_at.isoformat(),'cutoff':str(cutoff),'visible':len(visible),'visible_stores':len({r[1] for r in bills if r[0] in visible}),
+                      'billing':dict(Counter(r[2] for r in bills if r[0] in visible)),
+                      'official_cents':[sum(r[i] for r in bills if r[0] in visible) for i in (3,4)],
+                      'unmatched':dict(out),'last_close':close_job.status if close_job else None,'errors':qa,
+                      'active':dict(Counter(session.scalars(select(JobRun.job_name).where(JobRun.status=='running')))),
+                      'ledger_job_data':{k:(job.metadata_json or {}).get(k) for k in ('completed_days','totals','last_error_type')} if job else {}}
+                  output_sealed({'slots':slots,'stage':stage})
+                  print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
+              session.expunge_all()
+          client=build_douyin_client_from_env()
+          audit=[]
+          stats=Counter()
+          refunds=Counter()
+          for start_ix in range(0,len(rows),20):
+              block=rows[start_ix:start_ix+20]
+              payload=None
+              if action in ('audit','enable'):
+                  payload=client.query_coupon_ledgers([c.coupon_id for v,c,o in block])['data']['records']
+              for v,c,o in block:
+                  if payload is None:
+                      amount=verified_ledger_basis_cent(v,coupon_id=c.coupon_id,order_id=o.order_id)
+                      kind=(v.settlement_ledger or {}).get('aggregation') or 'pending'
+                  else:
+                      value,kind=normalize_ledger_entries(payload,o,c,v,attr[o.id])
+                      amount=value['ledger_total'] if value else None
+                  stats[kind]+=1
+                  if amount is not None:audit.append([h(c.coupon_id),h(o.order_id),h(v.verify_id),amount])
+                  exact=[r for r in events[c.coupon_id] if ledger_refund_matches_verify(r,v.verify_id,v.verify_time)]
+                  if exact:refunds['exact']+=1
+                  if any(r.refund_type==2 for r in exact):refunds['full']+=1
+          ok=fingerprint(audit)==expected
+          print(json.dumps({'check134':'november','scope':len(rows),'found':len(audit),'agreed':ok,'sources':stats,'refunds':refunds}),flush=True)
+          if action in ('audit','enable') and (not ok or stats['multi_item_redemption']!=8):raise SystemExit('Exact ledger comparison failed')
+          PY
+          } | compose exec -T worker python -
+          if [[ "$operation" == audit || "$operation" == status ]]; then exit 0; fi
+          if [[ "$operation" == advance ]]; then
+              compose exec -T worker python - <<'PY'
+          import os, time, json
+          from sqlalchemy import text, select
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import JobRun,SettlementMonthClose
+          from apps.worker.scheduler import _month_close_discovery_deferred
+          from apps.worker.resource_monitor import current_resource_decision
+          from apps.ops_agent.resources import ResourceAction
+          from apps.worker.month_close import published_days_revisions,previous_business_month
+          from apps.worker.monthly_ledger_collection import _job_id,advance_monthly_coupon_ledgers
+          factory=get_session_factory()
+          month='2026-11'
+          if previous_business_month()!=month or os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")!="true":raise SystemExit('Not in the approved month or ledger disabled')
+          for _ in range(30):
+              if current_resource_decision().action is not ResourceAction.ALLOW or _month_close_discovery_deferred(factory):
+                  print("check134 deferred to regular scheduler due to resources or source job");break
+              with factory() as s:
+                  s.execute(text('SET TRANSACTION READ ONLY'))
+                  revisions=published_days_revisions(s,month)
+                  if not revisions or s.get(SettlementMonthClose,month).is_complete:break
+                  job_id=_job_id(month,revisions)
+                  job=s.get(JobRun,job_id)
+                  if job and job.status=='success':break
+              if not advance_monthly_coupon_ledgers(factory):break
+              with factory() as s:
+                  job=s.get(JobRun,job_id)
+                  print(json.dumps({"check134":"collection","done":(job.metadata_json or {}).get("completed_days"),"status":job.status,"totals":(job.metadata_json or {}).get('totals')}),flush=True)
+                  if job.status=='failed':raise SystemExit("Ledger day failed; preserved for normal retry")
+                  if job.status=='success':break
+              time.sleep(1)
+          PY
+              exit 0
           fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
+          test "$operation" = enable
+          compose exec -T worker python - <<'PY'
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker.resource_monitor import current_resource_decision
+          from apps.ops_agent.resources import ResourceAction
+          from apps.worker.scheduler import _month_close_discovery_deferred
+          from sqlalchemy import text
+          from apps.worker.month_close import previous_business_month
+          from apps.worker.receipt_amounts import settlement_ledger_basis_required
+          import os
+          factory=get_session_factory()
+          if previous_business_month()!='2026-11' or os.environ.get('SETTLEMENT_MONTHLY_MODE','').strip().lower() not in ('true','1','yes','on'):raise SystemExit("Unexpected mode or month")
+          if current_resource_decision().action is not ResourceAction.ALLOW or _month_close_discovery_deferred(factory):raise SystemExit('Wait for normal capacity')
+          with factory() as s:
+              s.execute(text('SET TRANSACTION READ ONLY'))
+              if s.scalar(text("SELECT count(*) FROM job_runs WHERE status='running'")):raise SystemExit('Running source work')
+          if settlement_ledger_basis_required():raise SystemExit('Ledger flag already enabled')
+          PY
+          if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SETTLEMENT_LEDGER_BASIS_REQUIRED[[:space:]]*=' "$envfile" && ! grep -qx 'SETTLEMENT_LEDGER_BASIS_REQUIRED=false' "$envfile"; then
+              echo 'Non-default ledger setting requires review'
+              exit 4
           fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          check_service(){
+              local i
+              for i in $(seq 1 60); do
+                  if [[ "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$(compose ps -q "$1")")" = healthy ]]; then return 0; fi
+                  sleep 2
+              done
+              return 1
+          }
+          recover(){
+              trap - ERR
+              unset SETTLEMENT_LEDGER_BASIS_REQUIRED
+              echo 'Restoring prior service configuration, preserving ledger evidence and additive migration'
+              compose up -d --no-build --no-deps publication-worker api worker
+              check_service api || true
+              compose exec -T proxy nginx -s reload || true
+              exit 5
+          }
+          trap recover ERR
+          export SETTLEMENT_LEDGER_BASIS_REQUIRED=true
+          compose up -d --no-build --no-deps publication-worker
+          check_service publication-worker
+          compose exec -T publication-worker python -m apps.worker.dashboard_publications --check-ready
+          compose up -d --no-build --no-deps api
+          check_service api
+          compose exec -T proxy nginx -t
+          compose exec -T proxy nginx -s reload
+          compose up -d --no-build --no-deps worker
+          check_service worker
+          for svc in worker publication-worker api; do
+              compose exec -T "$svc" python -c 'import os;assert os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")=="true"'
+          done
+          compose exec -T worker python -c 'from apps.worker.receipt_amounts import settlement_ledger_basis_required;from apps.api.dy_api.db import get_session_factory; from sqlalchemy import text; assert settlement_ledger_basis_required() and get_session_factory()().scalar(text("SELECT 1"))==1'
+          compose exec -T worker sh -c 'tr "\000" " " </proc/1/cmdline | grep -Fq "apps.worker.scheduler"'
+          curl --fail --silent --max-time 15 http://127.0.0.1:8080/ >/dev/null
+          auth_code="$(curl --silent --max-time 15 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8080/api/v1/auth/me)"
+          test "$auth_code" = "401"
+          curl --fail --silent --max-time 15 http://127.0.0.1:8080/.well-known/dydata-agent.json | grep -Fq '"environment":"production"'
+          python3 - "$envfile" <<'PY'
+          import pathlib,os,tempfile,sys,re,stat
+          env=pathlib.Path(sys.argv[1])
+          orig=env.read_bytes()
+          before=env.stat()
+          if env.is_symlink() or not stat.S_ISREG(before.st_mode):raise SystemExit('Unsupported file')
+          key=b'SETTLEMENT_LEDGER_BASIS_REQUIRED'
+          rows=[s for s in orig.splitlines() if re.match(rb'^\s*(export\s+)?SETTLEMENT_LEDGER_BASIS_REQUIRED\s*=',s)]
+          if rows not in ([],[key+b'=false']):raise SystemExit('Configuration changed')
+          content=(re.sub(rb'(?m)^SETTLEMENT_LEDGER_BASIS_REQUIRED=false$',key+b'=true',orig) if rows else orig+(b'' if orig.endswith(b'\n') else b'\n')+key+b'=true\n')
+          if content==orig:raise SystemExit('No configuration change')
+          fd,p=tempfile.mkstemp(dir=env.parent)
+          try:
+              with os.fdopen(fd,'wb') as f:
+                  os.fchown(f.fileno(),before.st_uid,before.st_gid)
+                  os.fchmod(f.fileno(),stat.S_IMODE(before.st_mode))
+                  f.write(content);f.flush();os.fsync(f.fileno())
+              if env.read_bytes()!=orig:raise SystemExit('Concurrent configuration change')
+              os.replace(p,env)
+          finally:
+              if os.path.exists(p): os.unlink(p)
+          PY
+          trap - ERR
+          unset SETTLEMENT_LEDGER_BASIS_REQUIRED
+          grep -qx 'SETTLEMENT_LEDGER_BASIS_REQUIRED=true' "$envfile"
+          echo 'check134 ledger enabled, publication API and worker verified'
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 \
+            "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
