@@ -48,6 +48,8 @@ jobs:
           [[ "$OPERATION" =~ ^(progress|audit|enable|advance|status)$ ]]
           { printf 'sample="%s"\noperation="%s"\n' "$PROBE_SCOPE" "$OPERATION"; cat <<'REMOTE'
           set -euo pipefail
+          apply_verified_release(){
+          set -euo pipefail
           umask 077
           if [[ "$operation" == progress ]]; then
               date -u '+check134 server utc %Y-%m-%d %H:%M'
@@ -260,6 +262,12 @@ jobs:
           if action in ('audit','enable') and (not ok or stats['multi_item_redemption']!=8):raise SystemExit('Exact ledger comparison failed')
           PY
           } | compose exec -T worker python -
+          if [[ "$operation" == status ]]; then
+              for item in publication-worker api worker; do
+                  compose exec -T "$item" python -c 'import os,sys;print("check134 service setting",sys.argv[1],os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")=="true")' "$item" </dev/null
+              done
+              if grep -qx 'SETTLEMENT_LEDGER_BASIS_REQUIRED=true' "$envfile"; then echo 'check134 persisted true'; else echo 'check134 persisted false'; fi
+          fi
           if [[ "$operation" == audit || "$operation" == status ]]; then exit 0; fi
           if [[ "$operation" == advance ]]; then
               compose exec -T worker python - <<'PY'
@@ -383,7 +391,7 @@ jobs:
           export SETTLEMENT_LEDGER_BASIS_REQUIRED=true
           compose up -d --no-build --no-deps publication-worker
           check_service publication-worker
-          compose exec -T publication-worker python -m apps.worker.dashboard_publications --check-ready
+          compose exec -T publication-worker python -m apps.worker.dashboard_publications --check-ready </dev/null
           compose up -d --no-build --no-deps api
           check_service api
           compose exec -T proxy nginx -t
@@ -425,6 +433,8 @@ jobs:
           unset SETTLEMENT_LEDGER_BASIS_REQUIRED
           grep -qx 'SETTLEMENT_LEDGER_BASIS_REQUIRED=true' "$envfile"
           echo 'check134 ledger enabled, publication API and worker verified'
+          }
+          apply_verified_release </dev/null
           REMOTE
           } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
             -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
