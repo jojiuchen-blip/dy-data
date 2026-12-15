@@ -101,6 +101,17 @@ jobs:
           from apps.worker.monthly_ledger_collection import _job_id
           from apps.worker.pipeline import build_douyin_client_from_env
           signal.alarm(420)
+          def workload(session):
+              from apps.worker.publication_priority import priority_sync_pending,_runnable
+              from apps.worker import priority_scheduler as ps
+              now=ps.local_shanghai_now()
+              day=ps._resolve_daily_target_date(session,ps.priority_business_date(now),now)
+              daily=ps._day_state(day,ps._priority_rows_for_day(session,day)) if day is not None else None
+              jobs=list(daily.rows) if daily else []
+              jobs.extend(ps._dimension_rows_for_day(session,now.date()))
+              xs=[[q.job_kind,q.data_source,q.status,q.attempt_count,str(q.started_at),str(q.next_attempt_at) if hasattr(q,"next_attempt_at") else None] for q in jobs if _runnable(session,q,now)]
+              print(json.dumps({"check134":"priority","day":str(day),"state":daily.state if daily else None,"waiting":priority_sync_pending(session),
+                  "runnable":xs[:5],"active":[[q.job_name,q.job_kind,q.data_source,str(q.started_at)] for q in session.scalars(select(JobRun).where(JobRun.status=='running').limit(4))]}),flush=True)
           def h(v): return hashlib.sha256(str(v).encode()).hexdigest()[:24]
           def fingerprint(values):
               return hashlib.sha256(json.dumps(sorted(values),separators=(',',':')).encode()).hexdigest()
@@ -251,6 +262,7 @@ jobs:
                   output_sealed({'slots':slots,'stage':stage})
                   print(json.dumps({'check134':'readback','visible_stores':stage['visible_stores'],'last_close_time':stage['time'],'out_of_scope':dict(out)}),flush=True)
               if action=='status':
+                  workload(session)
                   tasks=list(session.scalars(select(JobRun).where(JobRun.job_name=='settlement_rebuild').order_by(JobRun.started_at.desc()).limit(3)))
                   def stamp(x):return x.isoformat(timespec='seconds') if x else None
                   counts=[{'state':q.status,'start':stamp(q.started_at),'heartbeat':stamp(q.heartbeat_at),'end':stamp(q.finished_at),'progress':q.progress_current,'total':q.progress_total,'phase':(q.metadata_json or {}).get('month_close_phase')} for q in tasks]
@@ -348,11 +360,25 @@ jobs:
                   return ready
           from apps.worker.month_close import published_days_revisions,previous_business_month
           from apps.worker.monthly_ledger_collection import _job_id,advance_monthly_coupon_ledgers
+          def workload(session):
+              from apps.worker.publication_priority import priority_sync_pending,_runnable
+              from apps.worker import priority_scheduler as ps
+              now=ps.local_shanghai_now()
+              day=ps._resolve_daily_target_date(session,ps.priority_business_date(now),now)
+              daily=ps._day_state(day,ps._priority_rows_for_day(session,day)) if day is not None else None
+              jobs=list(daily.rows) if daily else []
+              jobs.extend(ps._dimension_rows_for_day(session,now.date()))
+              xs=[[q.job_kind,q.data_source,q.status,q.attempt_count,str(q.started_at),str(q.next_attempt_at) if hasattr(q,"next_attempt_at") else None] for q in jobs if _runnable(session,q,now)]
+              print(json.dumps({"check134":"priority","day":str(day),"state":daily.state if daily else None,"waiting":priority_sync_pending(session),
+                  "runnable":xs[:5],"active":[[q.job_name,q.job_kind,q.data_source,str(q.started_at)] for q in session.scalars(select(JobRun).where(JobRun.status=='running').limit(4))]}),flush=True)
           factory=get_session_factory()
           month='2026-11'
           if previous_business_month()!=month or os.environ.get("SETTLEMENT_LEDGER_BASIS_REQUIRED")!="true":raise SystemExit('Not in the approved month or ledger disabled')
           for _ in range(30):
               if not scheduler_allows(factory,False) or _month_close_discovery_deferred(factory):
+                  with factory() as s:
+                      s.execute(text('SET TRANSACTION READ ONLY'))
+                      workload(s)
                   print("check134 deferred to regular scheduler due to resources or source job");break
               with factory() as s:
                   s.execute(text('SET TRANSACTION READ ONLY'))
@@ -361,7 +387,11 @@ jobs:
                   job_id=_job_id(month,revisions)
                   job=s.get(JobRun,job_id)
                   if job and job.status=='success':break
-              if not advance_monthly_coupon_ledgers(factory):break
+              if not advance_monthly_coupon_ledgers(factory):
+                  with factory() as s:
+                      job=s.get(JobRun,job_id)
+                      print(json.dumps({"check134":"paused","status":job.status if job else None,"metadata":job.metadata_json if job else None}),flush=True)
+                  break
               with factory() as s:
                   job=s.get(JobRun,job_id)
                   print(json.dumps({"check134":"collection","done":(job.metadata_json or {}).get("completed_days"),"status":job.status,"totals":(job.metadata_json or {}).get('totals')}),flush=True)
