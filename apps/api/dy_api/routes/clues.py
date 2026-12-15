@@ -150,6 +150,7 @@ def clue_store_resolve(
         data = resolve_store_identifiers(store.session, payload.raw_input, _scope_store_ids(current_user))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "CLUE_STORE_FILTER_LIMIT", "message": str(exc)}) from exc
+    store.label_resolved_clue_stores(data["stores"])
     return {"data": data, "meta": {"generated_at": generated_at(), "source": "postgres"}}
 
 

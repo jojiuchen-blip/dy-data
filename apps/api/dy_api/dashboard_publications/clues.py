@@ -268,6 +268,30 @@ def _self_store_count(session, publication_id, filters, *, visible_product_types
     return int(session.scalar(select(func.count()).select_from(self_store_verifications).where(*clauses)) or 0)
 
 
+def _store_options_query(publication_id, clauses, term=None):
+    """Use this publication's frozen directory, keeping historical round names searchable."""
+    name = func.nullif(func.trim(organizations.c.store_name), "")
+    stores = select(
+        organizations.c.store_id, name.label("source_name"),
+        func.count().over(partition_by=name).label("name_count"),
+    ).where(organizations.c.publication_id == publication_id).subquery()
+    label = case(
+        (stores.c.name_count > 1, stores.c.source_name + " (" + stores.c.store_id + ")"),
+        else_=stores.c.source_name,
+    )
+    store_id = rounds.c.assigned_store_id
+    query = select(
+        store_id.label("store_id"),
+        func.max(func.coalesce(label, func.nullif(rounds.c.assigned_store_name, ""), store_id)).label("store_name"),
+    ).select_from(rounds.outerjoin(stores, stores.c.store_id == store_id)).where(*clauses)
+    if term:
+        query = query.where(or_(
+            func.lower(rounds.c.assigned_store_name).like(term),
+            func.lower(label).like(term), func.lower(store_id).like(term),
+        ))
+    return query.group_by(store_id).order_by("store_name", store_id)
+
+
 def read_filters(session: Session, publication_id: str, scope_store_ids: Sequence[str] | None = None, *,
                  include_assigned_stores: bool = True, visible_product_types: Sequence[str] | None = None,
                  organization_store_ids: Sequence[str] | None = None,
@@ -279,10 +303,10 @@ def read_filters(session: Session, publication_id: str, scope_store_ids: Sequenc
         "organization_store_ids": organization_store_ids}, visible_product_types, current_headquarters_order_ids)
     def values(column):
         return list(session.scalars(select(column).where(*clauses, column.is_not(None), column != "").distinct().order_by(column)))
-    assigned_stores = [dict(row) for row in session.execute(select(rounds.c.assigned_store_id.label("store_id"),
-        func.max(func.coalesce(func.nullif(rounds.c.assigned_store_name, ""), rounds.c.assigned_store_id)).label("store_name"))
-        .where(*clauses, rounds.c.assigned_store_id.is_not(None), rounds.c.assigned_store_id != "")
-        .group_by(rounds.c.assigned_store_id).order_by("store_name", rounds.c.assigned_store_id)).mappings()] if include_assigned_stores else []
+    store_clauses = [*clauses, rounds.c.assigned_store_id.is_not(None), rounds.c.assigned_store_id != ""]
+    assigned_stores = [dict(row) for row in session.execute(
+        _store_options_query(publication_id, store_clauses)
+    ).mappings()] if include_assigned_stores else []
     return {"assigned_stores": assigned_stores, "assigned_provinces": values(rounds.c.assigned_province),
         "assigned_cities": values(rounds.c.assigned_city), "product_types": values(rounds.c.product_type),
         "default_product_type": "all", "lead_statuses": values(rounds.c.lead_status),
@@ -304,23 +328,19 @@ def read_store_options(session: Session, publication_id: str, *, q: str | None =
     base = _where(session, publication_id, {"scope_store_ids": scope_store_ids,
         "organization_store_ids": organization_store_ids}, visible_product_types, current_headquarters_order_ids)
     base.extend([rounds.c.assigned_store_id.is_not(None), rounds.c.assigned_store_id != ""])
-    def query(clauses, row_limit):
-        return [dict(row) for row in session.execute(select(rounds.c.assigned_store_id.label("store_id"),
-            func.max(func.coalesce(func.nullif(rounds.c.assigned_store_name, ""), rounds.c.assigned_store_id)).label("store_name"))
-            .where(*clauses).group_by(rounds.c.assigned_store_id).order_by("store_name", rounds.c.assigned_store_id)
-            .limit(row_limit)).mappings()]
+    def query(clauses, row_limit, term=None):
+        statement = _store_options_query(publication_id, clauses, term).limit(row_limit)
+        return [dict(row) for row in session.execute(statement).mappings()]
     bounded_limit = max(1, min(int(limit), 100))
     result = query([*base, rounds.c.assigned_store_id == selected_store_id], 1) if selected_store_id else []
     clauses = list(base)
-    if q and q.strip():
-        term = f"%{q.strip().lower()}%"
-        clauses.append(or_(func.lower(rounds.c.assigned_store_name).like(term), func.lower(rounds.c.assigned_store_id).like(term)))
+    term = f"%{q.strip().lower()}%" if q and q.strip() else None
     if province and province.strip():
         clauses.append(rounds.c.assigned_province == province.strip())
     if city and city.strip():
         clauses.append(rounds.c.assigned_city == city.strip())
     seen = {row["store_id"] for row in result}
-    for row in query(clauses, bounded_limit):
+    for row in query(clauses, bounded_limit, term):
         if row["store_id"] not in seen:
             result.append(row)
             seen.add(row["store_id"])

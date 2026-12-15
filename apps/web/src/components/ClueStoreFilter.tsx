@@ -68,7 +68,7 @@ export function ClueStoreFilter({ selection, options, loading, scopeKey, resetKe
     } finally { if (version === requestVersion.current) setBusy(false); }
   };
   return <div className="clue-store-filter">
-    <SearchableStoreSelect allowEmpty={false} options={options.map(store => ({ value: store.store_id, label: store.store_name }))}
+    <SearchableStoreSelect serverFiltered allowEmpty={false} options={options.map(store => ({ value: store.store_id, label: store.store_name }))}
       value="" placeholder="搜索门店名称并多选" loading={loading} disabled={busy}
       onOpen={onOpen} onSearch={onSearch} onChange={id => {
         const store = options.find(option => option.store_id === id);

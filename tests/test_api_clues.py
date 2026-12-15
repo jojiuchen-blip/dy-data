@@ -820,6 +820,48 @@ def test_clue_names_follow_store_identity_after_renames(
     assert original.assigned_store_name == "Old Ocean Outlet"
 
 
+def test_clue_names_use_only_the_effective_roster_for_shared_store_names(
+    client: TestClient, db_session: Session
+) -> None:
+    from apps.api.dy_api.models import DimStorePoiMapping
+    from apps.api.dy_api.ranking_schema_v1 import org_history
+
+    _seed_clue_center(db_session)
+    _seed_store_two_clue(db_session)
+    org_history.create(db_session.connection(), checkfirst=True)
+    for number, label in ((1, "Ocean"), (2, "Dynasty")):
+        store_id = f"store-{number}"
+        db_session.get(DimStore, store_id).store_name = "Shared Shop"
+        db_session.add(DimStorePoiMapping(store_id=store_id, poi_id=f"poi-{number}"))
+        for year, name in ((2000, "Former"), (2001, label), (2099, "Future")):
+            db_session.execute(org_history.insert().values(
+                mapping_version=f"org-{year}", store_id=store_id, store_name=name,
+                service_store_code=f"code-{number}", source_hash="test",
+                effective_from=datetime(year, 1, 1, tzinfo=timezone.utc),
+            ))
+    db_session.commit()
+    _login(client)
+    expected = {"store-1": "Ocean (store-1)", "store-2": "Dynasty (store-2)"}
+    path = "/api/v1/clues/filter-options/stores"
+    for keyword, ids in (("Shared Shop", set(expected)), ("Ocean", {"store-1"}),
+                         ("Store Two", {"store-2"}), ("Future", set())):
+        options = client.get(path, params={"q": keyword}).json()["data"]["stores"]
+        assert {s["store_id"]: s["store_name"] for s in options} == {
+            key: expected[key] for key in ids
+        }
+    resolved = client.post(path + "/resolve", json={"raw_input": "poi-1 poi-2"})
+    assert {s["store_id"]: s["store_name"] for s in resolved.json()["data"]["stores"]} == expected
+    for keyword in ("Ocean", "store-1"):
+        path = "/api/v1/clues/assignment-rounds"
+        data = client.get(path, params={"q": keyword}).json()["data"]
+        assert len(data["rows"]) == 2
+        assert data["pagination"]["total"] == 2
+        assert all(row["assigned_store_name"] == expected["store-1"] for row in data["rows"])
+        export = client.get(path + "/export", params={"q": keyword})
+        rows = list(csv.DictReader(io.StringIO(export.content.decode("utf-8-sig"))))
+        assert {row["assignment_round_id"] for row in rows} == {"order-1-1", "order-2-1"}
+
+
 def test_clue_overview_separates_action_and_effective_follow_rates(
     client: TestClient, db_session: Session
 ) -> None:
