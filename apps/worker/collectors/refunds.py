@@ -18,7 +18,9 @@ from apps.api.dy_api.models import (
 from apps.worker.collectors.normalizers import (
     data_items, first, get_path, is_platform_after_sale_payload, source_datetime, text,
 )
+from apps.worker.collectors.ledger_refunds import record_native_ledger_refunds
 from apps.worker.collectors.types import CollectionWindow, PhaseStats
+from apps.worker.receipt_amounts import settlement_ledger_basis_required
 from apps.worker.repositories import payload_fingerprint, upsert_data_quality_issue, upsert_refund_event
 
 
@@ -312,6 +314,10 @@ def _process_refund(session: Session, payload: dict[str, Any], *, source_run_id:
         elif amount_value is not None and raw.refund_amount_cent != amount_value:
             current_amount_conflict = True
     current_amount = raw.refund_amount_cent
+    if (settlement_ledger_basis_required() and _is_platform_after_sale(current_payload)
+            and not current_amount_conflict and not current_amount_invalid
+            and record_native_ledger_refunds(session, raw, source_run_id=raw.source_run_id)):
+        return True
 
     blocked = False
     if not raw.raw_refund_status:

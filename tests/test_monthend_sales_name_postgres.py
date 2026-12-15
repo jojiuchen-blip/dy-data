@@ -65,9 +65,17 @@ def test_real_postgres_name_proof_survives_clue_upgrade_and_blocks_destructive_d
     assert column["nullable"] and isinstance(column["type"], JSONB)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     with factory.begin() as session:
-        _load_dual_fee_fixture(session)
+        _load_dual_fee_fixture(session, with_verify=False)
         _add_scope_rule(session, "2026-10")
-        session.get(RawDouyinVerifyRecord, "verify-coupon-dual").verify_time = _dual_time(10, 5)
+        # Seed the historical shape. The current ORM also selects ledger
+        # evidence that did not exist until the later ledger migration.
+        session.execute(text("""
+            INSERT INTO raw_douyin_verify_records
+                (verify_id, coupon_id, verify_status, verify_time, poi_id, sku_id,
+                 paid_amount_cent, source_run_id, raw_payload)
+            VALUES ('verify-coupon-dual', 'coupon-dual', 'valid', :verified_at,
+                    'poi-verify', 'sku-dual', 10001, 'dual-source', '{}')
+        """), {"verified_at": _dual_time(10, 5)})
         order = session.scalar(select(RawDouyinOrder))
         order.owner_account_id = "opaque-unmatched-account"
         version = seed_month_qualification(session)

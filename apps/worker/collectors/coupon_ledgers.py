@@ -10,7 +10,8 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinVerifyRecord
+from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinRefundRecord, RawDouyinVerifyRecord
+from apps.worker.collectors.ledger_refunds import record_native_ledger_refunds
 from apps.worker.collectors.normalizers import source_datetime
 from apps.worker.receipt_amounts import (
     INTERFACE_COUNT_FIELD,
@@ -19,6 +20,7 @@ from apps.worker.receipt_amounts import (
     SubOrderReceipts,
     load_order_attributions,
     parse_receipt_amount_cent,
+    settlement_ledger_basis_required,
     verified_ledger_basis_cent,
 )
 from src.dy_data.douyin_client import COUPON_LEDGER_BATCH_SIZE, DouyinOpenApiClient
@@ -60,15 +62,25 @@ def _amount_for_entries(
     paid = [_amount(row, "amount", "pay") for row in entries]
     declared = parse_receipt_amount_cent((order.raw_payload or {}).get(INTERFACE_COUNT_FIELD))
     item_receipt = _order_item_receipt(order, coupon, attribution)
-    if (
-        declared == len(entries)
-        and item_receipt is not None
-        and len(set(totals)) == 1
-        and set(paid) == {item_receipt}
-        and all(row.get("amount") == entries[0].get("amount")
-                and row.get("fund_amount") == entries[0].get("fund_amount") for row in entries[1:])
-    ):
-        return totals[0], "repeated_order_lines"
+    if declared == len(entries) and attribution.coupon_count == 1 and item_receipt is not None:
+        # A single certificate may redeem every item together. Equal face
+        # amounts do not make distinct ledger IDs duplicate transactions.
+        receipts = SubOrderReceipts.from_payload(order.raw_payload)
+        balanced = all(
+            goods is not None and commission is not None and goods + commission == amount
+            for row, amount in zip(entries, totals)
+            for goods, commission in [(
+                _amount(row, "fund_amount", "goods"), _amount(row, "fund_amount", "total_commission"),
+            )]
+        )
+        if (
+            balanced and all(str(row.get("status")) == "2" for row in entries)
+            and None not in paid and sorted(paid) == sorted(receipts.unique.values())
+            and verify.paid_amount_cent is not None
+            and verify.paid_amount_cent == coupon.coupon_paid_amount_cent == order.order_paid_amount_cent
+            and verify.paid_amount_cent <= sum(totals) <= _MAX_CENTS
+        ):
+            return sum(totals), "multi_item_redemption"
 
     # In a two-part settlement the provider can allocate funds across two
     # merchant ledgers. Require independent evidence of one coupon and that
@@ -108,7 +120,7 @@ def normalize_ledger_entries(
         if record_time != verify_time:
             continue
         ledger_id = str(record.get("ledger_id") or "")
-        entry = {key: record.get(key) for key in ("amount", "fund_amount")}
+        entry = {key: record.get(key) for key in ("amount", "fund_amount", "status")}
         if not ledger_id or (ledger_id in entries and entries[ledger_id] != entry):
             return None, "conflicting_ledger_identity"
         entries[ledger_id] = entry
@@ -149,6 +161,20 @@ def coupon_ledger_targets(start: datetime, end: datetime, *, now: datetime | Non
     )
 
 
+def _recover_refunds(session: Session, batch: list) -> None:
+    """An after-sale can arrive before its redemption ledger, or on a retry."""
+    session.flush()
+    order_ids = sorted({order.order_id for verify, _, order in batch if verify.settlement_ledger})
+    if not order_ids:
+        return
+    refunds = session.scalars(select(RawDouyinRefundRecord).where(
+        RawDouyinRefundRecord.order_id.in_(order_ids),
+        RawDouyinRefundRecord.normalized_refund_status == 2,
+    ).order_by(RawDouyinRefundRecord.id))
+    for raw in refunds:
+        record_native_ledger_refunds(session, raw, source_run_id=raw.source_run_id)
+
+
 def collect_coupon_ledgers(
     session: Session, client: DouyinOpenApiClient, *, start: datetime, end: datetime,
     now: datetime | None = None, apply: bool = False,
@@ -174,6 +200,8 @@ def collect_coupon_ledgers(
             else:
                 pending.append((verify, coupon, order))
         if not pending:
+            if apply and settlement_ledger_basis_required():
+                _recover_refunds(session, batch)
             continue
         ids = sorted({coupon.coupon_id for _, coupon, _ in pending})
         response = client.query_coupon_ledgers(ids)
@@ -194,4 +222,6 @@ def collect_coupon_ledgers(
                 stats["resolved"] += 1
                 if apply:
                     verify.settlement_ledger = evidence
+        if apply and settlement_ledger_basis_required():
+            _recover_refunds(session, batch)
     return stats

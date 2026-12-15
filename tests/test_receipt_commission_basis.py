@@ -374,7 +374,8 @@ def test_ledger_basis_uses_the_exact_redemption_amount(
     assert management.fee_amount_cent == promotion_cent * 2
 
 
-def test_coupon_ledger_collects_one_proven_basis_for_repeated_order_lines(db_session, monkeypatch):
+@pytest.mark.parametrize("fund_goods,expected", [(63650, 134000), (63649, None)])
+def test_coupon_ledger_counts_distinct_proven_items_in_one_redemption(db_session, monkeypatch, fund_goods, expected):
     from apps.worker.collectors.coupon_ledgers import collect_coupon_ledgers
 
     monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
@@ -397,6 +398,8 @@ def test_coupon_ledger_collects_one_proven_basis_for_repeated_order_lines(db_ses
         "verify_id": "verify-coupon-repeated-ledger",
         "verify_time": _dt(5).timestamp(),
         "amount": {"ledger_total": 67000, "pay": 66600},
+        "fund_amount": {"goods": fund_goods, "total_commission": 3350},
+        "status": 2,
     }
 
     class Client:
@@ -414,15 +417,31 @@ def test_coupon_ledger_collects_one_proven_basis_for_repeated_order_lines(db_ses
         db_session, Client(), start=_dt(4), end=_dt(6), now=_dt(7), apply=True,
     )
     db_session.flush()
-    assert stats["repeated_order_lines"] == 1
     verify = db_session.get(RawDouyinVerifyRecord, "verify-coupon-repeated-ledger")
+    if expected is None:
+        assert stats["ambiguous_ledger_entries"] == 1
+        assert verify.settlement_ledger is None
+        return
+    assert stats["multi_item_redemption"] == 1
     assert verify.settlement_ledger["ledger_ids"] == ["entry-1", "entry-2"]
 
     rebuild_dual_fee_results(db_session, calculation_run_id="ledger-repeat")
 
     result = _fee_result(db_session, "coupon-repeated-ledger", PROMOTION_FEE)
-    assert result.source_amount_cent == 67000
-    assert result.fee_amount_cent == 6700
+    assert result.source_amount_cent == expected
+    assert result.fee_amount_cent == 13400
+
+
+def test_craftsman_role_excludes_both_fees_even_with_a_known_store_account(db_session):
+    _seed_dual_base(db_session)
+    _add_dual_order(
+        db_session, "craftsman-order", paid_cent=16800, coupons=[{"coupon_id": "craftsman-coupon"}],
+        order_payload={"receipt_amount": 16800, "order_sale_info": {"sale_role": "职人"}},
+    )
+    rebuild_dual_fee_results(db_session, calculation_run_id="exclude-craftsman")
+    for direction in (PROMOTION_FEE, MANAGEMENT_FEE):
+        assert _fee_result(db_session, "craftsman-coupon", direction) is None
+    assert _has_issue(db_session, "dual_fee_non_commission_owner", "craftsman-coupon")
 
 
 def test_ledger_evidence_does_not_follow_a_reused_verification_id(db_session, monkeypatch):

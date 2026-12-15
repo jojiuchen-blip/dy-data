@@ -103,7 +103,8 @@ def test_merchant_binding_after_roster_capture(bootstrap_session, approved, day_
         assert not proof
 
 
-def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None, another_unmatched=False):
+def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None, another_unmatched=False,
+                               historical=True):
     monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
     records = [binding()]
     if conflict == "certified":
@@ -127,7 +128,12 @@ def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None,
             _craftsman_binding(session, uid="competing-uid")
         if conflict == "handle-without-poi":
             _craftsman_binding(session, uid="competing-uid", poi=None)
-    initial = _close(factory)
+    # Older runs sent craftsman sales for manual review. Reproduce just that
+    # historical input, then exercise all real approval and drift checks.
+    with monkeypatch.context() as seed:
+        if historical:
+            seed.setattr(settlement, "_excluded_craftsman_role", lambda order: False)
+        initial = _close(factory)
     manifest = {
         "business_month": MONTH, "source_job_id": initial, "approval_reference": "reviewed account eligibility",
         "owner_account_sha256": sha256(b"craftsman-uid").hexdigest(),
@@ -135,6 +141,21 @@ def _review_merchant_craftsman(bootstrap_session, monkeypatch, *, conflict=None,
         "coupons": [{"coupon_id": "middle", "order_id": "order-middle"}],
     }
     return factory, initial, manifest
+
+
+def test_craftsman_is_excluded_before_owner_qualification_without_blocking_month(bootstrap_session, monkeypatch):
+    factory, initial, _ = _review_merchant_craftsman(
+        bootstrap_session, monkeypatch, conflict="certified", historical=False,
+    )
+    with factory() as session:
+        assert session.get(SettlementMonthClose, MONTH).unscoped_issue_count == 0
+        issues = list(session.scalars(select(DataQualityIssue).where(
+            DataQualityIssue.source_run_id == initial, DataQualityIssue.coupon_id == "middle",
+            DataQualityIssue.issue_type == "dual_fee_non_commission_owner",
+        )))
+        assert {r.raw_context_json["fee_direction"] for r in issues} == {1, 2}
+        assert all(r.raw_context_json["reason_code"] == "noncommission_craftsman_role" for r in issues)
+        assert session.scalar(select(SettlementFeeResult.id).where(SettlementFeeResult.coupon_id == "middle")) is None
 
 
 @pytest.mark.parametrize("conflict", [None, "certified", "uid", "handle", "handle-without-poi"])

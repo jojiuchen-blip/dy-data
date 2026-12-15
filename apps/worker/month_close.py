@@ -477,7 +477,8 @@ def _calculation_inputs_digest(
         # the source records and the frozen billing contract are identical.
         digest.update(b"\0unbooked_cancellation_rule_v2")
         digest.update(json.dumps(
-            {"commission_sale_channels": sorted(COMMISSION_SALE_CHANNELS)}, separators=(",", ":"),
+            {"commission_sale_channels": sorted(COMMISSION_SALE_CHANNELS),
+             "excluded_sale_role": "职人"}, separators=(",", ":"),
         ).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
@@ -512,7 +513,7 @@ def _calculation_inputs_digest(
             rows.close()
 
     feed(RawDouyinOrder, order_scope_condition,
-         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_raw"),
+         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_raw", "sale_role"),
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
@@ -521,7 +522,7 @@ def _calculation_inputs_digest(
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
     verify_digest_fields = (func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",)
     if settlement_ledger_basis_required():
-        digest.update(b"\0coupon_verified_ledger_total_v1")
+        digest.update(b"\0coupon_verified_ledger_total_v2")
         verify_digest_fields += (RawDouyinVerifyRecord.settlement_ledger,)
     feed(RawDouyinVerifyRecord, verify_scope_condition,
          ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"),
@@ -535,6 +536,7 @@ def _calculation_inputs_digest(
         feed(RawDouyinOrder, pairing_scope, ("order_id", "owner_account_id", "owner_douyin_uid"), pairing_fields)
     feed(DouyinRefundEvent, in_ids(DouyinRefundEvent.order_id, orders),
          ("refund_event_id", "order_id", "coupon_id", "refund_type", "refund_status", "refund_amount_cent", "occurred_at"),
+         (("ledger_refund_evidence", "verify_id"), ("ledger_refund_evidence", "verify_time")),
          extra=(func.coalesce(DouyinRefundEvent.successful_observed_at, DouyinRefundEvent.created_at),))
     sku_scope = in_ids(DimSkuProductRule.sku_id, skus)
     feed(DimSkuProductRule, sku_scope,

@@ -73,6 +73,7 @@ from apps.api.dy_api.models import (
 )
 from apps.api.dy_api.rule_utils import normalize_owner_account_name
 from apps.api.dy_api.settlement_scope import resolve_settlement_scope_rule
+from apps.worker.collectors.ledger_refunds import ledger_refund_matches_verify
 from apps.worker.collectors.orders import COMMISSION_SALE_CHANNELS, normalize_sale_channel, order_sale_channel_source
 from apps.worker.projection_lineage import resolve_projection_partitions
 from apps.worker.historical_sale_attribution import (
@@ -3415,6 +3416,12 @@ def rebuild_dual_fee_results(
     )
 
 
+def _excluded_craftsman_role(order: RawDouyinOrder) -> bool:
+    from apps.worker.sale_identity import uses_reviewed_craftsman_identity
+
+    return uses_reviewed_craftsman_identity(order) or (order.sale_role or "").strip() == "职人"
+
+
 def _materialize_dual_fee_direction(
     session: Session,
     *,
@@ -3507,6 +3514,14 @@ def _materialize_dual_fee_direction(
                 "reason_code": "payment_before_start",
                 "sale_business_date": sale_business_date.isoformat(),
             },
+        )
+        return True
+    if _excluded_craftsman_role(order):
+        reject_or_block(
+            session, calculation_run_id, coupon, order, "dual_fee_non_commission_owner",
+            "原订单带货角色为职人，两项费用均不参与分账。",
+            directions=(direction,), severity="info",
+            context={"direction": direction_name, "reason_code": "noncommission_craftsman_role"},
         )
         return True
     raw_channel = order_sale_channel_source(order.raw_payload or {}) or _first_text(
@@ -3886,7 +3901,10 @@ def _materialize_dual_fee_direction(
         )
         return False
     if current is None and accounting_month is not None:
-        refund_events = _resolved_refund_events(session, coupon=coupon)
+        refund_events = [
+            event for event in _resolved_refund_events(session, coupon=coupon)
+            if ledger_refund_matches_verify(event, verify.verify_id, verify.verify_time)
+        ]
         verified_total = _verified_refund_total(refund_events, source_amount)
         full_refund_flag = _dual_order_status(order) == "refunded" or _normalized(
             coupon.coupon_status_normalized or coupon.coupon_status
@@ -3908,6 +3926,8 @@ def _materialize_dual_fee_direction(
     elif current is None:
         event_refunded_amount = 0
         for refund_event in _resolved_refund_events(session, coupon=coupon):
+            if not ledger_refund_matches_verify(refund_event, verify.verify_id, verify.verify_time):
+                continue
             if refund_event.refund_type == 2:
                 event_refunded_amount = source_amount
                 break
@@ -4178,6 +4198,8 @@ def _materialize_refund_adjustments(
         applied_base_adjustment = 0
         applied_fee_adjustment = 0
         for event in events:
+            if not ledger_refund_matches_verify(event, original.qualifying_verify_id, original.qualifying_verify_time):
+                continue
             if cancellation is not None and cancellation.cancel_time is not None and (
                 _as_utc(event.occurred_at) > _as_utc(cancellation.cancel_time)
             ):

@@ -68,6 +68,9 @@ def verified_ledger_basis_cent(
     if verify is None or verify.coupon_id != coupon_id:
         return None
     evidence = verify.settlement_ledger
+    if isinstance(evidence, dict) and evidence.get("aggregation") == "repeated_order_lines":
+        # Reacquire legacy evidence: earlier previews collapsed equal amounts.
+        return None
     if not isinstance(evidence, dict) or (
         evidence.get("certificate_id"), evidence.get("order_id"), evidence.get("verify_id")
     ) != (coupon_id, order_id, verify.verify_id):
