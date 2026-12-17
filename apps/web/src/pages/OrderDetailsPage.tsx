@@ -182,6 +182,10 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
       render: (row) => <span className="identifier-stack"><strong>{row.orderId}</strong><small>{row.couponId}</small><small>{statusLabel(row.orderStatus)} / {statusLabel(row.couponStatus)}</small></span>,
     },
     {
+      key: "seller", title: "带货账号 / 抖音号", minWidth: 210, nowrap: true,
+      render: (row) => <span className="identifier-stack"><strong>{row.sellerNickname || "—"}</strong><small>{row.sellerDouyinId || "—"}</small></span>,
+    },
+    {
       key: "product",
       title: "商品 / 渠道",
       align: "left",
@@ -235,7 +239,7 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
         <SelectField label="销售月份" value={saleMonth} onChange={(value) => { setSaleMonth(value); setPage(1); }} options={[{ value: "", label: "全部" }, ...(meta?.saleMonths ?? []).map((value) => ({ value, label: value }))]} />
         <SelectField label="核销月份" value={verifyMonth} onChange={(value) => { setVerifyMonth(value); setPage(1); }} options={[{ value: "", label: "全部" }, ...(meta?.verifyMonths ?? []).map((value) => ({ value, label: value }))]} />
         <SelectField label="数据状态" value={dataStatus} onChange={(value) => { setDataStatus(value); setPage(1); }} options={[{ value: "", label: "全部" }, { value: "VALID", label: "有效" }, { value: "ADJUSTED", label: "有调整" }, { value: "BLOCKED", label: "数据阻断" }, { value: "LOCKED", label: "已锁账" }]} />
-        <FilterField label="搜索"><FieldInput value={queryText} placeholder="订单、券码、SKU 或商品" onChange={(event) => { setQueryText(event.target.value); setPage(1); }} /></FilterField>
+        <FilterField label="搜索"><FieldInput value={queryText} placeholder="订单、券码、带货昵称、抖音号或商品" onChange={(event) => { setQueryText(event.target.value); setPage(1); }} /></FilterField>
       </FilterBar>
       <section className="content-section content-section--data-workspace">
         <div className="section-title"><div><h2>明细记录</h2><p>{details ? `${details.total} 条 · ${details.context.feeRates.length} 种费率 · ${details.context.ruleVersions.length} 个版本` : hasSourceContext ? "正在读取来源上下文" : "正在读取当前授权范围"}</p></div><div className="section-title-actions"><Button type="button" icon="fileDownload" size="sm" loading={exporting} disabled={exporting || !details?.total} onClick={handleExportOrders}>{exporting ? "导出中" : "导出"}</Button></div></div>

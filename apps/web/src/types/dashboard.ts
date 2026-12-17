@@ -804,6 +804,8 @@ export interface OrderFeeAdjustment {
 }
 
 export interface OrderFeeDetailRow {
+  sellerNickname?: string | null;
+  sellerDouyinId?: string | null;
   feeResultId: string;
   statementEntryId?: string | null;
   orderId: string;
@@ -2407,6 +2409,8 @@ export interface FinanceOrderDetailRow {
   feeDirection: FeeDirection;
   orderId: string;
   couponId: string | null;
+  sellerNickname?: string | null;
+  sellerDouyinId?: string | null;
   orderStatus: string | null;
   couponStatus: string | null;
   productName: string | null;

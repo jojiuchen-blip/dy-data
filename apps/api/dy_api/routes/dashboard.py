@@ -290,6 +290,8 @@ FINANCE_ORDER_DETAIL_DEFINITIONS.update(
         "feeDirection": {"source": "settlement_statement_entry.fee_direction", "description": "费用方向：推广服务费或管理服务费。"},
         "orderId": {"source": "settlement_statement_entry.order_id", "description": "冻结分录关联的订单标识。"},
         "couponId": {"source": "settlement_statement_entry.coupon_id", "description": "冻结分录关联的券标识。"},
+        "sellerNickname": {"source": "settlement_fee_result.sale_account_match_json.account_name", "description": "原费用匹配时的带货昵称。"},
+        "sellerDouyinId": {"source": "settlement_fee_result.sale_account_match_json.douyin_id", "description": "由账期名册核实的抖音号。"},
         "orderStatus": {"source": "settlement_statement_entry.order_status_snapshot", "description": "锁账时冻结的订单状态。"},
         "couponStatus": {"source": "settlement_statement_entry.coupon_status_snapshot", "description": "锁账时冻结的券状态。"},
         "productName": {"source": "settlement_statement_entry.product_name_snapshot", "description": "锁账时冻结的商品名称。"},
@@ -11955,6 +11957,13 @@ def _finance_order_details_query(filters: dict):
         SettlementFeeResult.fee_result_id == SettlementStatementEntry.original_fee_result_id
     ).correlate(SettlementStatementEntry).scalar_subquery())
     sale_channel_expr = SettlementStatementEntry.sale_channel_snapshot
+    def frozen_seller(field):
+        return select(SettlementFeeResult.sale_account_match_json[field].as_string()).where(
+            SettlementFeeResult.fee_result_id == SettlementStatementEntry.original_fee_result_id,
+        ).correlate(SettlementStatementEntry).scalar_subquery()
+
+    seller_name = frozen_seller("account_name")
+    seller_handle = frozen_seller("douyin_id")
     verify_time_expr = SettlementStatementEntry.verify_time_snapshot
     active_invoice = PromotionInvoice if direction == "PROMOTION" else InvoiceRecord
     conditions = [
@@ -11987,6 +11996,8 @@ def _finance_order_details_query(filters: dict):
                 func.lower(func.coalesce(SettlementStatement.sap_code_snapshot, "")).contains(query_text),
                 func.lower(func.coalesce(SettlementStatementEntry.order_id, "")).contains(query_text),
                 func.lower(func.coalesce(SettlementStatementEntry.coupon_id, "")).contains(query_text),
+                func.lower(func.coalesce(seller_name, "")).contains(query_text),
+                func.lower(func.coalesce(seller_handle, "")).contains(query_text),
                 func.lower(func.coalesce(SettlementStatementEntry.product_name_snapshot, "")).contains(query_text),
                 func.lower(func.coalesce(SettlementStatementEntry.sku_id_snapshot, "")).contains(query_text),
                 func.lower(func.coalesce(SettlementStatementEntry.sku_name_snapshot, "")).contains(query_text),
@@ -12039,6 +12050,8 @@ def _finance_order_details_query(filters: dict):
             SettlementStatementEntry.source_type.label("source_type"),
             SettlementStatementEntry.order_id.label("order_id"),
             SettlementStatementEntry.coupon_id.label("coupon_id"),
+            seller_name.label("seller_nickname"),
+            seller_handle.label("seller_douyin_id"),
             SettlementStatementEntry.order_status_snapshot.label("order_status"),
             SettlementStatementEntry.coupon_status_snapshot.label("coupon_status"),
             SettlementStatementEntry.product_name_snapshot.label("product_name"),
@@ -12117,6 +12130,8 @@ def _finance_order_detail_item(row, direction: str) -> dict:
         "fee_direction": direction,
         "order_id": values["order_id"],
         "coupon_id": values["coupon_id"],
+        "seller_nickname": values["seller_nickname"],
+        "seller_douyin_id": values["seller_douyin_id"],
         "order_status": values["order_status"],
         "coupon_status": values["coupon_status"],
         "product_name": values["product_name"],

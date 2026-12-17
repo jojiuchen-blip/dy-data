@@ -767,6 +767,15 @@ def _sparse_authority_source(
         blocked_stores = sorted(monthly_scope.blocked_store_ids)
         result_rows = result_rows.where(result_store.not_in(blocked_stores))
         adjustment_rows = adjustment_rows.where(adjustment_store.not_in(blocked_stores))
+    if monthly_scope is not None and monthly_scope.laike_review is not None:
+        # Whitelist matched, paired primary fees. Reversals of prior months retain
+        # their original evidence and are never removed by this month's export.
+        approved = sorted(monthly_scope.laike_review.eligible)
+        result_rows = result_rows.where(SettlementFeeResult.coupon_id.in_(approved))
+        adjustment_rows = adjustment_rows.where(or_(
+            SettlementFeeResult.original_business_month != monthly_scope.month,
+            SettlementFeeAdjustment.coupon_id.in_(approved),
+        ))
     if monthly_scope is not None and monthly_scope.verified_amounts_approval_id:
         from apps.worker.monthly_close_scope import verified_amount_fee_condition
 
@@ -3324,6 +3333,9 @@ def rebuild_dual_fee_results(
                 )
                 continue
             monthly_verify = verify
+            review = session.info.get("laike_month_review")
+            if review is not None and not review.register(coupon, order, verify):
+                continue
         order_status = _dual_order_status(order)
         if order_status == "closed":
             manual_directions = []
@@ -3692,11 +3704,16 @@ def _materialize_dual_fee_direction(
                                    if current is not None and current.original_business_month == verify_month else None),
             )
             qualification_version_id = qualification.version_id
+            review = session.info.get("laike_month_review") if accounting_month and not quote_only else None
             frozen_sale = qualified_sale_match(
-                session, version=qualification, order=order,
+                session, version=qualification,
+                order=review.order_for_identity(coupon, order) if review else order,
                 pinned_context=(current.sale_account_match_json if current is not None else None),
             )
             sale_account_match_json = frozen_sale.as_context()
+            if review:
+                review.check_identity(session, qualification, coupon, order, frozen_sale)
+                sale_account_match_json["laike"] = review.evidence(coupon.coupon_id)
         except AccountQualificationError as exc:
             reason_code = str(exc)
             seller_outside_roster = reason_code == SELLER_ABSENT_FROM_FROZEN_MONTH and exc.verified_seller is not None
@@ -3888,6 +3905,9 @@ def _materialize_dual_fee_direction(
         return False
 
     source_amount = _direction_source_amount(session, order, coupon, verify)
+    if accounting_month and not quote_only and (review := session.info.get("laike_month_review")):
+        receipt = review.matched[coupon.coupon_id].receipt
+        source_amount = receipt if receipt == source_amount else None
     if source_amount is None:
         reject_or_block(
             session,

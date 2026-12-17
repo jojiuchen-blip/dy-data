@@ -118,6 +118,9 @@ services:
       BROWSER_CDP_URL: ${BROWSER_CDP_URL:-http://browser:9222}
       BROWSER_EXPORT_DOWNLOAD_DIR: ${BROWSER_EXPORT_DOWNLOAD_DIR:-/home/browser/Downloads/job-runs}
       BROWSER_EXPORT_ARTIFACT_DIR: ${BROWSER_EXPORT_ARTIFACT_DIR:-/data/browser-exports}
+      LAIKE_CLOSE_FROM: ${LAIKE_CLOSE_FROM:-}
+      LAIKE_CLOSE_GROUP_ID: ${LAIKE_CLOSE_GROUP_ID:-}
+      LAIKE_CLOSE_MERCHANT_ID: ${LAIKE_CLOSE_MERCHANT_ID:-}
       BROWSER_EXPORT_COMMAND: ${BROWSER_EXPORT_COMMAND:-python -m apps.worker.browser_exports.backend_aweme}
       BROWSER_EXPORT_ACTIVE_FILE: /run/browser/browser-export.active
       BACKEND_AWEME_EXPORT_URL: ${BACKEND_AWEME_EXPORT_URL:-https://life.douyin.com/}

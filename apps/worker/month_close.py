@@ -100,6 +100,7 @@ READY = "ready"
 QUALIFICATION_NOT_READY = "account_qualification_not_ready"
 STORE_EVIDENCE_NOT_READY = "store_evidence_not_ready"
 COUPON_LEDGER_NOT_READY = "coupon_ledger_not_ready"
+LAIKE_NOT_READY = "laike_export_not_ready"
 CALCULATION_READY = "calculation_ready"
 CALCULATION_INPUT_PROTOCOL = "month-close-calculation-v1"
 MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
@@ -109,7 +110,7 @@ MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
 READINESS_ISSUE_TYPE = "month_close_source_not_ready"
 _NOT_READY_STATES = (
     WATERMARK_INCOMPLETE, NO_CURRENT_RESULTS, LOCKED, QUALIFICATION_NOT_READY,
-    STORE_EVIDENCE_NOT_READY, COUPON_LEDGER_NOT_READY,
+    STORE_EVIDENCE_NOT_READY, COUPON_LEDGER_NOT_READY, LAIKE_NOT_READY,
 )
 
 _logger = logging.getLogger("apps.worker.month_close")
@@ -635,6 +636,14 @@ def _calculation_inputs_digest(
         feed(InvoiceRecord, InvoiceRecord.invoice_id.in_(
              select(ManagementCarryforwardApplication.invoice_id).where(carried)),
              ("invoice_id", "invoice_status", "invoice_amount_cent", "is_current", "is_tombstone"))
+    if monthly:
+        from apps.worker.laike_close.batch import enabled, proof
+
+        if enabled(business_month):
+            receipt = proof(business_month)
+            if receipt is None:
+                raise ValueError("missing Laike source during close")
+            digest.update(b"laike-monthly-v1:" + receipt[1].encode())
     return digest.hexdigest()
 
 
@@ -712,8 +721,11 @@ def ensure_month_close_job(
     if factory is None or not MONTH_CLOSE_ENABLED:
         return None
     from src.dy_data.settlement_schedule import monthly_settlement_enabled
+    from apps.worker.laike_close.batch import enabled as laike_enabled
 
     certified = monthly_settlement_enabled()
+    if not certified and laike_enabled(previous_business_month(now)):
+        raise ValueError("Laike close cannot fall back to legacy settlement")
     if bounded:
         return _discover_month_close(factory, now=now, certified=certified)
     if certified:
@@ -928,6 +940,11 @@ def _certified_month_inputs(
     prior = session.get(SettlementMonthClose, month)
     if prior is not None and prior.is_complete:
         return prior
+    from apps.worker.laike_close.batch import enabled, proof
+
+    if enabled(month) and (not settlement_ledger_basis_required() or not proof(month)):
+        _sync_readiness_issue(session, month, LAIKE_NOT_READY)
+        return None
     revisions = published_days_revisions(session, month)
     if revisions is None:
         _sync_readiness_issue(session, month, WATERMARK_INCOMPLETE)

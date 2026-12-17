@@ -123,6 +123,8 @@ function FinanceOrderDetail({ row }: { row: FinanceOrderDetailRow }) {
     ["费用方向", displayFeeDirection(row.feeDirection)],
     ["订单 ID", row.orderId],
     ["券 ID", row.couponId],
+    ["带货昵称", row.sellerNickname],
+    ["抖音号", row.sellerDouyinId],
     ["订单状态", displayFinanceOrderStatus(row.orderStatus)],
     ["券状态", displayFinanceOrderStatus(row.couponStatus)],
     ["商品名称", row.productName],
@@ -202,6 +204,8 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
     { key: "sap", title: "有效 SAP", minWidth: 130, render: (row) => row.effectiveSapCode ?? "—" },
     { key: "order", title: "订单", minWidth: 190, render: (row) => row.orderId },
     { key: "coupon", title: "券", minWidth: 180, render: (row) => row.couponId ?? "—" },
+    { key: "seller", title: "带货账号 / 抖音号", minWidth: 210, nowrap: true,
+      render: (row) => <span className="identifier-stack"><strong>{row.sellerNickname || "—"}</strong><small>{row.sellerDouyinId || "—"}</small></span> },
     { key: "status", title: "状态", minWidth: 180, render: (row) => `${displayFinanceOrderStatus(row.orderStatus)} / ${displayFinanceOrderStatus(row.couponStatus)}` },
     { key: "product", title: "商品", minWidth: 190, render: (row) => row.productName ?? "—" },
     { key: "sku", title: "SKU ID", minWidth: 150, render: (row) => row.skuId ?? "—" },
@@ -286,7 +290,7 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
 
       <form className="finance-order-filters" aria-label="订单明细筛选条件" onSubmit={submitFilters}>
         <div className="finance-order-filters__row finance-order-filters__row--primary">
-          <TextField fieldClassName="finance-order-filter--search" label="搜索" onChange={(event) => setField("q", event.target.value)} placeholder="搜索门店、SAP、发票号码、订单 ID 或 SKU ID" type="search" value={draft.q} />
+          <TextField fieldClassName="finance-order-filter--search" label="搜索" onChange={(event) => setField("q", event.target.value)} placeholder="门店、SAP、发票、订单、券、SKU 或带货账号" type="search" value={draft.q} />
           <TextField label="筛选账期" onChange={(event) => setField("month", event.target.value)} type="month" value={draft.month} />
           <SelectField label="销售渠道" onChange={(value) => setField("saleChannel", value)} options={[{ value: "", label: "全部渠道" }, { value: "LIVE", label: "直播" }, { value: "SHORT_VIDEO", label: "短视频" }]} value={draft.saleChannel} />
           <SelectField label="发票审核状态" onChange={(value) => setField("invoiceStatus", value)} options={invoiceStatusOptions} value={draft.invoiceStatus} />

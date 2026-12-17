@@ -3439,6 +3439,8 @@ class DashboardDataStore:
             params["q"] = f"%{keyword.lower()}%"
             clauses.append(
                 "(LOWER(r.order_id) LIKE :q OR LOWER(r.coupon_id) LIKE :q "
+                "OR LOWER(r.sale_account_match_json ->> 'account_name') LIKE :q "
+                "OR LOWER(r.sale_account_match_json ->> 'douyin_id') LIKE :q "
                 "OR LOWER(r.sku_id) LIKE :q OR LOWER(COALESCE(o.product_name, '')) LIKE :q)"
             )
         select_mode = filters.get("_select_mode")
@@ -3473,6 +3475,8 @@ class DashboardDataStore:
             f"""
             SELECT {entry_fields},
                    r.fee_result_id, r.order_id, r.coupon_id,
+                   r.sale_account_match_json ->> 'account_name' AS seller_nickname,
+                   r.sale_account_match_json ->> 'douyin_id' AS seller_douyin_id,
                    o.order_status_normalized AS order_status,
                    cp.coupon_status_normalized AS coupon_status,
                    r.fee_direction, r.original_business_month,
@@ -3580,6 +3584,8 @@ class DashboardDataStore:
         if keyword := _to_str(filters.get("q")).strip():
             params["q"] = f"%{keyword.lower()}%"
             clauses.append(f"(LOWER(entry.order_id) LIKE :q OR LOWER(entry.coupon_id) LIKE :q "
+                           "OR LOWER(r.sale_account_match_json ->> 'account_name') LIKE :q "
+                           "OR LOWER(r.sale_account_match_json ->> 'douyin_id') LIKE :q "
                            f"OR LOWER({sku}) LIKE :q OR LOWER(COALESCE(entry.product_name_snapshot, '')) LIKE :q)")
         if data_status := filters.get("data_status"):
             clauses.append({
@@ -3612,6 +3618,8 @@ class DashboardDataStore:
                    entry.statement_posting_month AS certified_posting_month,
                    s.statement_status AS certified_statement_status,
                    r.fee_result_id, entry.order_id, entry.coupon_id,
+                   r.sale_account_match_json ->> 'account_name' AS seller_nickname,
+                   r.sale_account_match_json ->> 'douyin_id' AS seller_douyin_id,
                    entry.order_status_snapshot AS order_status,
                    entry.coupon_status_snapshot AS coupon_status,
                    entry.fee_direction, entry.original_business_month, r.rule_match_date,
@@ -3810,6 +3818,8 @@ class DashboardDataStore:
             "statement_entry_id": row.get("statement_entry_id"),
             "order_id": _to_str(row.get("order_id")),
             "coupon_id": _to_str(row.get("coupon_id")),
+            "seller_nickname": row.get("seller_nickname"),
+            "seller_douyin_id": row.get("seller_douyin_id"),
             "order_status": row.get("order_status"),
             "coupon_status": row.get("coupon_status"),
             "fee_direction": FEE_DIRECTION_FROM_DB.get(

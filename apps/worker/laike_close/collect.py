@@ -1,0 +1,208 @@
+"""Scheduled Laike exports in the worker's existing, authorised browser session."""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlsplit
+
+from sqlalchemy import select
+
+from apps.api.dy_api.models import AccountQualificationObservation, SettlementMonthClose
+from apps.worker.browser_exports.active_marker import browser_export_active
+from apps.worker.browser_exports.backend_aweme import resolve_playwright_cdp_url
+from apps.worker.month_close import previous_business_month
+from apps.worker.receipt_amounts import settlement_ledger_basis_required
+from src.dy_data.settlement_schedule import monthly_settlement_enabled
+
+from .batch import FILES, bounds, enabled, folder, proof, record, seal
+from .source import SH
+
+LOG = logging.getLogger(__name__)
+ORDER_PAGE = "https://life.douyin.com/p/liteapp/fulfillment-admin/order-list?admin_industry=45"
+HISTORY = "https://life.douyin.com/p/fulfillsettle/export_records/10031001"
+KINDS = (("核销明细", "团购券码核销后的明细", "核销时间", "核销明细-核销时间"),
+         ("成交明细", "原售卖明细，支付成功后的订单", "下单时间", "订单-成交明细-下单时间"))
+
+
+def _assert_group(page, group):
+    parsed = urlsplit(page.url)
+    if (parsed.scheme != "https" or parsed.hostname != "life.douyin.com"
+            or parse_qs(parsed.query).get("groupid") != [group]):
+        raise RuntimeError("Laike login or selected account unavailable")
+
+
+def _range(page, start, last, *, confirm=True):
+    """The time picker opens on today, the date picker on the current range's start."""
+    panel = page.locator(".byted-date-position-start:visible")
+    heading = panel.locator(".byted-date-nav-center")
+    month_pattern = re.compile(r"^\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*$")
+    current = month_pattern.fullmatch(heading.inner_text())
+    if not current:
+        raise ValueError("unrecognized Laike calendar title")
+    steps = (int(current[1]) - start.year) * 12 + int(current[2]) - start.month
+    if not 0 <= steps <= 12:
+        raise ValueError("unexpected Laike calendar range")
+    for step in range(steps, 0, -1):
+        panel.locator(".byted-icon-left").click()
+        year, month = divmod(start.year * 12 + start.month - 1 + step - 1, 12)
+        heading.filter(has_text=re.compile(rf"^\s*{year}\s*年\s*0?{month + 1}\s*月\s*$")).wait_for(timeout=5000)
+    cells = panel.locator(".byted-date-item:not(.byted-date-grid-prev):not(.byted-date-grid-next)")
+    for day in (1, last.day):
+        cells.filter(has_text=re.compile(f"^{day}$")).click()
+    if confirm:
+        page.get_by_role("button", name="确定", exact=True).click()
+
+
+def _query_count(page, label, start, last):
+    page.get_by_text(label, exact=True).click()
+    if label == "核销明细":
+        page.get_by_role("button", name=re.compile(r"^\d{4}-\d{2}-\d{2} 00:00$")).click()
+        _range(page, start, last)
+        for day in (start, last):
+            page.get_by_role("button", name=day.strftime("%Y-%m-%d %H:%M"), exact=True).wait_for()
+        if page.get_by_role("textbox", name="核销门店", exact=True).input_value() != "全部门店":
+            raise ValueError("not all verification stores selected")
+    else:
+        date_field = page.get_by_placeholder("开始日期 ~ 结束日期", exact=True)
+        date_field.click()
+        _range(page, start, last, confirm=False)
+        if not all(day.strftime("%Y/%m/%d") in date_field.input_value() for day in (start, last)):
+            raise ValueError("monthly date selection not confirmed")
+    page.get_by_role("button", name="查询", exact=True).click()
+    text = page.get_by_text(re.compile(r"^(?:订单)?数量[：:]\s*[\d,]+$"))
+    text.wait_for()
+    # Compare the selected range's independent UI total to the downloaded file.
+    return int(re.sub(r"\D", "", text.inner_text()))
+
+
+def _download(page, group, title, destination, since):
+    page.goto(HISTORY + "?groupid=" + group, wait_until="domcontentloaded")
+    for _ in range(24):
+        _assert_group(page, group)
+        row = page.get_by_text(title, exact=True).locator(
+            "xpath=ancestor::*[.//*[normalize-space(.)='下载']][1]").first
+        if row.is_visible():
+            displayed = row.inner_text()
+            stamps = re.findall(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", displayed)
+            if ("生成成功" in displayed and len(stamps) == 1
+                    and datetime.fromisoformat(stamps[0]).replace(tzinfo=SH) >= since.replace(microsecond=0)):
+                with page.expect_download(timeout=90000) as download:
+                    row.get_by_text("下载", exact=True).click()
+                download.value.save_as(str(destination))
+                return
+        page.wait_for_timeout(5000)
+        page.reload(wait_until="domcontentloaded")
+    raise RuntimeError("no fresh, successful Laike export task")
+
+
+def export_month(month, directory, *, now):
+    from playwright.sync_api import sync_playwright
+
+    group = os.environ["LAIKE_CLOSE_GROUP_ID"]
+    merchant = os.environ["LAIKE_CLOSE_MERCHANT_ID"]
+    if not (group.isdecimal() and merchant.isdecimal()):
+        raise ValueError("missing configured Laike account")
+    start, end = bounds(month)
+    last = end - timedelta(seconds=1)
+    counts = []
+    with browser_export_active(), sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]))
+        if len(browser.contexts) != 1:
+            raise RuntimeError("authorised browser context not unique")
+        page = browser.contexts[0].new_page()
+        page.set_default_timeout(30000)
+        try:
+            for (label, description, field, prefix), file in zip(KINDS, FILES, strict=True):
+                page.goto(ORDER_PAGE + "&groupid=" + group, wait_until="domcontentloaded")
+                button = page.get_by_role("button", name="导出工具", exact=True)
+                button.wait_for()
+                _assert_group(page, group)
+                _query_count(page, label, start, last)
+                button.click()
+                page.get_by_text(description, exact=True).click()
+                page.get_by_text(field, exact=True).last.wait_for()
+                page.get_by_role("button", name=re.compile(r"^\d{4}/\d{2}/\d{2} 00:00:00$")).click()
+                _range(page, start, last)
+                for boundary in (start, last):
+                    page.get_by_role("button", name=boundary.strftime("%Y/%m/%d %H:%M:%S"), exact=True).wait_for()
+                _assert_group(page, group)
+                requested = datetime.now(SH)
+                page.get_by_role("button", name="确认", exact=True).click()
+                title = f"{prefix}-{start:%Y-%m-%d}_{last:%Y-%m-%d}"
+                # The list can still be displaying the previous query total
+                # immediately after clicking '查询'. Re-read after export.
+                history = browser.contexts[0].new_page()
+                try:
+                    _download(history, group, title, directory / file, requested)
+                finally:
+                    history.close()
+                count = page.get_by_text(re.compile(r"^(?:订单)?数量[：:]\s*[\d,]+$"))
+                counts.append(int(re.sub(r"\D", "", count.inner_text())))
+        finally:
+            page.close()
+    return record(directory, month, exported=now, merchant=merchant,
+                  expected_rows=counts[0], orders_count=counts[1])
+
+
+def due(now):
+    local = now.astimezone(SH)
+    current = local.strftime("%Y-%m")
+    if enabled(current) and local >= bounds(current)[1] - timedelta(hours=2):
+        return "roster", current
+    previous = previous_business_month(now)
+    return ("export", previous) if enabled(previous) else None
+
+
+def tick(factory, now):
+    action = due(now)
+    if not action:
+        return
+    kind, month = action
+    if not monthly_settlement_enabled() or not settlement_ledger_basis_required():
+        raise RuntimeError("Laike close requires monthly mode with verified ledgers")
+    if kind == "roster":
+        from apps.worker.scheduler import run_browser_export_once
+        with factory() as session:
+            found = session.scalar(select(AccountQualificationObservation.observation_id).where(
+                AccountQualificationObservation.complete.is_(True),
+                AccountQualificationObservation.started_at >= bounds(month)[1] - timedelta(minutes=30),
+                AccountQualificationObservation.ended_at < bounds(month)[1],
+            ).limit(1))
+        if not found:
+            run_browser_export_once(factory)
+        return
+    with factory() as session:
+        close = session.get(SettlementMonthClose, month)
+        if close and close.is_complete:
+            return
+    root = folder(month)
+    if proof(month) is not None:
+        return
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as private:
+        receipt = export_month(month, Path(private), now=now)
+        seal(Path(private), receipt)
+    LOG.info("laike_export_complete month=%s rows=%s orders=%s", month, receipt["rows"], receipt["orders"])
+
+
+def collection_loop(factory, stop):
+    from apps.ops_agent.resources import ResourceAction
+    from apps.worker.resource_monitor import current_resource_decision
+
+    previous_slot = None
+    while not stop.is_set():
+        now = datetime.now(SH)
+        try:
+            action = due(now)
+            slot = (action, now.date(), now.hour, now.minute // 30 if action and action[0] == "roster" else 0)
+            if action and slot != previous_slot and current_resource_decision().action is ResourceAction.ALLOW:
+                previous_slot = slot
+                tick(factory, now)
+        except Exception as exc:
+            LOG.warning("laike_close_capture_not_ready error_type=%s", type(exc).__name__)
+        stop.wait(max(1, 60 - time.time() % 60))
