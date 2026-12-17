@@ -4,11 +4,13 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
+from zipfile import is_zipfile
 
 from sqlalchemy import select
 
@@ -80,22 +82,75 @@ def _query_count(page, label, start, last):
     return int(re.sub(r"\D", "", text.inner_text()))
 
 
+def _shared_export(title, since, destination):
+    """An export opened in a new tab can complete without a Playwright page event."""
+    configured = os.environ.get("BROWSER_EXPORT_DOWNLOAD_DIR")
+    if not configured or not Path(configured).is_absolute() or Path(title).name != title:
+        return False
+    root = Path(configured)
+    directories = [root, root.parent] if root.name == "job-runs" else [root]
+    valid = []
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for file in directory.iterdir():
+            if (re.fullmatch(re.escape(title) + r"(?: ?\(\d+\))?\.xlsx", file.name)
+                    and not file.is_symlink() and file.is_file()
+                    and file.stat().st_mtime >= since and is_zipfile(file)):
+                valid.append(file)
+    if len(valid) > 1:
+        raise ValueError("ambiguous Laike download")
+    if not valid:
+        return False
+    with valid[0].open("rb") as src, destination.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    return True
+
+
+def _save_download(page, row, title, destination):
+    from playwright.sync_api import Error as BrowserError
+
+    clicked = time.time()
+    submitted = False
+    try:
+        with page.expect_download(timeout=30000) as download:
+            row.get_by_text("下载", exact=True).click()
+            submitted = True
+        download.value.save_as(str(destination))
+        return
+    except BrowserError:
+        if not submitted or destination.exists():
+            raise
+    for _ in range(30):
+        if _shared_export(title, clicked, destination):
+            return
+        page.wait_for_timeout(2000)
+    raise RuntimeError("no completed Laike download in shared directory")
+
+
 def _download(page, group, title, destination, since):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
     page.goto(HISTORY + "?groupid=" + group, wait_until="domcontentloaded")
-    for _ in range(24):
+    deadline = time.monotonic() + 15 * 60
+    while time.monotonic() < deadline:
         _assert_group(page, group)
-        row = page.get_by_text(title, exact=True).locator(
-            "xpath=ancestor::*[.//*[normalize-space(.)='下载']][1]").first
-        if row.is_visible():
+        # The SPA paints the task list after DOMContentLoaded. Never read an older
+        # same-name file while the requested export is still being prepared.
+        name = page.get_by_text(title, exact=True).first
+        try:
+            name.wait_for(state="visible", timeout=12000)
+        except BrowserTimeout:
+            pass
+        else:
+            row = name.locator("xpath=ancestor::*[contains(concat(' ',normalize-space(@class),' '),' byted-table-column-scroller ')][1]")
             displayed = row.inner_text()
             stamps = re.findall(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", displayed)
             if ("生成成功" in displayed and len(stamps) == 1
                     and datetime.fromisoformat(stamps[0]).replace(tzinfo=SH) >= since.replace(microsecond=0)):
-                with page.expect_download(timeout=90000) as download:
-                    row.get_by_text("下载", exact=True).click()
-                download.value.save_as(str(destination))
+                _save_download(page, row, title, destination)
                 return
-        page.wait_for_timeout(5000)
+        page.wait_for_timeout(15000)
         page.reload(wait_until="domcontentloaded")
     raise RuntimeError("no fresh, successful Laike export task")
 
@@ -126,10 +181,13 @@ def export_month(month, directory, *, now):
                 button.click()
                 page.get_by_text(description, exact=True).click()
                 page.get_by_text(field, exact=True).last.wait_for()
-                page.get_by_role("button", name=re.compile(r"^\d{4}/\d{2}/\d{2} 00:00:00$")).click()
-                _range(page, start, last)
-                for boundary in (start, last):
-                    page.get_by_role("button", name=boundary.strftime("%Y/%m/%d %H:%M:%S"), exact=True).wait_for()
+                boundaries = [page.get_by_role("button", name=date.strftime("%Y/%m/%d %H:%M:%S"), exact=True)
+                              for date in (start, last)]
+                if not all(boundary.is_visible() for boundary in boundaries):
+                    page.get_by_role("button", name=re.compile(r"^\d{4}/\d{2}/\d{2} 00:00:00$")).click()
+                    _range(page, start, last)
+                for boundary in boundaries:
+                    boundary.wait_for()
                 _assert_group(page, group)
                 requested = datetime.now(SH)
                 page.get_by_role("button", name="确认", exact=True).click()

@@ -11,6 +11,7 @@
 | # | 任务 | 关联 | 状态 |
 |---|------|------|------|
 | 1 | DYDATA-142 来客月结和门店明细 | S4 | 本地验证通过，待生产验收 |
+| 2 | DYDATA-142 成交导出与同单多券复核 | S4 | 本地验证通过，待服务器预演 |
 
 **本日关键结论**：本地样本和测试库通过，线上登录、正式导出与完整发布仍需验收。历史原件未随代码入库。
 
@@ -23,6 +24,14 @@
 - **操作**：增加可选月结采集、双向核对、异常补查、原表与账单回读，扩展授权明细的搜索和账号展示。用私有历史样本复验，检查逐券、逐店金额与跨年边界。
 - **结果**：前端生产构建成功。页面及视觉治理 112 项通过，接口选测 45 项通过，月结回归 93 项通过和 11 项跳过。调度及月结配置 80 项通过，增加月结发现测试后 85 项通过和 2 项跳过，各组有重叠。未执行生产切换。
 - **涉及文件**：apps/worker/laike_close/review.py、apps/worker/laike_close/collect.py、apps/worker/laike_close/report.py、apps/worker/month_close.py、apps/worker/settlement.py、apps/worker/settlement_rebuild.py、apps/worker/scheduler.py、apps/api/dy_api/routes/dashboard.py、apps/web/src/pages/OrderDetailsPage.tsx、apps/web/src/pages/FinanceOrderDetailsPage.tsx、deploy/compose.yaml、tests/test_laike_month_close.py、docs/api/laike-month-close.md
+
+---
+
+### 任务 2 来客成交导出与同单多券复核
+
+本机授权来客导出验证了整月成交记录及全量订单行数。来客的异步文件生成可能持续数分钟，且文件已落盘时浏览器不一定返回事件。导出任务按本次生成时间核对，只接受匹配的唯一新文件。支持同一个订单内的多个券码，并将有效核销金额按单核对，保留跨月原订单路径。
+
+成交表可能只列出已使用的一张券，未使用券已退款的订单仍会保留原始整单实收。新增购买数量、退款数量、完成时间和单券实收校验。数量仅用于复核。最后一轮月结、调度、部署及任务发现用例 89 项通过，因缺少独立 PostgreSQL 测试库跳过 2 项并发验证。此处为本地浏览器与本地程序验证，尚未在服务器端试导。
 
 ---
 

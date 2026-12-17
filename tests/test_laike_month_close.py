@@ -61,6 +61,103 @@ def test_cancel_repeat_eligibility_and_subsidy():
     assert not codes({"code": 1234567890.0, "coupon_code": True})
 
 
+def test_export_task_without_browser_event_only_accepts_a_new_matching_workbook(tmp_path, monkeypatch):
+    from apps.worker.laike_close.collect import _shared_export
+    monkeypatch.setenv("BROWSER_EXPORT_DOWNLOAD_DIR", str(tmp_path / "job-runs"))
+    target = tmp_path / "requested.xlsx"
+    file = tmp_path / "同名报表 (1).xlsx"
+    Workbook().save(file)
+    assert not _shared_export("其它账期", 0, target)
+    assert not _shared_export("同名报表", file.stat().st_mtime + 2, target)
+    assert _shared_export("同名报表", 0, target)
+    assert batch.digest(target) == batch.digest(file)
+    Workbook().save(tmp_path / "同名报表.xlsx")
+    with pytest.raises(ValueError, match="ambiguous"):
+        _shared_export("同名报表", 0, tmp_path / "ambiguous.xlsx")
+
+
+def test_export_waits_for_new_task_even_if_older_download_is_available(tmp_path, monkeypatch):
+    from apps.worker.laike_close import collect
+    clock = [0]
+    result = []
+
+    class History:
+        first = None
+
+        def goto(self, url, **kwargs):
+            self.url = url
+            self.first = self
+
+        def get_by_text(self, title, **kwargs):
+            assert title == "月度报表"
+            return self
+
+        def wait_for(self, **kwargs):
+            pass
+
+        def locator(self, selector):
+            return self
+
+        def inner_text(self):
+            if clock[0] < 30:
+                return "月度报表 2026-12-31 23:59:59 生成成功 下载"
+            status = "生成中" if clock[0] < 180 else "生成成功 下载"
+            return "月度报表 2027-01-01 00:00:06 " + status
+
+        def wait_for_timeout(self, ms):
+            clock[0] += ms // 1000
+
+        def reload(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(collect, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(collect, "_save_download", lambda *args: result.append(clock[0]))
+    collect._download(History(), "group", "月度报表", tmp_path / "new.xlsx", datetime(2027, 1, 1, tzinfo=SH))
+    assert result == [180]
+
+
+def test_order_control_total_never_repeats_whole_package_for_each_voucher(tmp_path):
+    first = replace(sample(), receipt=8800, base=8800, code="0001")
+    second = replace(first, number=3, receipt=16600, base=16600, code="0002")
+    book = Workbook()
+    book.active.append(["订单编号", "下单时间", "成交渠道", "券码", "订单实收"])
+    book.active.append([first.order, "2026-10-05 12:30:00", "直播", "0001，0002", 254])
+    book.save(tmp_path / "sales.xlsx")
+    sale, = batch.order_rows(tmp_path / "sales.xlsx", "2026-10")
+    assert sale.codes == ("0001", "0002")
+    for rows, amount, held in (([first, second], 25400, False), ([first], 8800, False),
+                               ([replace(first, receipt=25400)], 25400, True),
+                               ([replace(first, receipt=25400), replace(second, receipt=25400)], 50800, True)):
+        review = Review("2026-12", rows, "a" * 64)
+        review.sales = {first.order: sale}
+        _, total, reason = review.compare_sale(rows[0])
+        assert total == amount and bool(reason) == held
+    review = Review("2026-12", [sample()], "a" * 64)
+    review.sales = {sample().order: replace(sale, codes=(sample().code,), receipt=268000)}
+    assert review.compare_sale(sample()) == ("全单实收核平", 268000, "")
+
+
+def test_refunded_unused_unit_does_not_replace_the_other_vouchers_receipt(tmp_path):
+    row = replace(sample(), code="001", receipt=11900, base=11900, quantity="2")
+    book = Workbook()
+    book.active.append(["订单编号", "下单时间", "成交渠道", "券码", "订单实收",
+                        "购买数量", "售后状态", "退款券数", "售后完成时间", "订单状态"])
+    book.active.append([row.order, "2026-12-02 01:30:00", "直播", "001", 238, "2", "已退款",
+                        "1", "2027-01-02 01:02:03", "已完成"])
+    book.save(tmp_path / "sales.xlsx")
+    sale, = batch.order_rows(tmp_path / "sales.xlsx", "2026-12")
+    review = Review("2026-12", [row], "b" * 64)
+    review.sales[row.order] = sale
+    assert review.compare_sale(row)[1:] == (11900, "")
+    for unknown in (replace(sale, returned_at=""), replace(sale, returned=2), replace(sale, receipt=23999)):
+        review.sales[row.order] = unknown
+        assert review.compare_sale(row)[2].startswith("待核")
+    refunded = replace(row, status="核销后退款")
+    review = Review("2026-12", [refunded], "b" * 64)
+    review.sales[row.order] = sale
+    assert review.compare_sale(refunded)[2].startswith("待核")
+
+
 def test_report_coupon_directions_and_adjustments(tmp_path):
     sale, verify = Store("A", "店甲"), Store("B", "店乙")
     lines = [Line(replace(sample(), code=str(n), receipt=n, base=n), str(n), "handle", "sku",
@@ -138,8 +235,8 @@ def test_real_monthly_job_quarantines_one_coupon_and_publishes_peers(bootstrap_s
         sheet.append(row)
     book.save(tmp_path / "verification.xlsx")
     book = Workbook()
-    book.active.append(["订单编号", "下单时间"])
-    book.active.append(["absent", "2026-10-31 12:00:00"])
+    book.active.append(["订单编号", "下单时间", "成交渠道", "券码", "订单实收"])
+    book.active.append(["absent", "2026-10-31 12:00:00", "短视频", "absent", 168])
     book.save(tmp_path / "orders.xlsx")
     with pytest.raises(ValueError):
         read_export(tmp_path / "verification.xlsx", "2026-11")

@@ -66,7 +66,38 @@ class Review:
         self.rejected = {}
         self.eligible = set()
         self.responsible = {}
-        self.sales = defaultdict(set)
+        self.sales = {}
+        self.by_order = defaultdict(dict)
+        for record in self.index.values():
+            self.by_order[record.order][record.code] = record
+
+    def compare_sale(self, row):
+        """Use the sale once, regardless of how many vouchers or units the buyer received."""
+        sale = self.sales.get(row.order)
+        if not sale:
+            return "跨月或下单表未覆盖，核对原单", None, ""
+        if row.code not in sale.codes or len(set(sale.codes)) != len(sale.codes):
+            return "券码未唯一对应", None, "待核·下单表券码不符"
+        observed = self.by_order[row.order]
+        if not set(observed).issubset(sale.codes):
+            return "同单存在其他券码", None, "待核·下单表券码不全"
+        if sale.receipt is None or any(r.receipt is None for r in observed.values()):
+            return "实收待核", None, "待核·同单实收缺失"
+        subtotal = sum(r.receipt for r in observed.values())
+        # A sale may still show the original gross, but omit an unused refunded
+        # voucher from its code list. Use units only as a control, never to price a voucher.
+        if (len(observed) == len(sale.codes) == 1 and sale.status == "已完成"
+                and sale.returned and sale.returned_at and sale.quantity == sale.returned + 1
+                and row.status == "已核销" and row.quantity == str(sale.quantity)
+                and 0 < subtotal < sale.receipt and subtotal * sale.quantity == sale.receipt):
+            return "一张已核销，其余已退款，按单券实收及流水核实", subtotal, ""
+        if subtotal > sale.receipt or (len(observed) == len(sale.codes) and subtotal != sale.receipt):
+            return "实收不平", subtotal, "待核·同单券合计与订单实收不符"
+        if len(observed) < len(sale.codes):
+            if subtotal == sale.receipt and subtotal > 0:
+                return "仅核销部分券却占整单实收", subtotal, "待核·部分核销重复使用整单实收"
+            return "部分券当月核销，按已核实的单券计算", subtotal, ""
+        return "全单实收核平", subtotal, ""
 
     def register(self, coupon, order, verify):
         key = coupon.coupon_id
@@ -84,6 +115,11 @@ class Review:
         row = self.matched[key] = found[0]
         self.claims[row.number].add(key)
         reason = row.check(channel)
+        sale = self.sales.get(row.order)
+        if not reason and sale and channel == "live" and sale.channel == "货架":
+            reason = "待核·接口直播来客货架"
+        if not reason:
+            reason = self.compare_sale(row)[2]
         if not reason and channel not in CHANNELS.values():
             reason = "待核·接口渠道不在分佣范围"
         if not reason and (order.sale_role or "").strip() != row.role:
@@ -226,6 +262,17 @@ class Review:
                         "商品ID", "用户实付", "订单实收", "分流结论"), [], (10, 11))
         shadow = Table(("系统券ID", "订单编号", "核销时间", "核销ID", "接口渠道", "应结金额", "来客实收",
                         "渠道", "来源行", "核对结论", "同月下单表渠道"), [], (6, 7))
+        by_order = Table(("订单编号", "下单表来源行", "成交渠道", "成交表列出券码数", "当月核销记录数",
+                          "订单实收", "同单核销实收合计", "核对结论", "购买数量", "已退款券数",
+                          "售后完成时间", "订单状态"), [], (6, 7))
+        for order, events in self.by_order.items():
+            sale = self.sales.get(order)
+            note, subtotal, _ = self.compare_sale(next(iter(events.values())))
+            by_order.data.append((order, sale.number if sale else None, sale.channel if sale else "",
+                                  len(sale.codes) if sale else None, len(events),
+                                  yuan(sale.receipt) if sale else None, yuan(subtotal), note,
+                                  sale.quantity if sale else None, sale.returned if sale else None,
+                                  sale.returned_at if sale else "", sale.status if sale else ""))
         rates = Table(("SKU ID", "商品ID", "商品名称", "生效日", "费率状态", "推广费率", "管理费率", "规则版本"),
                       [], (), (6, 7))
         for row in self.rows:
@@ -238,7 +285,7 @@ class Review:
             shadow.data.append((key, order, at, verify, channel, yuan(amount), yuan(row.receipt) if row else None,
                                 row.channel if row else "", row.number if row else None,
                                 "已计费" if key in billed else self.rejected.get(key, "未出账"),
-                                "、".join(sorted(self.sales.get(order, ())))))
+                                self.sales[order].channel if order in self.sales else ""))
         rules = select(SkuFeeRule, DimSkuProductRule).outerjoin(
             DimSkuProductRule, DimSkuProductRule.sku_id == SkuFeeRule.sku_id
         ).where(SkuFeeRule.effective_date < bounds(self.month)[1].date()).order_by(
@@ -248,7 +295,8 @@ class Review:
                                str(rate.effective_date), rate.rule_status, rate.promotion_service_fee_rate,
                                rate.management_service_fee_rate, rate.rule_version))
         return {"异常及排除": Table(source.header, [r for r in source.data if r[-1] != "已计费"], source.money),
-                "来客补查": missing, "接口核对": shadow, "商品费率历史": rates, "全表分流": source}
+                "来客补查": missing, "接口核对": shadow, "按订单核对": by_order,
+                "商品费率历史": rates, "全表分流": source}
 
 
 def begin_review(session, month):
@@ -261,8 +309,10 @@ def begin_review(session, month):
     if len(rows) != meta["rows"] or {v.merchant for v in rows if v.merchant} != {meta["merchant"]}:
         raise ValueError("Laike evidence scope changed")
     session.info[REVIEW] = Review(month, rows, checksum)
-    for order, channel in order_rows(folder(month) / (meta["files"][FILES[1]] + ".xlsx"), month):
-        session.info[REVIEW].sales[order].add(channel)
+    sales = order_rows(folder(month) / (meta["files"][FILES[1]] + ".xlsx"), month)
+    session.info[REVIEW].sales = {sale.order: sale for sale in sales}
+    if len(sales) != meta["orders"] or len(session.info[REVIEW].sales) != len(sales):
+        raise ValueError("ambiguous Laike sales evidence")
     return session.info[REVIEW]
 
 
