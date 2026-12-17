@@ -12,10 +12,11 @@ from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 from zipfile import is_zipfile
 
-from sqlalchemy import select
-
-from apps.api.dy_api.models import AccountQualificationObservation, SettlementMonthClose
-from apps.worker.browser_exports.active_marker import browser_export_active
+from apps.api.dy_api.models import SettlementMonthClose
+from apps.worker import account_qualification as qualification
+from apps.worker.browser_exports.active_marker import (
+    FIXED_BROWSER_EXPORT_ACTIVE_FILE, BrowserExportActiveError, browser_export_active,
+)
 from apps.worker.browser_exports.backend_aweme import resolve_playwright_cdp_url
 from apps.worker.month_close import previous_business_month
 from apps.worker.receipt_amounts import settlement_ledger_basis_required
@@ -216,6 +217,21 @@ def due(now):
     return ("export", previous) if enabled(previous) else None
 
 
+def _needs_roster(session, month, now):
+    # A normal daily job may also have taken a month-end observation. Persisted
+    # evidence survives worker restarts. A daily alias index alone is insufficient.
+    local = now.astimezone(SH)
+    slot = local.replace(minute=local.minute // 30 * 30, second=0, microsecond=0)
+    _, cutoff = qualification.month_bounds(month)
+    if qualification.automatic_attempt_count(session, cutoff) >= qualification.MAX_AUTOMATIC_MONTH_ATTEMPTS:
+        return False
+    try:
+        last = qualification.monthend_observation(session, month)
+    except qualification.AccountQualificationError:
+        return True
+    return qualification.utc(last.started_at) < slot
+
+
 def tick(factory, now):
     action = due(now)
     if not action:
@@ -226,13 +242,13 @@ def tick(factory, now):
     if kind == "roster":
         from apps.worker.scheduler import run_browser_export_once
         with factory() as session:
-            found = session.scalar(select(AccountQualificationObservation.observation_id).where(
-                AccountQualificationObservation.complete.is_(True),
-                AccountQualificationObservation.started_at >= bounds(month)[1] - timedelta(minutes=30),
-                AccountQualificationObservation.ended_at < bounds(month)[1],
-            ).limit(1))
-        if not found:
-            run_browser_export_once(factory)
+            if not _needs_roster(session, month, now):
+                return
+        # Avoid spending a permanent attempt on an occupied browser. The
+        # exporter still acquires its exclusive marker after this precheck.
+        if FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists():
+            raise BrowserExportActiveError()
+        run_browser_export_once(factory)
         return
     with factory() as session:
         close = session.get(SettlementMonthClose, month)
@@ -261,6 +277,10 @@ def collection_loop(factory, stop):
             if action and slot != previous_slot and current_resource_decision().action is ResourceAction.ALLOW:
                 previous_slot = slot
                 tick(factory, now)
+        except BrowserExportActiveError:
+            # No export started. Recheck on the next minute, including midnight.
+            previous_slot = None
+            LOG.info("laike_close_browser_busy retry=next_minute")
         except Exception as exc:
             LOG.warning("laike_close_capture_not_ready error_type=%s", type(exc).__name__)
         stop.wait(max(1, 60 - time.time() % 60))

@@ -177,6 +177,13 @@ def in_automatic_capture_window(at: datetime) -> bool:
     return cutoff - MAX_AGE <= current < cutoff
 
 
+def automatic_attempt_count(session: Session, cutoff: datetime) -> int:
+    return session.scalar(select(func.count()).select_from(Observation).where(
+        Observation.started_at >= cutoff - MAX_AGE, Observation.started_at < cutoff,
+        Observation.proof_json["capture_mode"].as_string() == "automatic",
+    )) or 0
+
+
 def begin_automatic_observation(session: Session, *, source_run_id: str, started_at: datetime) -> CaptureAdmission:
     """Bound automatic permanent evidence to the useful two-hour window.
 
@@ -192,10 +199,7 @@ def begin_automatic_observation(session: Session, *, source_run_id: str, started
     lock_observation_writes(session)
     marker_id = "account-observation-budget-" + month
     exhausted = session.get(Observation, marker_id)
-    count = session.scalar(select(func.count()).select_from(Observation).where(
-        Observation.started_at >= cutoff - MAX_AGE, Observation.started_at < cutoff,
-        Observation.proof_json["capture_mode"].as_string() == "automatic",
-    )) or 0
+    count = automatic_attempt_count(session, cutoff)
     if exhausted is not None or count >= MAX_AUTOMATIC_MONTH_ATTEMPTS:
         if exhausted is None:
             _insert_once(session, Observation, dict(
@@ -321,7 +325,7 @@ def fail_observation(session: Session, observation_id: str, *, error_code: str, 
 def freeze_month(session: Session, month: str, *, now: datetime | None = None) -> Version:
     if month < FIRST_MONTH:
         raise AccountQualificationError("legacy_month_has_no_qualification_version")
-    day_start, cutoff = month_bounds(month)
+    _, cutoff = month_bounds(month)
     current = utc(now or datetime.now(UTC))
     if current < cutoff:
         raise AccountQualificationError("month_not_finished")
@@ -331,6 +335,13 @@ def freeze_month(session: Session, month: str, *, now: datetime | None = None) -
     existing = session.scalar(select(Version).where(Version.business_month == month))
     if existing is not None:
         return existing
+    last = monthend_observation(session, month)
+    return _freeze_observation(session, month, last, cutoff=cutoff, current=current)
+
+
+def monthend_observation(session: Session, month: str) -> Observation:
+    """Read the same evidence for worker readiness and for the locked freeze."""
+    day_start, cutoff = month_bounds(month)
     observations = list(session.scalars(select(Observation).where(
         Observation.started_at >= day_start, Observation.started_at < cutoff,
         Observation.source_type != DAILY_ROSTER_SOURCE,
@@ -346,7 +357,7 @@ def freeze_month(session: Session, month: str, *, now: datetime | None = None) -
             or utc(last.ended_at) < cutoff - MAX_AGE
             or any(row.state == "running" for row in observations)):
         raise AccountQualificationError("monthend_latest_attempt_not_complete_or_fresh")
-    return _freeze_observation(session, month, last, cutoff=cutoff, current=current)
+    return last
 
 
 def _freeze_observation(

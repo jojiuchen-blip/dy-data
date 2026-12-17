@@ -45,6 +45,84 @@ def test_december_boundaries(monkeypatch):
     assert batch.validate_month("2026-12", end + timedelta(hours=10), 100001) == (first, end)
 
 
+def test_roster_status_excludes_daily_and_respects_failed_last_attempt(bootstrap_session, monkeypatch, tmp_path):
+    from account_qualification_fixtures import binding, observe
+    from test_monthly_sale_identity import _certified_workbook
+    from apps.worker import account_qualification as qualification
+    from apps.worker.laike_close.__main__ import status
+    from apps.worker.sale_identity import capture_daily_roster
+
+    db = bootstrap_session
+    month = "2026-12"
+    monkeypatch.setenv("LAIKE_CLOSE_FROM", month)
+    monkeypatch.setenv("BROWSER_EXPORT_ARTIFACT_DIR", str(tmp_path))
+    at = batch.bounds(month)[1] - timedelta(minutes=105)
+    capture_daily_roster(db, records=_certified_workbook(at, [binding()]), source_run_id="daily", captured_at=at)
+    db.flush()
+    state, _ = status(db, month)
+    assert state["latest_full_daily_at"] == at.isoformat()
+    assert not state["roster_observed"] and not state["roster_frozen"]
+    observe(db, month=month, offset=80)
+    assert status(db, month)[0]["roster_observed"]
+    assert not db.scalar(select(qualification.Version.version_id))
+    observe(db, month=month, offset=25, complete=False)
+    assert not status(db, month)[0]["roster_observed"]
+    observe(db, month=month, offset=10, duration=5)
+    qualification.freeze_month(db, month, now=batch.bounds(month)[1])
+    assert status(db, month)[0]["roster_frozen"]
+
+
+def test_worker_restart_reuses_same_roster_slot_only(bootstrap_session, monkeypatch):
+    from sqlalchemy.orm import sessionmaker
+    from account_qualification_fixtures import observe
+    from apps.worker import scheduler
+    from apps.worker import account_qualification as qualification
+    from apps.worker.laike_close import collect
+
+    month = "2026-12"
+    monkeypatch.setenv("LAIKE_CLOSE_FROM", month)
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    factory = sessionmaker(bind=bootstrap_session.get_bind())
+    called = []
+    monkeypatch.setattr(scheduler, "run_browser_export_once", called.append)
+    end = batch.bounds(month)[1]
+    observe(bootstrap_session, month=month, offset=115)
+    bootstrap_session.commit()
+    collect.tick(factory, end - timedelta(minutes=100))
+    assert called == []
+    collect.tick(factory, end - timedelta(minutes=90))
+    assert called == [factory]
+    monkeypatch.setattr(qualification, "MAX_AUTOMATIC_MONTH_ATTEMPTS", 1)
+    qualification.begin_automatic_observation(bootstrap_session, source_run_id="scheduled",
+                                              started_at=end - timedelta(minutes=88))
+    bootstrap_session.commit()
+    collect.tick(factory, end - timedelta(minutes=60))
+    assert called == [factory]
+
+
+def test_busy_browser_does_not_consume_midnight_export_slot(monkeypatch):
+    from apps.ops_agent.resources import ResourceAction
+    from apps.worker import resource_monitor
+    from apps.worker.laike_close import collect
+    from apps.worker.browser_exports.active_marker import BrowserExportActiveError
+
+    monkeypatch.setenv("LAIKE_CLOSE_FROM", "2026-12")
+    monkeypatch.setattr(resource_monitor, "current_resource_decision", lambda: SimpleNamespace(action=ResourceAction.ALLOW))
+    end = batch.bounds("2026-12")[1]
+    calls, waits = [], []
+    monkeypatch.setattr(collect, "datetime", SimpleNamespace(now=lambda tz: end + timedelta(minutes=len(waits))))
+
+    def attempt(factory, now):
+        calls.append(now)
+        if len(calls) == 1:
+            raise BrowserExportActiveError()
+
+    monkeypatch.setattr(collect, "tick", attempt)
+    collect.collection_loop(None, SimpleNamespace(is_set=lambda: len(waits) >= 3, wait=waits.append))
+    assert calls == [end, end + timedelta(minutes=1)]
+
+
 def test_cancel_repeat_eligibility_and_subsidy():
     row = sample()
     repeated = [replace(row, number=i, status="已撤销核销") for i in range(3, 11)]

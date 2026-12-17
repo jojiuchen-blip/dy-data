@@ -23,7 +23,10 @@
 - **目标**：按核销月留存来客原始导出和身份依据，正常券逐店核平后自动出账并由门店自行确认。
 - **操作**：增加可选月结采集、双向核对、异常补查、原表与账单回读，扩展授权明细的搜索和账号展示。用私有历史样本复验，检查逐券、逐店金额与跨年边界。
 - **结果**：前端生产构建成功。页面及视觉治理 112 项通过，接口选测 45 项通过，月结回归 93 项通过和 11 项跳过。调度及月结配置 80 项通过，增加月结发现测试后 85 项通过和 2 项跳过，各组有重叠。未执行生产切换。
-- **涉及文件**：apps/worker/laike_close/review.py、apps/worker/laike_close/collect.py、apps/worker/laike_close/report.py、apps/worker/month_close.py、apps/worker/settlement.py、apps/worker/settlement_rebuild.py、apps/worker/scheduler.py、apps/api/dy_api/routes/dashboard.py、apps/web/src/pages/OrderDetailsPage.tsx、apps/web/src/pages/FinanceOrderDetailsPage.tsx、deploy/compose.yaml、tests/test_laike_month_close.py、docs/api/laike-month-close.md
+- **17:07 补充核查**  [12 月 15 日部署](https://github.com/jojiuchen-blip/dy-data/actions/runs/49474161691)与[本次只读回查](https://github.com/jojiuchen-blip/dy-data/actions/runs/50014567812)指向同一版本。生产配置与账单未改。
+  - 月底名册检查与正式冻结共用判断。重启后复用同半小时内成功的采集。浏览器忙时下一分钟再试。日名册、月底版本、常驻模式和代确认开关可分别回读。
+  - 修复后三项复现用例通过。月结、账号、调度与部署配置回归 152 项通过，缺少独立 PostgreSQL 测试库跳过两项并发用例。待确认新代码公开发布范围，再做远端测试、服务器试导与启用回读。
+- **涉及文件**：apps/worker/laike_close/review.py、apps/worker/laike_close/collect.py、apps/worker/laike_close/report.py、apps/worker/month_close.py、apps/worker/settlement.py、apps/worker/settlement_rebuild.py、apps/worker/scheduler.py、apps/api/dy_api/routes/dashboard.py、apps/web/src/pages/OrderDetailsPage.tsx、apps/web/src/pages/FinanceOrderDetailsPage.tsx、deploy/compose.yaml、tests/test_laike_month_close.py、docs/api/laike-month-close.md、apps/worker/laike_close/__main__.py、apps/worker/account_qualification.py、CHANGELOG.md
 
 ---
 
