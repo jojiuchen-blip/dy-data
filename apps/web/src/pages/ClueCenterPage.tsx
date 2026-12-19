@@ -392,6 +392,36 @@ function recordsForRound(
     .sort((left, right) => left.created_at.localeCompare(right.created_at));
 }
 
+function applySavedFollowUp(detail: ClueOrderDetail, record: ClueFollowUpRecord): ClueOrderDetail {
+  const closed = record.follow_result === "lost" || record.follow_result === "request_store_change";
+  const status = record.round_status ?? (closed ? "closed_reassigned" : "active_followed");
+  return {
+    ...detail,
+    rounds: detail.rounds.map((round): ClueAssignmentRound => {
+      if (round.assignment_round_id !== record.assignment_round_id) return round;
+      return {
+        ...round,
+        follow_result: record.follow_result,
+        followed_at: record.created_at,
+        appointment_at: record.appointment_at ?? null,
+        expires_at: record.round_expires_at === undefined ? round.expires_at : record.round_expires_at,
+        round_status: status,
+        current_round_status: status,
+        // Derive the label from this result instead of the list's pre-save label.
+        store_display_status: null,
+        ...(closed ? {
+          reassign_reason: record.follow_result,
+          is_current_round: false,
+          current_assignment_round_id: null,
+          can_operate_current_round: false,
+          round_effective_status: "inactive" as const,
+        } : {}),
+      };
+    }),
+    follow_up_records: [...detail.follow_up_records, record],
+  };
+}
+
 export function ClueCenterPage({
   currentUser,
   searchParams,
@@ -482,6 +512,9 @@ export function ClueCenterPage({
   const [deletingFollowUpRecordId, setDeletingFollowUpRecordId] =
     useState<string | null>(null);
   const [savingFollowUp, setSavingFollowUp] = useState(false);
+  const saveInFlight = useRef(false);
+  const detailVisit = useRef(0);
+  const [listNeedsRefresh, setListNeedsRefresh] = useState(false);
   const detailReturnFocusRef = useRef<HTMLElement | null>(null);
   const detailTouchStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -742,6 +775,7 @@ export function ClueCenterPage({
       (document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null);
+    detailVisit.current += 1;
     setSelectedRound(row);
   };
 
@@ -751,6 +785,7 @@ export function ClueCenterPage({
     if (!nextRound) {
       return;
     }
+    detailVisit.current += 1;
     setSelectedRound(nextRound);
     setDetail(null);
     setDetailError(null);
@@ -761,6 +796,7 @@ export function ClueCenterPage({
   };
 
   const closeClueDetail = () => {
+    detailVisit.current += 1;
     setSelectedRound(null);
     setDetail(null);
     setDetailError(null);
@@ -991,6 +1027,16 @@ export function ClueCenterPage({
     }
   }, [isDetailsView, selectedRound]);
 
+  // A list reload clears the rows needed by previous/next. Coalesce saves
+  // during a review session and refresh once when the user returns to the list.
+  const reloadRounds = roundsResource.reload;
+  useEffect(() => {
+    if (listNeedsRefresh && !selectedRound) {
+      setListNeedsRefresh(false);
+      reloadRounds();
+    }
+  }, [listNeedsRefresh, selectedRound, reloadRounds]);
+
   useEffect(() => {
     if (!selectedOrderId) {
       return;
@@ -1036,7 +1082,7 @@ export function ClueCenterPage({
     return () => {
       cancelled = true;
     };
-  }, [selectedOrderId, detailReloadIndex]);
+  }, [selectedOrderId, selectedRoundId, detailReloadIndex]);
 
   useEffect(() => {
     setFollowResult("further_follow_up");
@@ -1113,23 +1159,33 @@ export function ClueCenterPage({
     if (!detail || !activeDetailRound || !canEditFollowUp) {
       return;
     }
+    if (saveInFlight.current || deletingFollowUpRecordId) {
+      return;
+    }
     const appointmentAt = followResult === "appointment" ? toShanghaiAppointmentAt(followAppointmentAt) : null;
     if (followResult === "appointment" && !appointmentAt) {
       setFollowUpError("请选择有效的预约到店日期时间（北京时间）。");
       return;
     }
 
+    const visit = detailVisit.current;
+    saveInFlight.current = true;
     setSavingFollowUp(true);
     setFollowUpError(null);
     setPhoneActionMessage(null);
     try {
-      await saveClueFollowUp(detail.order_id, {
+      const { data: record } = await saveClueFollowUp(detail.order_id, {
         assignment_round_id: activeDetailRound.assignment_round_id,
         follow_result: followResult,
         note: followNote.trim() || null,
         ...(followResult === "appointment" ? { appointment_at: appointmentAt } : {}),
       });
-      if (followResult === "lost" || followResult === "request_store_change") {
+      if (!record.follow_up_record_id || record.order_id !== detail.order_id ||
+          record.assignment_round_id !== activeDetailRound.assignment_round_id) {
+        throw new Error("保存回执与当前线索不符，请刷新核对。");
+      }
+      setListNeedsRefresh(true);
+      if (record.follow_result === "lost" || record.follow_result === "request_store_change") {
         setRevealedPhones((current) => {
           if (!current[detail.order_id]) {
             return current;
@@ -1139,21 +1195,22 @@ export function ClueCenterPage({
           return next;
         });
       }
+      if (visit !== detailVisit.current) return;
+      setDetail(applySavedFollowUp(detail, record));
       setFollowNote("");
       setPhoneActionMessage("跟进已保存");
-      setDetailReloadIndex((current) => current + 1);
-      overviewResource.reload();
-      roundsResource.reload();
     } catch (error: unknown) {
+      if (visit !== detailVisit.current) return;
       setFollowUpError(userFacingError(error, "跟进保存失败，请稍后重试。"));
     } finally {
+      saveInFlight.current = false;
       setSavingFollowUp(false);
     }
   };
 
   const handleDeleteFollowUpRecord = async (record: ClueFollowUpRecord) => {
     const round = detail?.rounds.find((item) => item.assignment_round_id === record.assignment_round_id);
-    if (!round || !canDeleteRecordsForRound(round) || deletingFollowUpRecordId) {
+    if (!round || !canDeleteRecordsForRound(round) || deletingFollowUpRecordId || saveInFlight.current) {
       return;
     }
     const confirmed = window.confirm("确认删除这条跟进历史记录？");
@@ -1758,7 +1815,7 @@ export function ClueCenterPage({
                       <h3>跟进操作</h3>
                       {canEditFollowUp ? (
                         <form className="clue-followup-form" onSubmit={handleSaveFollowUp}>
-                          <fieldset data-clue-tour="follow-up">
+                          <fieldset data-clue-tour="follow-up" disabled={savingFollowUp}>
                             <legend>跟进结果</legend>
                             <label>
                               <FieldInput
@@ -1819,12 +1876,14 @@ export function ClueCenterPage({
                           {followResult === "appointment" ? (
                             <FilterField label="预约到店时间（北京时间，必填）">
                               <FieldInput aria-label="预约到店时间（北京时间，必填）" type="datetime-local" required step={60}
+                                disabled={savingFollowUp}
                                 value={followAppointmentAt} onChange={(event) => setFollowAppointmentAt(event.target.value)} />
                             </FilterField>
                           ) : null}
                           <label className="clue-followup-note">
                             <span>本次跟进结论/备注（选填）</span>
                             <FieldTextarea
+                              disabled={savingFollowUp}
                               onChange={(event) => setFollowNote(event.target.value)}
                               rows={5}
                               value={followNote}
@@ -1836,7 +1895,7 @@ export function ClueCenterPage({
                           ) : null}
                           <Button
                             data-clue-tour="save"
-                            disabled={savingFollowUp}
+                            disabled={savingFollowUp || Boolean(deletingFollowUpRecordId)}
                             loading={savingFollowUp}
                             type="submit"
                             variant="primary"
@@ -1994,7 +2053,7 @@ export function ClueCenterPage({
                                             <IconButton
                                               className="clue-followup-delete-record"
                                               disabled={
-                                                deletingFollowUpRecordId ===
+                                                savingFollowUp || deletingFollowUpRecordId ===
                                                 record.follow_up_record_id
                                               }
                                               icon="trash"

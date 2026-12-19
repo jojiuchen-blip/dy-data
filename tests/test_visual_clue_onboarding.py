@@ -290,6 +290,102 @@ def test_seven_step_tour_with_real_api_and_no_business_writes(
         close_backend_context(page, store)
 
 
+def test_saved_follow_up_is_visible_without_detail_and_list_reads(browser, vite_real_api_base_url, tour_backend):
+    """A completed write must not wait for either read to show up."""
+    base, store = tour_backend
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    connect_backend(page, base)
+    try:
+        page.goto(f"{vite_real_api_base_url}/clues/details?store_display_status=待跟进")
+        page.get_by_role("button", name="稍后再").click()
+        page.locator(".clue-card-list .clue-detail-trigger").first.click()
+        detail = page.locator(".clue-detail-modal")
+        note = detail.get_by_role("textbox", name="本次跟进结论/备注")
+        note.fill("已确认明天回访")
+        reads = []
+        def reject_refresh(route):
+            reads.append(route.request.url)
+            route.abort()
+        page.route("**/api/v1/clues/orders/*", reject_refresh)
+        page.route("**/api/v1/clues/assignment-rounds*", reject_refresh)
+        with page.expect_response(lambda res: res.url.endswith("/follow-up") and res.ok):
+            detail.get_by_role("button", name="保存本次跟进").click()
+        expect(detail.locator(".clue-followup-history")).to_contain_text("已确认明天回访", timeout=2000)
+        expect(detail.get_by_text("跟进已保存", exact=True)).to_be_visible()
+        expect(note).to_have_value("")
+        expect(detail.locator(".clue-followup-status-card")).to_contain_text("已跟进")
+        assert store.commits == 1
+        assert not reads
+    finally:
+        close_backend_context(page, store)
+
+
+def test_save_failure_preserves_draft_and_retry_closes_round(browser, vite_real_api_base_url, tour_backend):
+    base, store = tour_backend
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    connect_backend(page, base)
+    try:
+        page.goto(f"{vite_real_api_base_url}/clues/details")
+        page.get_by_role("button", name="稍后再看").click()
+        page.locator(".clue-card-list .clue-detail-trigger").first.click()
+        detail = page.locator(".clue-detail-modal")
+        note = detail.get_by_role("textbox", name="本次跟进结论/备注")
+        note.fill("客户要求换店")
+        detail.get_by_role("radio", name="客户要求换门店").check()
+        save = detail.get_by_role("button", name="保存本次跟进")
+        page.route("**/follow-up", lambda route: route.fulfill(status=503, json={"detail": "服务繁忙"}), times=1)
+        save.click()
+        expect(detail.get_by_role("alert")).to_be_visible()
+        expect(note).to_have_value("客户要求换店")
+        expect(detail.get_by_text("跟进已保存", exact=True)).to_have_count(0)
+        assert store.commits == 0
+        save.click()
+        expect(detail.locator(".clue-followup-history")).to_contain_text("客户要求换店")
+        expect(detail.locator(".clue-followup-status-card")).to_contain_text("客户要求换门店")
+        expect(save).to_have_count(0)
+        expect(detail.get_by_role("button", name="查看完整手机号")).to_have_count(0)
+        assert store.commits == 1
+        previous_queries = len(store.queries)
+        with page.expect_response(lambda res: "/assignment-rounds" in res.url):
+            detail.get_by_role("button", name="关闭线索详情").click()
+        assert len(store.queries) == previous_queries + 1
+    finally:
+        close_backend_context(page, store)
+
+
+def test_late_save_never_overwrites_next_order(browser, vite_real_api_base_url, tour_backend):
+    base, store = tour_backend
+    page = browser.new_page(viewport={"width": 1440, "height": 960})
+    connect_backend(page, base)
+    held = []
+    try:
+        page.goto(f"{vite_real_api_base_url}/clues/details")
+        page.get_by_role("button", name="稍后再看").click()
+        page.locator(".clue-table-view .clue-detail-trigger:visible").first.click()
+        detail = page.locator(".clue-detail-modal")
+        note = detail.get_by_role("textbox", name="本次跟进结论/备注")
+        note.fill("第一条的备注")
+        page.route("**/follow-up", lambda route: held.append(route))
+        with page.expect_request("**/follow-up"):
+            detail.locator("form").evaluate("form => { form.requestSubmit(); form.requestSubmit(); }")
+        expect(detail.get_by_role("button", name="保存中")).to_be_disabled()
+        expect(detail.get_by_text("跟进已保存", exact=True)).to_have_count(0)
+        expect(note).to_have_value("第一条的备注")
+        detail.get_by_role("button", name="下一条线索").click()
+        expect(detail.get_by_text("第 2 / 2 条")).to_be_visible()
+        assert len(held) == 1
+        held.pop().fallback()
+        expect(note).to_be_enabled()
+        expect(note).to_have_value("")
+        expect(detail.locator(".clue-followup-history")).not_to_contain_text("第一条的备注")
+        expect(detail.get_by_text("跟进已保存", exact=True)).to_have_count(0)
+        assert store.commits == 1
+    finally:
+        for route in held:
+            route.abort()
+        close_backend_context(page, store)
+
+
 def test_back_escape_replay_drafts_and_manual_save(browser: Browser, vite_real_api_base_url: str, tour_backend, tmp_path: Path):
     base, store = tour_backend
     context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")

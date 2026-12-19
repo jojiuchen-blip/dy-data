@@ -1550,6 +1550,8 @@ export type ClueFollowUpResult =
 
 export interface ClueFollowUpRecord {
   follow_up_record_id: string;
+  round_status?: string | null;
+  round_expires_at?: string | null;
   order_id: string;
   assignment_round_id: string;
   round_no: number;
