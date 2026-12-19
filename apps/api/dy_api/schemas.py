@@ -1019,7 +1019,8 @@ class ClueFollowUpRecordRow(BaseModel):
 
 
 class ClueFollowUpResponseData(ClueFollowUpRecordRow):
-    pass
+    round_status: str | None = None
+    round_expires_at: datetime | None = None
 
 
 class ClueOrderDetailData(BaseModel):

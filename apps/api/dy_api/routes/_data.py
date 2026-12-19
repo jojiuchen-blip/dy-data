@@ -5720,7 +5720,13 @@ class DashboardDataStore:
                 appointment_at=appointment_at,
                 now=generated_at(),
             )
-            return result.status, _follow_up_record_payload(result.record)
+            record = _follow_up_record_payload(result.record)
+            if result.status == "ok" and record is not None:
+                # The locked action updated this same identity in the session.
+                # Include its deadline without a second detail query after commit.
+                record["round_status"] = formal_round.round_status
+                record["round_expires_at"] = _clue_utc_datetime(formal_round.expires_at)
+            return result.status, record
         # Non-formal rounds are evidence only and never enter the business workflow.
         return "conflict", None
 

@@ -1378,6 +1378,8 @@ def test_admin_can_record_current_follow_up_and_detail_returns_history(
     assert payload["assigned_store_id"] == "store-1"
     assert payload["follow_result"] == "unreachable"
     assert payload["note"] == "No answer after two calls."
+    assert payload["round_status"] == "active_followed"
+    assert "round_expires_at" in payload
     assert payload["operator_username"] == "system-admin"
     assert "phone" not in payload
     assert "phone_plain" not in payload
@@ -1424,6 +1426,9 @@ def test_admin_can_record_current_follow_up_and_detail_returns_history(
     detail = client.get("/api/v1/clues/orders/order-2")
     assert detail.status_code == 200
     detail_payload = detail.json()["data"]
+    saved_round = next(row for row in detail_payload["rounds"] if row["assignment_round_id"] == payload["assignment_round_id"])
+    assert payload["round_status"] == saved_round["round_status"]
+    assert payload["round_expires_at"] == saved_round["expires_at"]
     assert detail_payload["follow_up_records"][0]["follow_result"] == "unreachable"
     assert detail_payload["follow_up_records"][0]["note"] == "No answer after two calls."
     serialized_detail = json.dumps(detail_payload, ensure_ascii=False)
