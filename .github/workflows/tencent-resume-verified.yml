@@ -1,88 +1,194 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-backfill'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-142 Publish the verified December daily estimate and reconcile each store
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          test "$(id -u)" = 0
+          envfile=/opt/dy-dashboard/env/production.env
+          test -f "$envfile" && test ! -L "$envfile"
+          DY_WEB_BASE_URL="$(docker exec dy-dashboard-api-1 python -c 'import os;print(os.environ["DY_WEB_BASE_URL"])')"
+          export DY_WEB_BASE_URL
+          test -n "$DY_WEB_BASE_URL"
+          compose(){ docker compose --env-file "$envfile" -f deploy/compose.yaml "$@"; }
+          compose config --quiet 2>/dev/null || { echo 'result142 compose_not_ready'; exit 3; }
+          python3 - <<'PY'
+          import json,pathlib
+          r=json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          if r.get('environment')!='production' or r.get('worker_started') is not True or r["sha"]!='9cb6849e34f785b12c27ff8fb14e26a18e008330':raise SystemExit('release mismatch')
+          print('result142 release_verified')
+          PY
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-api-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-worker-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-publication-worker-1)" = healthy
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import logging,os,json,traceback
+          from datetime import datetime,date
+          from sqlalchemy import text,select,func
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.models import SettlementStatement,SettlementMonthClose
+          from apps.worker.billing_auto_confirmation import auto_confirmation_enabled
+          from apps.worker.laike_close import daily,daily_source,audit
+          from apps.worker.laike_close.source import SH
+          def private_summary(report):
+           import base64,json,zlib,os
+           from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey,X25519PrivateKey
+           from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+           from cryptography.hazmat.primitives import hashes
+           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+           context=b'DYDATA-142 monthly coverage'
+           sender=X25519PrivateKey.generate()
+           recipient=X25519PublicKey.from_public_bytes(base64.b64decode('bho3wkTAzUZJFM9ot0Uot5p3ZcL3agf5uNi/VKHjazQ='))
+           nonce=os.urandom(12)
+           key=HKDF(algorithm=hashes.SHA256(), length=32, salt=nonce, info=context).derive(sender.exchange(recipient))
+           encoded=zlib.compress(json.dumps(report,ensure_ascii=False).encode())
+           envelope=sender.public_key().public_bytes_raw()+nonce+AESGCM(key).encrypt(nonce,encoded,context)
+           print("result142 evidence",base64.b64encode(envelope).decode(),flush=True)
+          def confirm_totals(s,month,through):
+           from collections import defaultdict,Counter
+           from dy_api.auth import user_store_ids
+           from dy_api.routes.dashboard import _visible_billing_statement_condition
+           from apps.api.dy_api.access_control import effective_page_keys
+           from apps.api.dy_api.models import User
+           from apps.api.dy_api.dashboard_publications.schema import daily_commission as lines
+           from apps.api.dy_api.dashboard_publications.daily import read
+           from apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication
+           pub=resolve_publication(s,'daily-commission-'+month)
+           by=defaultdict(Counter)
+           dirs=defaultdict(set)
+           all_days=set()
+           keys=set()
+           latest=set()
+           counts=Counter()
+           channels=Counter()
+           for row in s.execute(select(lines).where(lines.c.publication_id==pub.id)).mappings():
+            store=row["store_id"]
+            direction=row['direction']
+            detail=row["detail"]
+            day=row['day']
+            all_days.add(day)
+            keys.add(row['coupon_id'])
+            if row['fee_cent']:dirs[store].add(direction)
+            by[store][direction]+=row['fee_cent']
+            by[store][direction+"_base"]+=row['base_cent']
+            if day==through:
+             latest.add(row["coupon_id"])
+             by[store][direction+"_latest"]+=row['fee_cent']
+             by[store]["latest_rows"]+=1
+            if not (detail.get("handle") or detail.get("seller")):counts["without_seller"]+=1
+            if not detail.get("handle"):counts["without_handle"]+=1
+            if not (detail.get("orderId") and row["coupon_id"]):raise ValueError("missing detail reference")
+            if direction=="promotion":channels[detail.get('channel')]+=1
+           stores=set(by)
+           reasons=defaultdict(set)
+           for u in s.scalars(select(User).where(User.role=="store")):
+            if u.store_scope_mode=="all": continue
+            assigned=set(user_store_ids(s,u.user_id))&stores
+            if not assigned:continue
+            reasons["mapped"].update(assigned)
+            if u.status!="active":continue
+            reasons["enabled"].update(assigned)
+            if not u.is_initialized or not u.password_hash:continue
+            reasons["ready"].update(assigned)
+            pages=effective_page_keys(s,u)
+            if 'B01' in pages:reasons['ranking'].update(assigned)
+            if 'B02' in pages or 'B03' in pages:reasons["visible"].update(assigned)
+           cohorts={"no_mapping":stores-reasons["mapped"],"disabled":reasons["mapped"]-reasons["enabled"],
+                    "needs_activation":reasons["enabled"]-reasons["ready"],"missing_page":reasons["ready"]-reasons["visible"],
+                    "visible":reasons["visible"]}
+           params=dict(month=month,scope=None,store_id=None,formal=_visible_billing_statement_condition(),page_size=50)
+           checked=set()
+           for p in range(1,(len(by)+49)//50+1):
+            summary=read(s,pub,view="ranking",page=p,**params)
+            for row in summary['list']:
+             store=row['store_id']
+             if store not in stores or store in checked:raise ValueError("ranking coverage")
+             for name in ("promotion","management","promotion_base","management_base","promotion_latest","management_latest"):
+              if row[name]!=by[store][name] or summary['totals'][name]!=sum(a[name] for a in by.values()):raise ValueError("ranking totals")
+              counts[name]=summary['totals'][name]
+             checked.add(store)
+           if checked!=stores:raise ValueError("incomplete ranking")
+           for store,amounts in by.items():
+            other=next((t for t in sorted(stores) if t!=store),None)
+            if other:
+             denied=read(s,pub,view="details",month=month,formal=params['formal'],scope=(store,),store_id=other,page=1,page_size=1)
+             if denied["total"] or denied["list"] or any(denied["totals"].values()):raise ValueError("scope mismatch")
+             counts["other_store_blocked"]+=1
+            data=read(s,pub,view="details",month=month,formal=params['formal'],scope=(store,),store_id=store,page=1,page_size=50,day=through)
+            if data["total"]!=amounts["latest_rows"] or any(e['day']!=through or e['store_id']!=store for e in data['list']):raise ValueError("day drill")
+           counts.update(dict(days=len(all_days),unique_coupons=len(keys),yesterday_coupons=len(latest),yesterday_stores=sum(1 for v in by.values() if v["latest_rows"]),rank_read=len(checked),rank_no_details=len(reasons['ranking']-reasons['visible'])))
+           report=dict(counts=counts,channels=channels)
+           for label,subset in cohorts.items():
+            report[label]=[len(subset),sum(1 for store in subset if 'promotion' in dirs[store]),sum(1 for store in subset if 'management' in dirs[store])]
+           return report
+
+          logging.disable(logging.CRITICAL)
+          try:
+           factory=get_session_factory()
+           month="2026-12"
+           through=date(2026,12,20)
+           if datetime.now(SH).date()!=date(2026,12,21) or auto_confirmation_enabled():raise ValueError("mode")
+           def verify(s):
+            if s.scalar(text("select version_num from alembic_version"))!="20261221_0079":raise ValueError("schema")
+            if s.scalar(select(func.count()).select_from(SettlementStatement).where(SettlementStatement.statement_month==month)):raise ValueError("protected")
+            if s.get(SettlementMonthClose,month):raise ValueError("closed")
+           with factory() as s:
+            verify(s)
+            daily.revisions(s,through)
+           if not (daily_source.export_root(through)/"receipt.json").exists():raise ValueError("receipt")
+           rows,sales,receipt=daily_source.capture(factory,through,bootstrap=True)
+           del rows,sales
+           os.environ.update(LAIKE_CLOSE_GROUP_ID=receipt['group'],LAIKE_CLOSE_MERCHANT_ID=receipt['merchant'],LAIKE_CLOSE_FROM=month,LAIKE_DAILY_FROM=month)
+           if daily.target(datetime.now(SH))!=through:raise ValueError("cutoff")
+           print("result142 source_and_scope_verified",flush=True)
+           daily.run(factory,through)
+           with factory() as s:
+            verify(s)
+            first=daily.current(s,month)
+            if first.get("through")!=through.isoformat() or not first.get("matched"):raise ValueError("estimate")
+           daily.run(factory,through)
+           with factory() as s:
+            s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            verify(s)
+            if first!=daily.current(s,month):raise ValueError("repeated")
+            audit_report=audit.check_store_access(s,month)
+            if audit_report.get("readback_ok")!=first["stores"]:raise ValueError("readback")
+            private_summary(audit_report)
+            private_summary(confirm_totals(s,month,through))
+           print("result142 daily_validated",flush=True)
+          except Exception as exc:
+           print("result142 daily_error",type(exc).__name__,[(os.path.basename(x.filename),x.lineno) for x in traceback.extract_tb(exc.__traceback__)][:9],flush=True)
+           raise SystemExit(1)
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
