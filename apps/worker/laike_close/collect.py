@@ -42,7 +42,9 @@ def _assert_group(page, group):
 
 
 def _range(page, start, last, *, confirm=True):
-    """The time picker opens on today, the date picker on the current range's start."""
+    """The sales date picker can open with the target month on the right."""
+    if start.day != 1 or (start.year, start.month) != (last.year, last.month):
+        raise ValueError("expected a single month starting on day one")
     panel = page.locator(".byted-date-view.byted-date-position-start:visible")
     heading = panel.locator(".byted-date-nav-center:visible")
     heading.wait_for(state="visible")
@@ -51,6 +53,13 @@ def _range(page, start, last, *, confirm=True):
     if not current:
         raise ValueError("unrecognized Laike calendar title")
     steps = (int(current[1]) - start.year) * 12 + int(current[2]) - start.month
+    if steps == -1:
+        panel = page.locator(".byted-date-view.byted-date-position-end:visible")
+        heading = panel.locator(".byted-date-nav-center:visible")
+        heading.filter(has_text=re.compile(
+            rf"^\s*{start.year}\s*年\s*0?{start.month}\s*月\s*$"
+        )).wait_for(timeout=5000)
+        steps = 0
     if not 0 <= steps <= 12:
         raise ValueError("unexpected Laike calendar range")
     for step in range(steps, 0, -1):
@@ -80,7 +89,8 @@ def _query_count(page, label, start, last):
         # range picker's wrapper, including its calendar icon.
         date_field.locator("..").click()
         _range(page, start, last, confirm=False)
-        if not all(day.strftime("%Y/%m/%d") in date_field.input_value() for day in (start, last)):
+        selected = re.findall(r"\d{4}/\d{2}/\d{2}", date_field.input_value().replace("-", "/"))
+        if selected != [day.strftime("%Y/%m/%d") for day in (start, last)]:
             raise ValueError("monthly date selection not confirmed")
     page.get_by_role("button", name="查询", exact=True).click()
     _count_label(page).first.wait_for()
