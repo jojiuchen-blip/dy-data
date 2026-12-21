@@ -225,7 +225,9 @@ def download_range(directory, group, start, end, *, discover=None):
                 _query_count(page, label, start, last)
                 button.click()
                 page.get_by_text(description, exact=True).click()
-                page.get_by_text(field, exact=True).last.wait_for()
+                page.get_by_text(re.compile(r"^\s*" + re.escape(field) + r"\s*[：:]?\s*$")).and_(
+                    page.locator(":visible")
+                ).first.wait_for()
                 boundaries = [page.get_by_role("button", name=date.strftime("%Y/%m/%d %H:%M:%S"), exact=True)
                               for date in (start, last)]
                 if not all(boundary.is_visible() for boundary in boundaries):
