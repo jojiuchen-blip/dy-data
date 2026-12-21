@@ -143,11 +143,6 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
   return (
     <div className="page-stack settlement-ranking-page">
       <PageHeader title="全国门店月度榜单" description="仅统计直播和短视频渠道。" />
-      <ResourceNotice analysis
-        loading={rankingResource.loading || rankingResource.refreshing}
-        fallbackReason={notice}
-        error={periodBlocked ? undefined : rankingError}
-      />
       <FilterBar>
         <SelectField
           disabled={!meta}
@@ -187,6 +182,11 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
       </FilterBar>
       <DailyCommissionPanel view="ranking" month={periodKey} productType={activeProductType} q={searchQuery}
         sort={rankingBasis === "SALES_BASE_MONTH" ? "promotion_base" : rankingBasis === "VERIFIED_BASE_MONTH" ? "management_base" : "promotion"}>
+      <ResourceNotice analysis
+        loading={rankingResource.loading || rankingResource.refreshing}
+        fallbackReason={notice}
+        error={periodBlocked ? undefined : rankingError}
+      />
       {ranking || periodBlocked ? (
         <>
           <MetricStrip columns={3} className="store-summary-metrics" ariaLabel="当月分佣指标">

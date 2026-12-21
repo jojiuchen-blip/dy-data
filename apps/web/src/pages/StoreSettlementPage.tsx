@@ -329,11 +329,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
           <h1>单店分账</h1>
         </div>
       </section>
-      <ResourceNotice analysis
-        loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
-        fallbackReason={periodBlocked ? unavailableNotice : monthlyClose?.status === "partial" && view ? "本账期部分账单已发布，累计金额暂不可用。" : undefined}
-        error={(periodBlocked ? undefined : settlementError ?? metaError) ?? billingError}
-      />
       <FilterBar>
         <SelectField
           disabled={!meta}
@@ -357,6 +352,11 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
         setMonth(currentEstimateMonth()); setProductType("all"); setInvalidatedStatementKey(null);
       }}>查看本月分佣预估</Button></div>}
       <DailyCommissionPanel view="store" month={activeMonth} storeId={activeStoreId} productType={activeProductType}>
+      <ResourceNotice analysis
+        loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
+        fallbackReason={periodBlocked ? unavailableNotice : monthlyClose?.status === "partial" && view ? "本账期部分账单已发布，累计金额暂不可用。" : undefined}
+        error={(periodBlocked ? undefined : settlementError ?? metaError) ?? billingError}
+      />
       {monthlyClose?.status !== "partial" && availability?.monthlyReady && availability.cumulativeReady === false ? <ResourcePanel>本月数据已完整；累计数据{incompleteMonths ? `因 ${incompleteMonths} 尚未完成` : "尚未完成"}，暂不可用。</ResourcePanel> : null}
 
       <section className="metric-grid store-summary-metrics" aria-label="分账指标">

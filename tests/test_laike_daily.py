@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from apps.api.dy_api.dashboard_publications.lifecycle import publish_module
-from apps.api.dy_api.dashboard_publications.schema import metadata
+from apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication
+from apps.api.dy_api.dashboard_publications.schema import metadata, source_counters
+from apps.api.dy_api.dashboard_publications.sources import SOURCE_TABLES
 from apps.api.dy_api.models import (
     AccountQualificationVersion, RawDouyinOrder, RawDouyinVerifyRecord, SettlementFeeResult, SettlementStatement,
     SkuFeeRule,
@@ -92,8 +93,16 @@ def test_daily_quotes_latest_roster_isolation_and_scoped_reads(bootstrap_session
     assert len(daily.revisions(db, through)) == 20
     assert {(e["store_id"], e["fee_cent"]) for e in entries} == {("store-sale", 84), ("store-verify", 168)}
     db.rollback()
-    publication = publish_module(factory, "daily-commission-" + MONTH,
-        lambda s, p, _: daily.publish(s, p, entries, stats), now=now)
+    db.execute(source_counters.insert(), [dict(source_name=k, generation=0, changed_at=now) for k in SOURCE_TABLES])
+    db.commit()
+    calls = []
+    monkeypatch.setattr(daily, "capture", lambda *a: (rows, [], {"hashes": ["a", "b"], "counts": [2, 0]}))
+    monkeypatch.setattr(daily, "collect_ledgers", lambda f, d: calls.append(d))
+    monkeypatch.setattr(daily, "datetime", SimpleNamespace(now=lambda tz: now))
+    daily.run(factory, through)
+    daily.run(factory, through)
+    publication = resolve_publication(db, "daily-commission-" + MONTH)
+    assert calls == [through] and publication.next_refresh_at.astimezone(SH) == now + timedelta(days=1)
     assert not daily.pending(db, through)
     from apps.worker.laike_close.audit import check_store_access
     audit = check_store_access(db, MONTH)
