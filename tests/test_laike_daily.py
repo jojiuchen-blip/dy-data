@@ -6,7 +6,9 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 from sqlalchemy import select
 
 from apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication
@@ -58,6 +60,40 @@ def test_full_and_partial_refund_net_by_event_day():
     assert sum(r["fee_cent"] for r in completed) == sum(r["base_cent"] for r in completed) == 0
     events[1].occurred_at = at
     assert quote(day, day, day) == []
+
+
+def test_isolated_download_and_capacity(monkeypatch, tmp_path):
+    from apps.worker.laike_close import collect, daily_source
+    monkeypatch.setenv("BROWSER_EXPORT_DOWNLOAD_DIR", str(tmp_path))
+    events = []
+    class Download:
+        def on(self, event, callback):
+            self.begin = callback
+
+        def send(self, command, settings):
+            events.append(settings["behavior"])
+            if "downloadPath" in settings:
+                self.root = Path(settings["downloadPath"])
+
+        def detach(self):
+            events.append("detach")
+
+        def click(self):
+            guid = "a" * 32
+            self.begin(dict(guid=guid, suggestedFilename="sample.xlsx"))
+            Workbook().save(self.root / guid)
+
+        def get_by_text(self, label, **kwargs):
+            return self
+    transfer = Download()
+    page = SimpleNamespace(context=SimpleNamespace(browser=SimpleNamespace(new_browser_cdp_session=lambda: transfer)),
+                           wait_for_timeout=lambda _: None)
+    collect._save_download(page, transfer, "sample", tmp_path / "verified.xlsx")
+    assert collect.is_zipfile(tmp_path / "verified.xlsx") and not transfer.root.exists()
+    assert events == ["allowAndName", "default", "detach"]
+    monkeypatch.setattr(daily_source.shutil, "disk_usage", lambda _: SimpleNamespace(total=100 * 1024**3, free=1))
+    with pytest.raises(RuntimeError, match="capacity"):
+        daily_source.check_capacity(tmp_path / "2026-12-20")
 
 
 def test_daily_quotes_latest_roster_isolation_and_scoped_reads(bootstrap_session, monkeypatch):

@@ -3,15 +3,29 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+
 from sqlalchemy import select
 
 from apps.api.dy_api.models import RawDouyinOrder
 from .batch import FILES, FIRST, bounds, digest, folder, order_rows
 from .collect import download_range
 from .source import SH, read_export
+
+MAX_FILE_BYTES = 128 * 1024**2
+MAX_ARCHIVE_BYTES = 5 * 1024**3
+
+
+def check_capacity(root):
+    """Bound daily evidence separately from the official monthly archive."""
+    volume = shutil.disk_usage(root)
+    size = sum(p.stat().st_size for p in root.parent.glob("*/*.xlsx") if not p.is_symlink())
+    if (size + 2 * MAX_FILE_BYTES > MAX_ARCHIVE_BYTES
+            or volume.free - 2 * MAX_FILE_BYTES < max(volume.total * 0.15, 10 * 1024**3)):
+        raise RuntimeError("daily export capacity exhausted")
 
 
 def export_root(day: date) -> Path:
@@ -57,11 +71,14 @@ def capture(factory, day: date, *, bootstrap=False, refresh=False):
             if [digest(p) for p in paths] != hashes:
                 raise ValueError("daily export changed")
         else:
+            check_capacity(root)
             discovered = [] if bootstrap and not group else None
             counts = download_range(Path(tmp), group, start, end, discover=discovered)
             if discovered is not None:
                 group, = discovered
             paths = [Path(tmp) / name for name in FILES]
+            if any(p.stat().st_size > MAX_FILE_BYTES for p in paths):
+                raise ValueError("daily workbook size out of range")
             hashes = [digest(p) for p in paths]
         rows = read_export(paths[0], month)
         sales = order_rows(paths[1], month)
