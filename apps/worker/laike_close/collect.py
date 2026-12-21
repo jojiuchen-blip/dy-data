@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,8 +43,9 @@ def _assert_group(page, group):
 
 def _range(page, start, last, *, confirm=True):
     """The time picker opens on today, the date picker on the current range's start."""
-    panel = page.locator(".byted-date-position-start:visible")
-    heading = panel.locator(".byted-date-nav-center")
+    panel = page.locator(".byted-date-view.byted-date-position-start:visible")
+    heading = panel.locator(".byted-date-nav-center:visible")
+    heading.wait_for(state="visible")
     month_pattern = re.compile(r"^\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*$")
     current = month_pattern.fullmatch(heading.inner_text())
     if not current:
@@ -54,7 +57,8 @@ def _range(page, start, last, *, confirm=True):
         panel.locator(".byted-icon-left").click()
         year, month = divmod(start.year * 12 + start.month - 1 + step - 1, 12)
         heading.filter(has_text=re.compile(rf"^\s*{year}\s*年\s*0?{month + 1}\s*月\s*$")).wait_for(timeout=5000)
-    cells = panel.locator(".byted-date-item:not(.byted-date-grid-prev):not(.byted-date-grid-next)")
+    cells = panel.locator(".byted-date-item:visible:not(.byted-date-grid-prev, .byted-date-grid-next, "
+                          ".byted-date-grid-prev *, .byted-date-grid-next *)")
     for day in (1, last.day):
         cells.filter(has_text=re.compile(f"^{day}$")).click()
     if confirm:
@@ -289,6 +293,7 @@ def collection_loop(factory, stop):
     from apps.worker.resource_monitor import current_resource_decision
 
     previous_slot = None
+    daily_slot = None
     while not stop.is_set():
         now = datetime.now(SH)
         try:
@@ -303,4 +308,22 @@ def collection_loop(factory, stop):
             LOG.info("laike_close_browser_busy retry=next_minute")
         except Exception as exc:
             LOG.warning("laike_close_capture_not_ready error_type=%s", type(exc).__name__)
+        try:
+            if os.getenv("LAIKE_DAILY_FROM"):
+                from .daily import pending, target
+
+                day = target(now)
+                slot = (day, now.hour, now.minute // 10)
+                if day and slot != daily_slot and current_resource_decision().action is ResourceAction.ALLOW:
+                    with factory() as session:
+                        required = pending(session, day)
+                    if not required:
+                        daily_slot = slot
+                    elif not FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists():
+                        daily_slot = slot
+                        subprocess.run([sys.executable, "-m", "apps.worker.laike_close.daily"],
+                                       check=True, timeout=3600)
+                        LOG.info("laike_estimate_complete through=%s", day)
+        except Exception as exc:
+            LOG.warning("laike_estimate_not_ready error_type=%s", type(exc).__name__)
         stop.wait(max(1, 60 - time.time() % 60))
