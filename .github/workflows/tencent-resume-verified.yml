@@ -1,88 +1,88 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-server-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 12
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-142 Verify server readiness without logging business records
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          umask 077
+          python3 - <<'PY'
+          import json,pathlib,shutil
+          r=json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          if r.get('environment')!='production' or r.get('worker_started') is not True: raise SystemExit('release not ready')
+          print("result142 release",r["sha"])
+          u=shutil.disk_usage('/opt/dy-dashboard')
+          print('result142 space_minimum',u.free>=max(10*1024**3,u.total*.15))
+          PY
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import json,os,sys
+          from datetime import date,datetime,timedelta
+          from zoneinfo import ZoneInfo
+          from sqlalchemy import select,text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker import month_close as m
+          from apps.worker.sale_identity import daily_roster_id,DAILY_ROSTER_POLICY
+          from apps.worker.browser_exports.backend_aweme import is_login_required,resolve_playwright_cdp_url
+          from apps.worker.browser_exports.active_marker import browser_export_active
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit,parse_qs
+          def note(*a):print("result142",*a,flush=True)
+          today=datetime.now(ZoneInfo('Asia/Shanghai')).date()
+          note('server_day',today,'daily',os.getenv('WORKER_SCHEDULER_MODE')=='priority_daily','monthly',os.getenv('SETTLEMENT_MONTHLY_MODE')=='true','ledger',os.getenv('SETTLEMENT_LEDGER_BASIS_REQUIRED')=='true','auto_confirm',os.getenv("BILLING_AUTO_CONFIRM_ENABLED")=="true")
+          try:
+           with get_session_factory()() as s:
+            s.execute(text("SET TRANSACTION READ ONLY"))
+            s.execute(text("SET LOCAL statement_timeout='12s'"))
+            day=date(2026,12,1)
+            gaps=[];unfinished=[];total=0
+            while day<=today and total<32:
+             rec=s.get(m.AccountQualificationObservation,daily_roster_id(day))
+             sha=(rec.proof_json or {}).get("full_content_sha256") if rec and rec.state=="success" and rec.complete else None
+             if not sha or not s.scalar(select(m.AccountQualificationSnapshot.record_count).where(m.AccountQualificationSnapshot.content_sha256==sha,m.AccountQualificationSnapshot.policy_version==DAILY_ROSTER_POLICY)):
+              gaps.append(day.isoformat())
+             if day<today and m._day_state(day,m._priority_rows_for_day(s,day)).state!='success':unfinished.append(day.isoformat())
+             total+=1;day+=timedelta(days=1)
+            note('daily_roster_missing',gaps,'daily_sync_not_ready',unfinished)
+            note('has_active_rules',bool(s.scalar(select(m.SkuFeeRule).limit(1))))
+          except Exception as exc:note('db_check_failed',type(exc).__name__)
+          try:
+           with browser_export_active(), sync_playwright() as p:
+            browser=p.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ['BROWSER_CDP_URL']),timeout=20000)
+            if len(browser.contexts)!=1:raise RuntimeError()
+            page=browser.contexts[0].new_page()
+            try:
+             page.goto('https://life.douyin.com/p/liteapp/fulfillment-admin/order-list?admin_industry=45',wait_until='domcontentloaded',timeout=45000)
+             page.wait_for_timeout(6000)
+             txt=page.locator("body").inner_text(timeout=10000)
+             group=parse_qs(urlsplit(page.url).query).get('groupid',[''])[0]
+             note('laike_login_required',is_login_required(page.url,txt),'export_control',page.get_by_role('button',name='导出工具',exact=True).count()>0,'group_present',group.isdecimal(),'same_account',bool(group) and group==os.getenv('DOUYIN_ACCOUNT_ID'))
+            finally:page.close()
+          except Exception as exc:note('browser_check_failed',type(exc).__name__)
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
