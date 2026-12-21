@@ -6,37 +6,12 @@ import os
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from urllib.parse import parse_qs, urlsplit
-
 from sqlalchemy import select
 
 from apps.api.dy_api.models import RawDouyinOrder
-from apps.worker.browser_exports.active_marker import browser_export_active
-from apps.worker.browser_exports.backend_aweme import resolve_playwright_cdp_url
 from .batch import FILES, FIRST, bounds, digest, folder, order_rows
-from .collect import ORDER_PAGE, _assert_group, download_range
+from .collect import download_range
 from .source import SH, read_export
-
-
-def discover_group() -> str:
-    """Resolve the logged-in account group once during operator preflight."""
-    from playwright.sync_api import sync_playwright
-
-    with browser_export_active(), sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]))
-        if len(browser.contexts) != 1:
-            raise RuntimeError("authorised browser context not unique")
-        page = browser.contexts[0].new_page()
-        try:
-            page.goto(ORDER_PAGE, wait_until="domcontentloaded")
-            page.get_by_role("button", name="导出工具", exact=True).wait_for()
-            group, = parse_qs(urlsplit(page.url).query)["groupid"]
-            _assert_group(page, group)
-            if not group.isdecimal():
-                raise ValueError("missing group")
-            return group
-        finally:
-            page.close()
 
 
 def export_root(day: date) -> Path:
@@ -62,15 +37,17 @@ def capture(factory, day: date, *, bootstrap=False, refresh=False):
     root = export_root(day)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     marker = root / "receipt.json"
-    group = os.getenv("LAIKE_CLOSE_GROUP_ID") or (discover_group() if bootstrap else "")
+    group = os.getenv("LAIKE_CLOSE_GROUP_ID", "")
     merchant = os.getenv("LAIKE_CLOSE_MERCHANT_ID", "")
-    if not group.isdecimal() or not (merchant.isdecimal() or bootstrap):
+    if not bootstrap and not (group.isdecimal() and merchant.isdecimal()):
         raise ValueError("private account configuration missing")
     with TemporaryDirectory(dir=root) as tmp:
         cached = marker.is_file() and not refresh
         if cached:
             receipt = json.loads(marker.read_text(encoding="utf8"))
-            if receipt["day"] != day.isoformat() or receipt["group"] != group:
+            if bootstrap and not group:
+                group = receipt["group"]
+            if not group.isdecimal() or receipt["day"] != day.isoformat() or receipt["group"] != group:
                 raise ValueError("daily scope changed")
             counts = receipt["counts"]
             hashes = receipt["hashes"]
@@ -80,7 +57,10 @@ def capture(factory, day: date, *, bootstrap=False, refresh=False):
             if [digest(p) for p in paths] != hashes:
                 raise ValueError("daily export changed")
         else:
-            counts = download_range(Path(tmp), group, start, end)
+            discovered = [] if bootstrap and not group else None
+            counts = download_range(Path(tmp), group, start, end, discover=discovered)
+            if discovered is not None:
+                group, = discovered
             paths = [Path(tmp) / name for name in FILES]
             hashes = [digest(p) for p in paths]
         rows = read_export(paths[0], month)

@@ -167,24 +167,33 @@ def export_month(month, directory, *, now):
                   expected_rows=counts[0], orders_count=counts[1])
 
 
-def download_range(directory, group, start, end):
+def download_range(directory, group, start, end, *, discover=None):
     """Export the month to an exclusive boundary, including all changed vouchers."""
     from playwright.sync_api import sync_playwright
 
     last = end - timedelta(seconds=1)
-    if (not group.isdecimal() or start.day != 1 or start >= end
+    if ((not group.isdecimal() and discover is None) or start.day != 1 or start >= end
             or start.strftime("%Y-%m") != last.strftime("%Y-%m")
             or start.time() != datetime.min.time() or end.time() != datetime.min.time()
             or end > datetime.now(SH)):
         raise ValueError("invalid Laike export interval")
     counts = []
     with browser_export_active(), sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]))
+        browser = playwright.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]), timeout=45000)
         if len(browser.contexts) != 1:
             raise RuntimeError("authorised browser context not unique")
         page = browser.contexts[0].new_page()
         page.set_default_timeout(30000)
         try:
+            if discover is not None:
+                # Operator-only first setup. Bind both files to this one live context.
+                page.goto(ORDER_PAGE, wait_until="domcontentloaded")
+                page.get_by_role("button", name="导出工具", exact=True).wait_for()
+                group, = parse_qs(urlsplit(page.url).query)["groupid"]
+                _assert_group(page, group)
+                if not group.isdecimal():
+                    raise ValueError("missing group")
+                discover.append(group)
             for (label, description, field, prefix), file in zip(KINDS, FILES, strict=True):
                 page.goto(ORDER_PAGE + "&groupid=" + group, wait_until="domcontentloaded")
                 button = page.get_by_role("button", name="导出工具", exact=True)
