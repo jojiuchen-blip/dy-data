@@ -231,7 +231,7 @@ def download_range(directory, group, start, end, *, discover=None):
                 boundaries = [page.get_by_role("button", name=date.strftime("%Y/%m/%d %H:%M:%S"), exact=True)
                               for date in (start, last)]
                 if not all(boundary.is_visible() for boundary in boundaries):
-                    page.get_by_role("button", name=re.compile(r"^\d{4}/\d{2}/\d{2} 00:00:00$")).click()
+                    page.get_by_role("button", name=re.compile(r"^\d{4}\/\d{2}\/\d{2} 00:00:00$")).click()
                     _range(page, start, last)
                 for boundary in boundaries:
                     boundary.wait_for()
