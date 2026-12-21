@@ -228,10 +228,14 @@ def download_range(directory, group, start, end, *, discover=None):
                 page.get_by_text(re.compile(r"^\s*" + re.escape(field) + r"\s*[：:]?\s*$")).and_(
                     page.locator(":visible")
                 ).first.wait_for()
-                boundaries = [page.get_by_role("button", name=date.strftime("%Y/%m/%d %H:%M:%S"), exact=True)
-                              for date in (start, last)]
+                # Laike renders minute precision for some tenants and seconds for others.
+                # Only accept 00:00[:00] through 23:59[:59], then verify the file and total.
+                boundaries = [page.get_by_role("button", name=re.compile(
+                    "^" + date.strftime("%Y/%m/%d %H:%M").replace("/", r"\/")
+                    + "(?:" + date.strftime(":%S") + ")?$"
+                )) for date in (start, last)]
                 if not all(boundary.is_visible() for boundary in boundaries):
-                    page.get_by_role("button", name=re.compile(r"^\d{4}\/\d{2}\/\d{2} 00:00:00$")).click()
+                    page.get_by_role("button", name=re.compile(r"^\d{4}\/\d{2}\/\d{2} 00:00(?::00)?$")).click()
                     _range(page, start, last)
                 for boundary in boundaries:
                     boundary.wait_for()
