@@ -1,88 +1,195 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-enable'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-142 Enable the server daily worker and month end export after store reconciliation
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          test "$(id -u)" = 0
+          envfile=/opt/dy-dashboard/env/production.env
+          test -f "$envfile" && test ! -L "$envfile"
+          DY_WEB_BASE_URL="$(docker exec dy-dashboard-api-1 python -c 'import os;print(os.environ["DY_WEB_BASE_URL"])')"
+          export DY_WEB_BASE_URL
+          test -n "$DY_WEB_BASE_URL"
+          compose(){ docker compose --env-file "$envfile" -f deploy/compose.yaml "$@"; }
+          compose config --quiet 2>/dev/null || { echo 'result142 compose_not_ready'; exit 3; }
+          python3 - <<'PY'
+          import json,pathlib
+          r=json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          if r.get('environment')!='production' or r.get('worker_started') is not True or r["sha"]!='9cb6849e34f785b12c27ff8fb14e26a18e008330':raise SystemExit('release mismatch')
+          print('result142 release_verified')
+          PY
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-api-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-worker-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-publication-worker-1)" = healthy
+          check_worker(){
+           local attempt
+           for attempt in $(seq 1 50); do
+            if [[ "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-worker-1)" == healthy ]]; then return 0; fi
+            sleep 3
+           done
+           return 1
+          }
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import os
+          from datetime import date,datetime
+          from sqlalchemy import text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker.laike_close.daily import current
+          from apps.worker.laike_close.source import SH
+          from apps.worker.browser_exports.active_marker import FIXED_BROWSER_EXPORT_ACTIVE_FILE
+          from apps.worker.billing_auto_confirmation import auto_confirmation_enabled
+          if datetime.now(SH).date()!=date(2026,12,21) or FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists() or auto_confirmation_enabled():raise SystemExit(2)
+          with get_session_factory()() as db:
+           db.execute(text('SET TRANSACTION READ ONLY'))
+           stats=current(db,"2026-12")
+           if stats.get("through")!="2026-12-20" or not stats.get("matched"):raise SystemExit(3)
+           if db.scalar(text("SELECT count(*) FROM job_runs WHERE status='running'")):
+            print("result142 busy_wait_for_worker",flush=True)
+            raise SystemExit(4)
+          PY
+          private_ids="$(docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          from apps.worker.laike_close.daily_source import export_root
+          from datetime import date
+          import json
+          data=json.loads((export_root(date(2026,12,20))/"receipt.json").read_text())
+          if not (data['merchant'].isdecimal() and data['group'].isdecimal()):raise SystemExit(1)
+          print(data["group"],data["merchant"])
+          PY
+          )"
+          read -r LAIKE_CLOSE_GROUP_ID LAIKE_CLOSE_MERCHANT_ID <<<"$private_ids"
+          unset private_ids
+          test -n "$LAIKE_CLOSE_GROUP_ID"
+          test -n "$LAIKE_CLOSE_MERCHANT_ID"
+          export LAIKE_CLOSE_GROUP_ID LAIKE_CLOSE_MERCHANT_ID
+          export LAIKE_CLOSE_FROM=2026-12 LAIKE_DAILY_FROM=2026-12
+          persist(){
+           python3 - "$envfile" "$1" <<'PY'
+          import os,pathlib,tempfile,stat,sys,re
+          env=pathlib.Path(sys.argv[1])
+          before=env.stat()
+          if env.is_symlink() or not stat.S_ISREG(before.st_mode):raise SystemExit(1)
+          orig=content=env.read_bytes()
+          for key in (b'LAIKE_CLOSE_FROM',b'LAIKE_DAILY_FROM',b'LAIKE_CLOSE_GROUP_ID',b'LAIKE_CLOSE_MERCHANT_ID'):
+           value=os.environ[key.decode()].encode()
+           if not re.fullmatch(rb'\d{4}-\d\d|\d+',value):raise SystemExit(1)
+           pattern=rb'(?m)^[ \t]*(?:export[ \t]+)?'+key+rb'[ \t]*=[^\n]*'
+           rows=re.findall(pattern,content)
+           if rows not in ([],[key+b'='],[key+b'='+value]):raise SystemExit('unexpected active setting')
+           if rows:content=re.sub(pattern,key+b'='+value,content)
+           else:content=content+(b'' if content.endswith(b'\n') else b'\n')+key+b'='+value+b'\n'
+          if sys.argv[2]=='validate':raise SystemExit(0)
+          fd,path=tempfile.mkstemp(dir=env.parent)
+          try:
+           with os.fdopen(fd,'wb') as f:
+            os.fchown(f.fileno(),before.st_uid,before.st_gid)
+            os.fchmod(f.fileno(),stat.S_IMODE(before.st_mode))
+            f.write(content);f.flush();os.fsync(f.fileno())
+           if env.read_bytes()!=orig:raise SystemExit('concurrent configuration change')
+           os.replace(path,env)
+          finally:
+           if os.path.exists(path):os.unlink(path)
+          PY
+          }
+          persist validate
+          recover(){
+           trap - ERR
+           unset LAIKE_CLOSE_FROM LAIKE_DAILY_FROM LAIKE_CLOSE_GROUP_ID LAIKE_CLOSE_MERCHANT_ID
+           compose up -d --no-build --no-deps worker </dev/null
+           check_worker || true
+           echo "result142 worker_activation_failed_prior_configuration_restored"
+           exit 5
+          }
+          trap recover ERR
+          compose up -d --no-build --no-deps worker </dev/null
+          check_worker
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          from pathlib import Path
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker.laike_close.__main__ import status
+          from apps.worker.laike_close.daily import pending,target
+          from apps.worker.laike_close.collect import due
+          from apps.worker.laike_close.source import SH
+          from datetime import datetime,date
+          import os
+          if b'apps.worker.scheduler' not in Path('/proc/1/cmdline').read_bytes():raise SystemExit(1)
+          with get_session_factory()() as db:
+           result,_=status(db,'2026-12')
+           for k in ("configured","worker_continuous_mode","browser_configured","ledger_mode","monthly_mode"):
+            if not result[k]:raise SystemExit(1)
+           if result['auto_confirm'] or pending(db,date(2026,12,20)):raise SystemExit(2)
+          if target(datetime(2026,12,22,8,tzinfo=SH))!=date(2026,12,21):raise SystemExit(3)
+          if due(datetime(2026,12,31,23,tzinfo=SH))!=("roster","2026-12"):raise SystemExit(4)
+          if due(datetime(2027,1,1,0,tzinfo=SH))!=("export","2026-12"):raise SystemExit(5)
+          print("result142 worker_trigger_verified")
+          PY
+          curl --silent --fail --max-time 15 http://127.0.0.1:8080/ >/dev/null
+          test "$(curl --silent --max-time 15 --output /dev/null --write-out '%{http_code}' 'http://127.0.0.1:8080/api/v1/daily-commission/store?month=2026-12')" = 401
+          persist commit
+          trap - ERR
+          unset LAIKE_CLOSE_FROM LAIKE_DAILY_FROM LAIKE_CLOSE_GROUP_ID LAIKE_CLOSE_MERCHANT_ID
+          compose config --quiet 2>/dev/null
+          grep -qx 'LAIKE_CLOSE_FROM=2026-12' "$envfile"
+          grep -qx 'LAIKE_DAILY_FROM=2026-12' "$envfile"
+          echo "result142 production_daily_enabled_monthend_enabled"
+
+          for s in api web worker publication-worker browser; do
+            value="$(docker inspect --format '{{.Image}}' "dy-dashboard-$s-1")"
+            [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf 'result142 deployed_image %s %s\n' "$s" "$value"
+          done
+          for view in ranking store details promotion management finance status; do
+            status="$(curl --silent --max-time 15 --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:8080/api/v1/daily-commission/$view?month=2026-12")"
+            test "$status" = 401 || { echo "result142 unprotected_route_or_api_unavailable"; exit 8; }
+          done
+          echo "result142 unauthenticated_all_views_denied"
+          python3 - <<'PY'
+          from urllib.request import urlopen
+          import re,subprocess
+          def read(path):
+           if not re.fullmatch(r'/(?:[a-zA-Z0-9_.-]+/?)*',path) or '..' in path:raise SystemExit(10)
+           with urlopen('http://127.0.0.1:8080'+path,timeout=12) as resp:
+            if resp.status!=200:raise SystemExit(11)
+            return resp.read().decode('utf8')
+          doc=read("/settlement")
+          assets=re.findall(r'src="(/assets/index-[\w-]+\.js)"',doc)
+          if not assets:raise SystemExit("missing live settlement shell")
+          idx=read(assets[0])
+          if '/daily-commission/' not in idx:raise SystemExit("missing daily client")
+          manifest=subprocess.check_output(['docker','exec','dy-dashboard-web-1','ls','-1','/usr/share/nginx/html/assets']).decode('utf8').splitlines()
+          panel,=[s for s in manifest if re.fullmatch(r'DailyCommissionPanel-[\w-]+\.js',s)]
+          body=read('/assets/'+panel)
+          if not all(label in body for label in ('明细日期','预估应收推广服务费','预估应付管理服务费','逐券预估明细','带货账号','券 ID')):raise SystemExit("missing UI detail")
+          print('result142 live_web_assets_and_settlement_verified')
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
