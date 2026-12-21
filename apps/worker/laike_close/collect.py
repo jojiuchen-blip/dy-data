@@ -241,7 +241,7 @@ def export_month(month, directory, *, now):
 
 def download_range(directory, group, start, end, *, discover=None):
     """Export the month to an exclusive boundary, including all changed vouchers."""
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import Error as BrowserError, sync_playwright
 
     last = end - timedelta(seconds=1)
     if ((not group.isdecimal() and discover is None) or start.day != 1 or start >= end
@@ -282,6 +282,14 @@ def download_range(directory, group, start, end, *, discover=None):
                 button.wait_for()
                 _assert_group(page, group)
                 _query_count(page, label, start, last)
+                # The old total can remain visible during the query. Capture the
+                # stable total before submitting, since Laike may close this tab.
+                page.wait_for_timeout(3000)
+                count = _count(page)
+                page.wait_for_timeout(500)
+                if count != _count(page):
+                    raise ValueError("Laike result total still changing")
+                counts.append(count)
                 button.click()
                 page.get_by_text(description, exact=True).click()
                 page.get_by_text(re.compile(r"^\s*" + re.escape(field) + r"\s*[：:]?\s*$")).and_(
@@ -302,15 +310,19 @@ def download_range(directory, group, start, end, *, discover=None):
                 requested = datetime.now(SH)
                 page.get_by_role("button", name="确认", exact=True).click()
                 title = f"{prefix}-{start:%Y-%m-%d}_{last:%Y-%m-%d}"
-                # The list can still be displaying the previous query total
-                # immediately after clicking '查询'. Re-read after export.
-                # Keep one managed tab throughout. The order page may close
-                # auxiliary targets while the export task is being created.
-                page.wait_for_timeout(3000)
-                counts.append(_count(page))
+                # Let the export request complete even if its initiating page closes.
+                try:
+                    page.wait_for_timeout(3000)
+                except BrowserError:
+                    if not page.is_closed():
+                        raise
+                if page.is_closed():
+                    page = browser.contexts[0].new_page()
+                    page.set_default_timeout(30000)
                 _download(page, group, title, directory / file, requested)
         finally:
-            page.close()
+            if not page.is_closed():
+                page.close()
     return counts
 
 
