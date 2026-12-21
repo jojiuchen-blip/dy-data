@@ -81,10 +81,19 @@ def _query_count(page, label, start, last):
         if not all(day.strftime("%Y/%m/%d") in date_field.input_value() for day in (start, last)):
             raise ValueError("monthly date selection not confirmed")
     page.get_by_role("button", name="查询", exact=True).click()
-    text = page.get_by_text(re.compile(r"^(?:订单)?数量[：:]\s*[\d,]+$"))
-    text.wait_for()
-    # Compare the selected range's independent UI total to the downloaded file.
-    return int(re.sub(r"\D", "", text.inner_text()))
+    _count_label(page).first.wait_for()
+
+
+def _count_label(page):
+    return page.locator(":visible").and_(page.get_by_text(re.compile(r"^(?:订单)?数量[：:]\s*[\d,]+$")))
+
+
+def _count(page):
+    # The responsive page can render both a hidden and a visible copy of a counter.
+    values = {int(re.sub(r"\D", "", t)) for t in _count_label(page).all_inner_texts()}
+    if len(values) != 1:
+        raise ValueError("ambiguous Laike result total")
+    return values.pop()
 
 
 def _shared_export(title, since, destination):
@@ -183,7 +192,17 @@ def download_range(directory, group, start, end, *, discover=None):
         raise ValueError("invalid Laike export interval")
     counts = []
     with browser_export_active(), sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]), timeout=45000)
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        for attempt in range(3):
+            try:
+                browser = playwright.chromium.connect_over_cdp(
+                    resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]), timeout=30000,
+                )
+                break
+            except BrowserTimeout:
+                if attempt == 2:
+                    raise
+                time.sleep(2)
         if len(browser.contexts) != 1:
             raise RuntimeError("authorised browser context not unique")
         page = browser.contexts[0].new_page()
@@ -225,8 +244,7 @@ def download_range(directory, group, start, end, *, discover=None):
                     _download(history, group, title, directory / file, requested)
                 finally:
                     history.close()
-                count = page.get_by_text(re.compile(r"^(?:订单)?数量[：:]\s*[\d,]+$"))
-                counts.append(int(re.sub(r"\D", "", count.inner_text())))
+                counts.append(_count(page))
         finally:
             page.close()
     return counts
