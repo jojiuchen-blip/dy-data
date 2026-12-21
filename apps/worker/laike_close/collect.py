@@ -122,6 +122,49 @@ def _shared_export(title, since, destination):
 
 
 def _save_download(page, row, title, destination):
+    # The remote Chromium profile opens downloads in a new target. Its default
+    # Playwright path lives in a different container. Bind one exclusive
+    # browser download to a private subdirectory of the shared mount.
+    configured = os.environ.get("BROWSER_EXPORT_DOWNLOAD_DIR")
+    if configured and Path(configured).is_absolute():
+        root = Path(configured)
+        if root.name == "job-runs":
+            root = root.parent
+        if not root.is_dir() or root.is_symlink():
+            raise RuntimeError("browser download mount missing")
+        with TemporaryDirectory(prefix=".laike-", dir=root) as private:
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                owner = root.stat()
+                os.chown(private, owner.st_uid, owner.st_gid)
+            session = page.context.browser.new_browser_cdp_session()
+            downloads = {}
+            session.on("Browser.downloadWillBegin", lambda e: downloads.update({e["guid"]: e["suggestedFilename"]}))
+            try:
+                session.send("Browser.setDownloadBehavior", {
+                    "behavior": "allowAndName", "downloadPath": private, "eventsEnabled": True,
+                })
+                row.get_by_text("下载", exact=True).click()
+                for _ in range(90):
+                    page.wait_for_timeout(1000)
+                    if len(downloads) > 1:
+                        raise ValueError("ambiguous browser downloads")
+                    if not downloads:
+                        continue
+                    guid, filename = next(iter(downloads.items()))
+                    if not re.fullmatch(r"[0-9a-fA-F-]{32,36}", guid) or not filename.lower().endswith(".xlsx"):
+                        raise ValueError("unexpected workbook download")
+                    source = Path(private) / guid
+                    if source.is_file() and not source.is_symlink() and is_zipfile(source):
+                        with source.open("rb") as src, destination.open("xb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        return
+                raise RuntimeError("no completed Laike download in isolated directory")
+            finally:
+                try:
+                    session.send("Browser.setDownloadBehavior", {"behavior": "default"})
+                finally:
+                    session.detach()
+
     from playwright.sync_api import Error as BrowserError
 
     clicked = time.time()
