@@ -1,3 +1,4 @@
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ApiRequestError,
@@ -439,6 +440,7 @@ function FinanceBillingWorkspace({
         title={title}
       />
 
+      <DailyCommissionPanel view={feeDirection === "PROMOTION" ? "promotion" : "management"} month={month} />
       <ResourceNotice analysis loading={resourceBusy} error={periodBlocked ? undefined : financeResource.error} />
       <MetricStrip
         className={`finance-metric-grid ${feeDirection === "MANAGEMENT" ? "finance-metric-grid--four" : ""}`}

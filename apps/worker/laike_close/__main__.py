@@ -85,7 +85,7 @@ def status(session, month):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("probe", "status", "copy-report"))
+    parser.add_argument("command", choices=("probe", "status", "daily-status", "copy-report"))
     parser.add_argument("--month", required=True)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -102,6 +102,10 @@ def main():
         return
     factory = get_session_factory()
     with factory() as session:
+        if args.command == "daily-status":
+            from .audit import check_store_access
+            print(json.dumps(check_store_access(session, args.month), sort_keys=True))
+            return
         result, path = status(session, args.month)
         if args.command == "copy-report":
             if args.out is None or path is None or not result["month_complete"] or not args.out.is_absolute():

@@ -1,10 +1,10 @@
-# 当前执行 DYDATA-142 来客月结与接口复核（2026-12-17）
+# 当前执行 DYDATA-142 来客月结与每日分佣预估（2026-12-21）
 
 [主计划](delivery-plans/main-delivery-plan-dydata-142.md)、[任务看板](delivery-plans/task-kanban-dydata-142.md)、[子计划](delivery-plans/sub-delivery-plan-dydata-142-T1.1-laike.md)
 
 S4 / T1.1 进行中。按核销月冻结来源，独立复核，逐店对平再发布。门店自行确认。[DYDATA-142](https://linear.app/keith-lim/issue/DYDATA-142)
 
-已完成本地月结、同版表格与门店明细联测。依[启用与回读](../api/laike-month-close.md)继续核实服务器登录、生产预演、配置和正式回读。未切换线上月结。
+日常预估按最近一次完整名册，月底按冻结版本。已完成本地月结、同版表格与门店明细联测。依[启用与回读](../api/laike-month-close.md)验证导出、定时任务、真实补跑及授权，部署证据与月末验收分开记录。
 
 # 当前执行 DYDATA-131 全国门店月榜（2026-12-06）
 

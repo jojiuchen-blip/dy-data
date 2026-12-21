@@ -109,13 +109,15 @@ def build(session: Session, publication_id: str, months: tuple[str, ...], readin
                 or (close is not None and row["store_id"] in close["published_store_ids"])
             )
             if row["fee_direction"] == 1:
-                if paid_at is not None:
+                if month >= "2026-12":
+                    add_amount(month, row, is_formal, "sales_commission_base_cent", row["base_amount_cent"])
+                elif paid_at is not None:
                     paid_at = paid_at if paid_at.tzinfo is not None else paid_at.replace(tzinfo=UTC)
                     paid_month = paid_at.astimezone(period_readiness.SHANGHAI).strftime("%Y-%m")
                     add_amount(paid_month, row, is_formal, "sales_commission_base_cent", row["base_amount_cent"])
                 add_amount(month, row, is_formal, "promotion_month_fee_cent", row["fee_amount_cent"])
             elif row["fee_direction"] == 2:
-                verify_month = row["verification_month"]
+                verify_month = month if month >= "2026-12" else row["verification_month"]
                 if verify_month is None and row["source_kind"] == "result":
                     verify_month = month
                 add_amount(verify_month, row, is_formal, "verified_commission_base_cent", row["base_amount_cent"])

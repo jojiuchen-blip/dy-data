@@ -1,3 +1,4 @@
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { FormEvent, useEffect, useState } from "react";
 import { downloadFinanceOrderDetails, fetchFinanceOrderDetails } from "../api/client";
 import { Button } from "../components/Button";
@@ -283,6 +284,7 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
         <Button disabled={!resource.data || resourceBusy || Boolean(resource.error)} loading={exportState === "loading"} onClick={handleExport} variant="primary">{exportState === "loading" ? "导出中" : "导出全部命中结果"}</Button>
       </section>
 
+      <DailyCommissionPanel view="finance" month={query.month} direction={feeDirection.toLowerCase()} q={query.q} />
       <div className="finance-guidance" role="note">
         <strong>导出文件包含全部底层字段。</strong>
         <span>页面表头、筛选、总数和导出使用同一服务端查询口径。</span>

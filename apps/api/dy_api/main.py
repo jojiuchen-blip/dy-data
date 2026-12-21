@@ -203,6 +203,7 @@ def _is_structured_contract_path(path: str) -> bool:
             "/api/v1/admin/product-sync-runs",
             "/api/v1/meta/filters",
             "/api/v1/dashboard/store-ranking",
+            "/api/v1/daily-commission/",
             "/api/v1/order-fee-details",
             "/api/v1/store-settlements",
             "/api/v1/store-invoice-status",

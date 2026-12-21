@@ -1,3 +1,5 @@
+import { currentEstimateMonth } from "../utils/statementMonth";
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { useEffect, useState } from "react";
 import { fetchCommissionRanking, fetchSettlementFilterMeta } from "../api/client";
 import { DataTable, type Column } from "../components/DataTable";
@@ -118,7 +120,7 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
     sortOrder: undefined,
   }), [periodKey, productType, activeProductType, searchQuery, rankingBasis]);
 
-  const monthOptions = [...new Set([periodKey, ...(meta?.commissionRankingMonths ?? []), ...(meta?.statementMonths ?? [])])];
+  const monthOptions = [...new Set([periodKey, currentEstimateMonth(), ...(meta?.commissionRankingMonths ?? []), ...(meta?.statementMonths ?? [])])];
   const productOptions = [...new Set(["all", ...(meta?.commissionRankingProductTypes ?? []), activeProductType])];
   const ranking = rankingResource.data?.data;
   const rows = ranking?.list ?? [];
@@ -183,11 +185,13 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
           options={METRICS.map(({ value, label }) => ({ value, label }))}
         />
       </FilterBar>
+      <DailyCommissionPanel view="ranking" month={periodKey} productType={activeProductType} q={searchQuery}
+        sort={rankingBasis === "SALES_BASE_MONTH" ? "promotion_base" : rankingBasis === "VERIFIED_BASE_MONTH" ? "management_base" : "promotion"}>
       {ranking || periodBlocked ? (
         <>
           <MetricStrip columns={3} className="store-summary-metrics" ariaLabel="当月分佣指标">
             {METRICS.map(({ key, label, period }) => (
-              <MetricCard key={key} label={label} value={displayAmount(totals?.[key])} meta={period} />
+              <MetricCard key={key} label={label} value={displayAmount(totals?.[key])} meta={periodKey >= "2026-12" ? "按核销月" : period} />
             ))}
           </MetricStrip>
           <SectionCard className="content-section" title="门店排名" description={ranking ? `共 ${ranking.total} 家门店` : undefined}>
@@ -214,6 +218,7 @@ export function StoreRankingPage({ searchParams }: StoreRankingPageProps) {
           </SectionCard>
         </>
       ) : null}
+      </DailyCommissionPanel>
     </div>
   );
 }

@@ -32,6 +32,13 @@ _CLUE_TASK_SOURCES = (
     "settlement_order_details", "dim_store_poi_mappings", "dim_stores",
 )
 MODULE_SOURCE_TABLES: dict[str, tuple[str, ...]] = {
+    "daily-commission": (
+        "dim_stores", "dim_store_poi_mappings", "dim_sku_product_rules", "raw_douyin_orders",
+        "raw_douyin_order_coupons", "raw_douyin_verify_records", "douyin_refund_event", "raw_douyin_refund_records",
+        "sku_fee_rule", "settlement_scope_rule", "dim_non_commission_owner_accounts", "clue_center_orders",
+        "account_qualification_observation", "account_qualification_snapshot", "monthly_store_evidence_snapshot",
+        "settlement_month_close", "settlement_fee_result", "settlement_fee_result_current", "settlement_fee_adjustment",
+    ),
     "douyin-ranking": _CLUE_TASK_SOURCES + (
         "dim_aweme_accounts", "raw_aweme_bindings",
         "ranking_store_org_history", "ranking_area_corrections", "ranking_store_eligibility", "ranking_lead_org_bindings",
@@ -61,6 +68,7 @@ _SNAPSHOT_COMMON_TABLES = (
     "dashboard_publication_runs", "dashboard_publication_heads",
 )
 _SNAPSHOT_EXTRA_TABLES: dict[str, tuple[str, ...]] = {
+    "daily-commission": (),
     "douyin-ranking": ("dashboard_ranking_lead_bindings", "dashboard_ranking_info"),
     "sales": (),
     "clue-overview": (),
@@ -136,6 +144,7 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
         # Observe the first successful post-rollout head even if its sources
         # stayed unchanged. Earlier availability has no durable timestamp.
         payload["statement_visibility"] = "v1"
+        payload["commission_period"] = "redemption-and-posted-adjustments-from-2026-12"
     if module == "douyin-ranking":
         # A rebuild dependency, not a wire-format change: old complete heads
         # remain readable until a new immutable ranking is ready.

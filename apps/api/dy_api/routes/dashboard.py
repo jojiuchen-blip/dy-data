@@ -753,6 +753,40 @@ def commission_rules_summary(
     }
 
 
+@router.get("/daily-commission/{view}")
+def daily_commission_view(
+    request: Request, view: str, month: str, store_id: str | None = Query(default=None, alias="storeId"),
+    day: date | None = None, direction: str | None = None,
+    product_type: str = Query(default="all", alias="productType", max_length=128),
+    q: str = Query(default="", max_length=255), sort: str = "promotion",
+    page: int = Query(default=1, ge=1), page_size: int = Query(default=20, alias="pageSize", ge=1, le=50),
+    publication_id: str | None = Query(default=None, max_length=64),
+    current_user: AuthContext = Depends(get_current_user), store=Depends(get_data_store),
+):
+    from apps.api.dy_api.dashboard_publications import daily
+    from apps.api.dy_api.dashboard_publications.schema import heads
+
+    _validate_month(month, "month", request)
+    _validate_enum(view, daily.VIEWS.keys(), "view", request)
+    _validate_enum(sort, ("promotion", "promotion_base", "management_base"), "sort", request)
+    if direction:
+        _validate_enum(direction, ("promotion", "management"), "direction", request)
+    if view == "store" and not store_id:
+        raise HTTPException(422, detail="请选择门店")
+    if store_id:
+        _require_billing_store_scope(current_user, store_id, request)
+    scope = None if current_user.has_global_data_access else tuple(current_user.store_ids)
+    session = _billing_session(store, request)
+    module = "daily-commission-" + month
+    if not publication_id and not session.scalar(select(heads.c.publication_id).where(heads.c.module == module)):
+        return _reporting_success(request, {"status": "pending", "month": month})
+    with publication_read(session, module, publication_id) as publication:
+        data = daily.read(session, publication, view=view, month=month, scope=scope, store_id=store_id,
+                          formal=_visible_billing_statement_condition(), page=page, page_size=page_size,
+                          day=day, direction=direction, product_type=product_type, search=q.strip(), sort=sort)
+    return attach_publication(_reporting_success(request, data), publication)
+
+
 @router.get("/store-settlements")
 def list_store_settlements(
     request: Request,

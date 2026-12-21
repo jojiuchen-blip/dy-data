@@ -234,6 +234,7 @@ def publish_module(
     shared_lock_keys: tuple[int, ...] = (), force: bool = False,
     statement_timeout_ms: int = 120000, refresh_on_interval: bool = False,
     snapshot_tables: tuple[str, ...] = (),
+    refresh_at: datetime | None = None,
 ) -> Publication | None:
     """Build in REPEATABLE READ; commit facts, success and head atomically.
 
@@ -361,7 +362,7 @@ def publish_module(
                     statistics = {**statistics, "task_metrics_contract": TASK_METRICS_CONTRACT_VERSIONS[module]}
                 if snapshot_mode:
                     statistics = {**statistics, "source_advanced_during_build": source_advanced}
-                next_refresh_at = published_at if source_advanced else published_at + REFRESH_INTERVAL
+                next_refresh_at = published_at if source_advanced else (utc(refresh_at) or published_at + REFRESH_INTERVAL)
                 session.execute(update(runs).where(runs.c.id == publication_id).values(
                     status="success", published_at=published_at, data_as_of=observed,
                     next_refresh_at=next_refresh_at,

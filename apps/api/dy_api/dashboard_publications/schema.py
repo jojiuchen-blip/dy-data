@@ -1,5 +1,7 @@
 """Shared sidecar DDL. Production creation belongs exclusively to Alembic."""
 
+import sqlalchemy as sa
+
 from sqlalchemy import (
     BigInteger, CheckConstraint, Column, DateTime, ForeignKeyConstraint, Index,
     JSON, MetaData, String, Table, Text, UniqueConstraint,
@@ -47,3 +49,16 @@ source_counters = Table(
     Column("generation", BigInteger, nullable=False, default=0),
     Column("changed_at", DateTime(timezone=True), nullable=False),
 )
+
+daily_commission = Table(
+    "dashboard_publication_daily_commission", metadata,
+    sa.Column("publication_id", sa.String(64), sa.ForeignKey("dashboard_publication_runs.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("store_id", sa.Text(), primary_key=True),
+    sa.Column("direction", sa.String(12), primary_key=True),
+    sa.Column("coupon_id", sa.Text(), primary_key=True),
+    sa.Column("day", sa.Date(), primary_key=True),
+    sa.Column("base_cent", sa.BigInteger(), nullable=False),
+    sa.Column("fee_cent", sa.BigInteger(), nullable=False),
+    sa.Column("detail", sa.JSON(), nullable=False),
+)
+Index("ix_daily_commission_date", daily_commission.c.publication_id, daily_commission.c.day)

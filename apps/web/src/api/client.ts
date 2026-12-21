@@ -1343,6 +1343,28 @@ function mockCommissionRankingResponse({
   };
 }
 
+export type EstimateView = "ranking" | "store" | "details" | "management" | "promotion" | "finance" | "status";
+export type EstimateAmounts = {
+  promotion: number; management: number; promotionLatest: number; managementLatest: number;
+  promotionBase: number; managementBase: number;
+};
+export interface EstimateRow extends EstimateAmounts {
+  storeId: string; store: string; rank: number; day: string; seller: string; handle: string;
+  direction: string; orderId: string; couponId: string; product: string; verifiedAt: string; channel: string;
+  baseCent: number; rate: string; feeCent: number;
+}
+interface EstimateResponse {
+  status: "pending" | "formal" | "estimate";
+  through: string; rosterAt: string; stores?: number; matched?: number; coverageDays?: number;
+  list: EstimateRow[]; totals: EstimateAmounts; total: number; page: number; pageSize: number;
+  reasons?: Record<string, number>; hasFormal?: boolean;
+}
+export function fetchDailyCommission(view: EstimateView, query: QueryParams): Promise<ApiLoadResult<EstimateResponse>> {
+  return requestJson<EstimateResponse>(`/daily-commission/${view}`, query).then(
+    (response) => ({ ...response, usingMock: false }),
+  );
+}
+
 export function fetchCommissionRanking(query: CommissionRankingQuery): Promise<ApiLoadResult<CommissionRankingData>> {
   return withMockFallback(
     () => requestJson<CommissionRankingData>("/dashboard/store-ranking/commission", { ...query }),

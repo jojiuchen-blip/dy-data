@@ -95,6 +95,12 @@ def test_frozen_migration_has_no_runtime_import_and_matches_final_schema(monkeyp
     spec.loader.exec_module(commission)
     monkeypatch.setattr(commission, "op", operations)
     commission.upgrade()
+    path = ROOT / "alembic/versions/20261221_0079_daily_commission.py"
+    spec = importlib.util.spec_from_file_location("publication_migration_0079", path)
+    daily = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(daily)
+    monkeypatch.setattr(daily, "op", operations)
+    daily.upgrade()
     assert set(frozen.tables) == set(metadata.tables)
     # Later additive migrations own these counters; the 0063 DDL stays frozen.
     later_sources = {
@@ -103,6 +109,7 @@ def test_frozen_migration_has_no_runtime_import_and_matches_final_schema(monkeyp
         "raw_douyin_refund_records", "douyin_refund_event",
         "clue_order_status_events",
         *trial.SOURCE_TABLES,
+        *daily.SOURCE_TABLES,
     }
     assert later_sources <= set(SOURCE_TABLES)
     assert set(migration().SOURCE_TABLES_0063) == set(SOURCE_TABLES) - later_sources
@@ -183,7 +190,7 @@ def test_clean_and_populated_full_postgres_chain_upgrade(full_pg_stack, populate
             session.commit()
     command.upgrade(config, "head")
     with Session(engine) as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261211_0078"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261221_0079"
         assert session.scalar(text("SELECT count(*) FROM dashboard_publication_source_counters")) == len(SOURCE_TABLES)
         assert source_fingerprint(session, "sales")
         if populated:
@@ -221,7 +228,7 @@ def test_production_0071_upgrades_to_monthly_evidence_and_trial(full_pg_stack):
 
     command.upgrade(config, "head")
     with Session(engine) as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261211_0078"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261221_0079"
         assert session.get(DimStore, "pre-trial-store").store_name == "Original Store"
     schema = inspect(engine)
     assert {"monthly_store_evidence_snapshot", "dashboard_publication_fee_trial"} <= set(schema.get_table_names())

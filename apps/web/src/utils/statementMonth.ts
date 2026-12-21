@@ -34,6 +34,11 @@ export function previousShanghaiStatementMonth(now = new Date()): string {
   return `${previous.getUTCFullYear()}-${String(previous.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
+export function currentEstimateMonth(now = new Date()): string {
+  const { year, month } = shanghaiYearMonth(now);
+  return `${year}-${String(month).padStart(2, "0")}`;
+}
+
 /**
  * Mirror the selected period into the address bar.
  *

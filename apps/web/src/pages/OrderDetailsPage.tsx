@@ -1,3 +1,5 @@
+import { currentEstimateMonth } from "../utils/statementMonth";
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { initialStatementMonth } from "../utils/statementMonth";
 import { replaceBusinessFiltersInUrl } from "../utils/businessFilters";
 import { useEffect, useMemo, useState } from "react";
@@ -234,18 +236,21 @@ export function OrderDetailsPage({ searchParams }: OrderDetailsPageProps) {
       </div>
       {directionIsFrozen ? <p className="muted-copy">当前明细绑定了具体费用行、费率和规则版本；如需查看另一费用类型，请返回单店分账选择对应汇总行。</p> : null}
       <FilterBar className="filter-bar--compact detail-filter-bar detail-filter-bar--single-line">
-        <SelectField disabled={hasStatementSource || directionIsFrozen} label="账期" value={normalizedContext?.month ?? month} onChange={(value) => { setMonth(value); setPage(1); }} options={Array.from(new Set([normalizedContext?.month ?? month, ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))} />
+        <SelectField disabled={hasStatementSource || directionIsFrozen} label="账期" value={normalizedContext?.month ?? month} onChange={(value) => { setMonth(value); setPage(1); }} options={Array.from(new Set([normalizedContext?.month ?? month, currentEstimateMonth(), ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))} />
         <SelectField disabled={hasStatementSource || directionIsFrozen || !meta} label="商品类型" value={productType} onChange={(value) => { setProductType(value); setPage(1); }} options={Array.from(new Set(["all", ...(meta?.productTypes ?? []), productType])).map((value) => ({ value, label: value === "all" ? "全部商品" : value }))} />
         <SelectField label="销售月份" value={saleMonth} onChange={(value) => { setSaleMonth(value); setPage(1); }} options={[{ value: "", label: "全部" }, ...(meta?.saleMonths ?? []).map((value) => ({ value, label: value }))]} />
         <SelectField label="核销月份" value={verifyMonth} onChange={(value) => { setVerifyMonth(value); setPage(1); }} options={[{ value: "", label: "全部" }, ...(meta?.verifyMonths ?? []).map((value) => ({ value, label: value }))]} />
         <SelectField label="数据状态" value={dataStatus} onChange={(value) => { setDataStatus(value); setPage(1); }} options={[{ value: "", label: "全部" }, { value: "VALID", label: "有效" }, { value: "ADJUSTED", label: "有调整" }, { value: "BLOCKED", label: "数据阻断" }, { value: "LOCKED", label: "已锁账" }]} />
         <FilterField label="搜索"><FieldInput value={queryText} placeholder="订单、券码、带货昵称、抖音号或商品" onChange={(event) => { setQueryText(event.target.value); setPage(1); }} /></FilterField>
       </FilterBar>
+      <DailyCommissionPanel view="details" month={hasStatementSource || directionIsFrozen ? "" : month}
+        direction={feeDirection.toLowerCase()} storeId={storeId} productType={productType} q={queryText}>
       <section className="content-section content-section--data-workspace">
         <div className="section-title"><div><h2>明细记录</h2><p>{details ? `${details.total} 条 · ${details.context.feeRates.length} 种费率 · ${details.context.ruleVersions.length} 个版本` : hasSourceContext ? "正在读取来源上下文" : "正在读取当前授权范围"}</p></div><div className="section-title-actions"><Button type="button" icon="fileDownload" size="sm" loading={exporting} disabled={exporting || !details?.total} onClick={handleExportOrders}>{exporting ? "导出中" : "导出"}</Button></div></div>
         {exportError ? <p className="export-error" role="status">{exportError}</p> : null}
         {!details && (metaResource.loading || detailsResource.loading) ? <ResourcePanel>正在加载订单费用明细…</ResourcePanel> : !details ? <ResourcePanel tone="error">{errorText(detailsError, hasSourceContext)}{hasSourceContext ? <><br /><Button type="button" variant="text" onClick={() => navigate(returnHref)}>返回单店分账</Button></> : null}</ResourcePanel> : rows.length ? <><DataTable columns={columns} rows={rows} stickyHeader="container" tableClassName="data-table--details" /><TablePagination page={details.page} pageSize={details.pageSize} total={details.total} totalPages={Math.max(1, Math.ceil(details.total / details.pageSize))} rowsOnPage={rows.length} loading={detailsResource.loading} onPageChange={setPage} /></> : <ResourcePanel>当前筛选下没有费用记录。</ResourcePanel>}
       </section>
+      </DailyCommissionPanel>
     </div>
   );
 }
