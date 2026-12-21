@@ -1,88 +1,123 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-access-review'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 8
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-142 Verify per-store page access and deliver a sealed owner report
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se' > "$RUNNER_TEMP/check.sealed"
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
+          exec 9>/run/dy-dashboard-release.lock
+          flock -n 9
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          test "$(id -u)" = 0
+          envfile=/opt/dy-dashboard/env/production.env
+          test -f "$envfile" && test ! -L "$envfile"
+          DY_WEB_BASE_URL="$(docker exec dy-dashboard-api-1 python -c 'import os;print(os.environ["DY_WEB_BASE_URL"])')"
+          export DY_WEB_BASE_URL
+          test -n "$DY_WEB_BASE_URL"
+          compose(){ docker compose --env-file "$envfile" -f deploy/compose.yaml "$@"; }
+          compose config --quiet 2>/dev/null || { echo 'result142 compose_not_ready'; exit 3; }
+          python3 - <<'PY'
+          import json,pathlib
+          r=json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          if r.get('environment')!='production' or r.get('worker_started') is not True or r["sha"]!='9cb6849e34f785b12c27ff8fb14e26a18e008330':raise SystemExit('release mismatch')
+          print('result142 release_verified')
+          PY
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-api-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-worker-1)" = healthy
+          test "$(docker inspect --format '{{.State.Health.Status}}' dy-dashboard-publication-worker-1)" = healthy
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import logging
+          from collections import defaultdict, Counter
+          from sqlalchemy import select,text
+          from dy_api.auth import user_store_ids
+          from apps.api.dy_api.access_control import effective_page_keys
+          from apps.api.dy_api.models import User,DimStore
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.dashboard_publications.schema import daily_commission as lines,runs
+          from apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication
+          def private_summary(report):
+           import base64,json,zlib,os
+           from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey,X25519PrivateKey
+           from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+           from cryptography.hazmat.primitives import hashes
+           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+           context=b'DYDATA-142 monthly coverage'
+           sender=X25519PrivateKey.generate()
+           recipient=X25519PublicKey.from_public_bytes(base64.b64decode('bho3wkTAzUZJFM9ot0Uot5p3ZcL3agf5uNi/VKHjazQ='))
+           nonce=os.urandom(12)
+           key=HKDF(algorithm=hashes.SHA256(), length=32, salt=nonce, info=context).derive(sender.exchange(recipient))
+           encoded=zlib.compress(json.dumps(report,ensure_ascii=False).encode())
+           envelope=sender.public_key().public_bytes_raw()+nonce+AESGCM(key).encrypt(nonce,encoded,context)
+           print("result142 evidence",base64.b64encode(envelope).decode(),flush=True)
+          logging.disable(logging.CRITICAL)
+          with get_session_factory()() as db:
+           db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+           db.execute(text("SET LOCAL statement_timeout='30s'"))
+           pub=resolve_publication(db,"daily-commission-2026-12")
+           stats=db.scalar(select(runs.c.stats_json).where(runs.c.id==pub.id))
+           if stats.get('through')!='2026-12-20':raise SystemExit(1)
+           counters=defaultdict(Counter)
+           for line in db.execute(select(lines).where(lines.c.publication_id==pub.id)).mappings():
+            c=counters[line["store_id"]]
+            direction=line['direction']
+            c[direction]+=1
+            c[direction+"_cent"]+=line['fee_cent']
+            if line["day"].isoformat()==stats['through']:
+             c[direction+"_last"]+=line['fee_cent']
+           if len(counters)!=stats["stores"] or sum(c["promotion"]+c["management"] for c in counters.values())!=stats['rows']:raise SystemExit(2)
+           mapped=set()
+           can=defaultdict(set)
+           for u in db.scalars(select(User).where(User.role=="store")):
+            if u.store_scope_mode=="all":continue
+            ids=set(user_store_ids(db,u.user_id))&set(counters)
+            mapped.update(ids)
+            if ids and u.status=="active" and u.is_initialized and u.password_hash:
+             pages=effective_page_keys(db,u)
+             for id in ids:can[id].update(pages)
+           records=[]
+           for st in db.scalars(select(DimStore).where(DimStore.store_id.in_(list(counters)))):
+            sid=st.store_id
+            c=counters[sid]
+            records.append([st.standard_province or "",st.standard_city or "",st.store_name,st.service_store_code or "",sid,
+                            sid in mapped,"B02" in can[sid],"B03" in can[sid],c["promotion"],c["management"],
+                            c["promotion_cent"],c["management_cent"],c["promotion_last"],c["management_last"]])
+           if len(records)!=len(counters):raise SystemExit(3)
+           private_summary(records)
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+
+          grep -q '^result142 evidence ' "$RUNNER_TEMP/check.sealed"
+      - name: Transfer the sealed verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: access-review-sealed
+          path: ${{ runner.temp }}/check.sealed
+          retention-days: 1
+          if-no-files-found: error
