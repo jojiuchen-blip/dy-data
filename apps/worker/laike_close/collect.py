@@ -84,14 +84,18 @@ def _query_count(page, label, start, last):
         if page.get_by_role("textbox", name="核销门店", exact=True).input_value() != "全部门店":
             raise ValueError("not all verification stores selected")
     else:
+        from playwright.sync_api import expect
+
         date_field = page.get_by_placeholder("开始日期 ~ 结束日期", exact=True)
         # The text field is read-only. Laike routes pointer events to the
         # range picker's wrapper, including its calendar icon.
         date_field.locator("..").click()
         _range(page, start, last, confirm=False)
-        selected = re.findall(r"\d{4}/\d{2}/\d{2}", date_field.input_value().replace("-", "/"))
-        if selected != [day.strftime("%Y/%m/%d") for day in (start, last)]:
-            raise ValueError("monthly date selection not confirmed")
+        # The picker closes before the controlled input has committed its new value.
+        values = [day.strftime("%Y/%m/%d").replace("/", r"[-/]") for day in (start, last)]
+        expect(date_field).to_have_value(
+            re.compile(r"^\s*" + values[0] + r"\s*[~～至]\s*" + values[1] + r"\s*$"), timeout=10000,
+        )
     page.get_by_role("button", name="查询", exact=True).click()
     _count_label(page).first.wait_for()
 
