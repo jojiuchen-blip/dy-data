@@ -1,88 +1,102 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-picker-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 8
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
-        run: |
-          set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
       - uses: actions/checkout@v4
         with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
+          ref: 3145a7f98a5fe3f5f64317cc71eee4637931ba73
+          persist-credentials: false
+      - name: DYDATA-142 Check the sales calendar selection without requesting an export
+        shell: bash
         run: |
           set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          { printf "payload='%s'\n" "$(git archive --format=tar.gz HEAD apps/worker/laike_close | base64 -w0)"; cat <<'REMOTE'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          umask 077
+          { printf 'payload="%s"\n' "$payload"; cat <<'PY'
+          import apps.worker,tempfile,base64,tarfile,io,logging,traceback,os
+          from datetime import date
+          logging.disable(logging.CRITICAL)
+          try:
+           with tempfile.TemporaryDirectory() as root:
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(payload))) as b: b.extractall(root,filter='data')
+            apps.worker.__path__.insert(0,root+'/apps/worker')
+            from apps.worker.laike_close.daily_source import capture
+            from apps.api.dy_api.db import get_session_factory
+            from apps.worker.laike_close import collect
+            import re
+            def private_summary(report):
+             import base64,json,zlib,os
+             from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey,X25519PrivateKey
+             from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+             from cryptography.hazmat.primitives import hashes
+             from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+             context=b'DYDATA-142 monthly coverage'
+             sender=X25519PrivateKey.generate()
+             recipient=X25519PublicKey.from_public_bytes(base64.b64decode('bho3wkTAzUZJFM9ot0Uot5p3ZcL3agf5uNi/VKHjazQ='))
+             nonce=os.urandom(12)
+             key=HKDF(algorithm=hashes.SHA256(), length=32, salt=nonce, info=context).derive(sender.exchange(recipient))
+             encoded=zlib.compress(json.dumps(report,ensure_ascii=False).encode())
+             envelope=sender.public_key().public_bytes_raw()+nonce+AESGCM(key).encrypt(nonce,encoded,context)
+             print("result142 evidence",base64.b64encode(envelope).decode(),flush=True)
+            from playwright.sync_api import sync_playwright
+            from datetime import datetime
+            with collect.browser_export_active(),sync_playwright() as pw:
+             b=pw.chromium.connect_over_cdp(collect.resolve_playwright_cdp_url(os.environ['BROWSER_CDP_URL']),timeout=30000)
+             p=b.contexts[0].new_page()
+             p.set_default_timeout(20000)
+             try:
+              p.goto(collect.ORDER_PAGE,wait_until='domcontentloaded')
+              p.get_by_role("button",name="导出工具",exact=True).wait_for()
+              group,=collect.parse_qs(collect.urlsplit(p.url).query)["groupid"]
+              collect._assert_group(p,group)
+              p.get_by_text("成交明细", exact=True).click()
+              field=p.get_by_placeholder("开始日期 ~ 结束日期",exact=True)
+              def dates(s):
+               return re.findall(r'\d{4}[-/年.]\s*\d{1,2}[-/月.]\s*\d{1,2}',s)
+              def state():
+               return dict(dates=dates(field.input_value()),parent=dates(field.locator("../..").inner_text()),format=re.sub(r'[^\s~至～年月日/.:—\-]', 'x', field.input_value())[:64],shown=p.locator(".byted-date-view:visible").count(),ok=p.get_by_role("button",name="确定",exact=True).count(),query=p.get_by_role("button",name="查询",exact=True).count())
+              out=[state()]
+              field.locator("..").click()
+              collect._range(p,datetime(2026,12,1),datetime(2026,12,20,23,59,59),confirm=False)
+              out.append(state())
+              p.wait_for_timeout(1500)
+              out.append(state())
+              if out[-1]["ok"]==1 and out[-1]["shown"]>0:
+               p.get_by_role("button",name="确定",exact=True).click()
+               p.wait_for_timeout(500)
+               out.append(state())
+              private_summary(out)
+             finally:
+              p.close()
+          except Exception as exc:
+           print("result142 reason",[s for s in ("strict mode violation","ambiguous","not independently","required","expected","mismatch","failed","incomplete","missing","not all","no completed","no fresh","invalid","conflict","detached","intercepts","too many") if s in str(exc)],flush=True)
+           print('result142 failed',type(exc).__name__,[(os.path.basename(x.filename),x.lineno) for x in traceback.extract_tb(exc.__traceback__) if 'laike_close' in x.filename or 'stdin' in x.filename][-12:],flush=True)
+           raise SystemExit(1)
+          PY
+          } | docker exec -i dy-dashboard-worker-1 python - 2>/dev/null
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          } | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
