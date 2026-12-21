@@ -157,14 +157,26 @@ def _download(page, group, title, destination, since):
 
 
 def export_month(month, directory, *, now):
-    from playwright.sync_api import sync_playwright
-
     group = os.environ["LAIKE_CLOSE_GROUP_ID"]
     merchant = os.environ["LAIKE_CLOSE_MERCHANT_ID"]
     if not (group.isdecimal() and merchant.isdecimal()):
         raise ValueError("missing configured Laike account")
     start, end = bounds(month)
+    counts = download_range(directory, group, start, end)
+    return record(directory, month, exported=now, merchant=merchant,
+                  expected_rows=counts[0], orders_count=counts[1])
+
+
+def download_range(directory, group, start, end):
+    """Export the month to an exclusive boundary, including all changed vouchers."""
+    from playwright.sync_api import sync_playwright
+
     last = end - timedelta(seconds=1)
+    if (not group.isdecimal() or start.day != 1 or start >= end
+            or start.strftime("%Y-%m") != last.strftime("%Y-%m")
+            or start.time() != datetime.min.time() or end.time() != datetime.min.time()
+            or end > datetime.now(SH)):
+        raise ValueError("invalid Laike export interval")
     counts = []
     with browser_export_active(), sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(resolve_playwright_cdp_url(os.environ["BROWSER_CDP_URL"]))
@@ -204,8 +216,7 @@ def export_month(month, directory, *, now):
                 counts.append(int(re.sub(r"\D", "", count.inner_text())))
         finally:
             page.close()
-    return record(directory, month, exported=now, merchant=merchant,
-                  expected_rows=counts[0], orders_count=counts[1])
+    return counts
 
 
 def due(now):

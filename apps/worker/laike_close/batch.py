@@ -65,6 +65,7 @@ class Sale:
     returned: int | None = None
     returned_at: str = ""
     status: str = ""
+    ordered: str = ""
 
 
 def _units(value):
@@ -96,7 +97,8 @@ def order_rows(path: Path, month: str) -> list[Sale]:
             seen.append(Sale(number, row["订单编号"].strip(), str(row.get("成交渠道") or "").strip(),
                              codes, cents(row.get("订单实收")), _units(row.get("购买数量")),
                              _units(row.get("退款券数")) if returned_at else None,
-                             returned_at.isoformat() if returned_at else "", str(row.get("订单状态") or "")))
+                             returned_at.isoformat() if returned_at else "", str(row.get("订单状态") or ""),
+                             at.isoformat()))
         return seen
     finally:
         workbook.close()
