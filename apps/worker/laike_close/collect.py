@@ -76,7 +76,9 @@ def _query_count(page, label, start, last):
             raise ValueError("not all verification stores selected")
     else:
         date_field = page.get_by_placeholder("开始日期 ~ 结束日期", exact=True)
-        date_field.click()
+        # The text field is read-only. Laike routes pointer events to the
+        # range picker's wrapper, including its calendar icon.
+        date_field.locator("..").click()
         _range(page, start, last, confirm=False)
         if not all(day.strftime("%Y/%m/%d") in date_field.input_value() for day in (start, last)):
             raise ValueError("monthly date selection not confirmed")
