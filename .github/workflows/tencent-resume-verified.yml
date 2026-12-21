@@ -1,88 +1,66 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: laike-export-progress-check
   cancel-in-progress: false
 jobs:
-  resume:
+  laike-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-142-release-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 6
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-142 Check server service health and candidate migrations without writing
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
+          umask 077
           cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          m = json.loads(pathlib.Path('/opt/dy-dashboard/logs/last-deploy.json').read_text())
+          print('result142 released',m.get('sha')=='9cb6849e34f785b12c27ff8fb14e26a18e008330' and m.get('worker_started') is True)
+          available=subprocess.check_output(['docker','ps','--format','{{.Names}}']).decode().splitlines()
+          for label in ('api','web','worker','publication-worker','browser','postgres'):
+           name='dy-dashboard-'+label+'-1'
+           if name not in available:
+            print('result142 service_not_running',label)
+            continue
+           fmt='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}'
+           state=subprocess.check_output(['docker','inspect','-f',fmt,name]).decode().strip()
+           if state in ('starting','unhealthy','healthy','running'):print('result142 service',label,state)
+          print('result142 active_migration',any('dy-dashboard-migrate-run-' in s for s in available))
+          print('result142 active_publication',any('dy-dashboard-publication-worker-run-' in s for s in available))
+          PY
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import os,logging
+          from pathlib import Path
+          from sqlalchemy import text
+          from apps.api.dy_api.db import get_session_factory
+          logging.disable(logging.CRITICAL)
+          with get_session_factory()() as db:
+           db.execute(text("SET TRANSACTION READ ONLY"))
+           db.execute(text("SET LOCAL statement_timeout='3s'"))
+           print('result142 migration_ready',db.scalar(text("select version_num from alembic_version"))=='20261221_0079')
+           print('result142 no_december_statement',db.scalar(text("SELECT to_regclass('settlement_statement')")) is not None and db.scalar(text("SELECT COUNT(*) FROM settlement_statement WHERE statement_month='2026-12'"))==0)
+          print("result142 worker_files",Path("apps/worker/laike_close/daily.py").exists(),"daily_from",os.getenv("LAIKE_DAILY_FROM")=='2026-12',"monthly_from",os.getenv("LAIKE_CLOSE_FROM")=='2026-12')
+          print("result142 daily_receipt",(Path(os.environ["BROWSER_EXPORT_ARTIFACT_DIR"])/"daily-commission"/"2026-12-20"/"receipt.json").is_file())
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
