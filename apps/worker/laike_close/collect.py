@@ -288,12 +288,11 @@ def download_range(directory, group, start, end, *, discover=None):
                 title = f"{prefix}-{start:%Y-%m-%d}_{last:%Y-%m-%d}"
                 # The list can still be displaying the previous query total
                 # immediately after clicking '查询'. Re-read after export.
-                history = browser.contexts[0].new_page()
-                try:
-                    _download(history, group, title, directory / file, requested)
-                finally:
-                    history.close()
+                # Keep one managed tab throughout. The order page may close
+                # auxiliary targets while the export task is being created.
+                page.wait_for_timeout(3000)
                 counts.append(_count(page))
+                _download(page, group, title, directory / file, requested)
         finally:
             page.close()
     return counts
