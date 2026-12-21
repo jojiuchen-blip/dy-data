@@ -46,6 +46,42 @@ def test_daily_boundary_and_restart(monkeypatch):
     assert daily.target(datetime(2027, 1, 1, 8, tzinfo=SH)) == date(2026, 12, 31)
 
 
+def test_sales_calendar_waits_for_both_dates_on_either_panel():
+    from apps.worker.laike_close.collect import _query_count
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).is_file():
+            pytest.skip("Chromium is required for the calendar regression")
+        browser = driver.chromium.launch(headless=True)
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+        for left, right, panel in (("2026 年 11 月", "2026 年 12 月", "end"),
+                                   ("2026 年 12 月", "2027 年 1 月", "start")):
+            calendar = "".join(
+                f"""<div class="byted-date-view byted-date-position-{side}">
+                <div class="byted-date-nav-center">{heading}</div>
+                <button class="byted-date-item" onclick="chosen.push('{side}-1')">1</button>
+                <button class="byted-date-item" onclick="chosen.push('{side}-20')">20</button>
+                </div>""" for side, heading in (("start", left), ("end", right))
+            )
+            page.set_content(calendar + """
+                <button>成交明细</button>
+                <div><input id="dates" placeholder="开始日期 ~ 结束日期" value="2026/11/22 ～ 2026/12/21" readonly></div>
+                <button onclick="window.submitted=dates.value">查询</button><div>数量：300</div>
+                <script>
+                  window.chosen = []
+                  document.addEventListener("click", () => {
+                    if (chosen.length === 2) setTimeout(() => dates.value = "2026/12/01 ～ 2026/12/20", 250)
+                  })
+                </script>
+            """)
+            _query_count(page, "成交明细", datetime(2026, 12, 1), datetime(2026, 12, 20))
+            assert page.evaluate("window.chosen") == [panel + "-1", panel + "-20"]
+            assert page.evaluate("window.submitted") == "2026/12/01 ～ 2026/12/20"
+        browser.close()
+
+
 def test_full_and_partial_refund_net_by_event_day():
     day = date(2026, 12, 20)
     at = datetime(2026, 12, 20, 1, tzinfo=SH)
