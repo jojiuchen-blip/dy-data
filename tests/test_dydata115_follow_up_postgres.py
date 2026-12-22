@@ -167,6 +167,46 @@ def test_real_due_worker_runs_zero_one_two_then_closes_with_retries(product_fact
         assert session.get(ClueMasterLead, "lead-1").allocation_state == "closed"
 
 
+def test_scoring_does_not_block_unrelated_statement_counter(product_factory, monkeypatch):
+    factory, _ = product_factory
+    with factory() as session:
+        clue_allocation_engine.allocate_lead(session, "lead-1", now=NOW)
+        # Reproduce the publication trigger's shared row in this disposable schema.
+        session.execute(text("CREATE TABLE change_probe (version bigint NOT NULL)"))
+        session.execute(text("INSERT INTO change_probe VALUES (0)"))
+        session.execute(text("""
+            CREATE FUNCTION bump_probe() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE change_probe SET version = version + 1;
+                RETURN NULL;
+            END;
+            $$
+        """))
+        session.execute(text("""
+            CREATE TRIGGER shared_counter AFTER UPDATE ON clue_assignment_rounds
+            FOR EACH STATEMENT EXECUTE FUNCTION bump_probe()
+        """))
+        session.commit()
+
+    original = clue_allocation_engine.load_product_store_scores
+    observed = []
+    def score(*args, **kwargs):
+        with factory() as other:
+            other.execute(text("SET LOCAL lock_timeout = '500ms'"))
+            # A statement trigger fires even if no lead row is changed.
+            other.execute(text("UPDATE clue_assignment_rounds SET round_no = round_no WHERE FALSE"))
+            observed.append(other.scalar(text("SELECT version FROM change_probe")))
+            other.commit()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(clue_allocation_engine, "load_product_store_scores", score)
+    stats = clue_follow_up_state.run_product_follow_up_batch(factory, now=NOW + timedelta(days=1))
+    assert observed == [1]
+    assert stats["assigned"] == 1 and stats["failed"] == 0
+    with factory() as session:
+        assert session.scalar(text("SELECT version FROM change_probe")) > 1
+
+
 def test_competing_real_due_consumers_create_only_one_next_task(product_factory, monkeypatch):
     factory, _ = product_factory
     with factory() as session:

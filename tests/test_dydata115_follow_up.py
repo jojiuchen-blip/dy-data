@@ -145,7 +145,7 @@ def test_business_close_never_queues_another_store(db_session, mode, action, rea
     assert db_session.scalar(select(func.count()).select_from(ClueFollowUpRecord)) == 1
 
 
-def next_store(session, lead_key, *, now, transition_key):
+def next_store(session, lead_key, *, now, transition_key, prepared_scores=None):
     lead = session.get(ClueMasterLead, lead_key)
     previous = session.scalars(select(ClueAssignmentRound).where(ClueAssignmentRound.lead_key == lead_key)).one()
     assert previous.round_status not in {"active_unfollowed", "active_followed"}

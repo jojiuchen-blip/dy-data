@@ -569,12 +569,49 @@ def allocate_leads(
     return [results[index] for index, _lead_key in indexed_keys]
 
 
+def _product_score_key(binding: ClueLeadRuleVersionBinding) -> str:
+    scope = (binding.rule_version_snapshot or {}).get("product_scope", "jingcheng")
+    return f"product:{binding.rule_version_id}:{scope}"
+
+
+def prepare_continuation_scores(
+    session: Session, lead: ClueMasterLead, *, now: datetime,
+) -> _AllocationBatchContext:
+    """Read expensive metrics before the first write locks shared change counters.
+
+    The due consumer already holds the master and current round locks. Only
+    scores survive this preflight, never the store list or the selection.
+    """
+    context = _AllocationBatchContext()
+    binding = session.get(ClueLeadRuleVersionBinding, lead.lead_key)
+    if (binding is None or not lead.order_id or _anchor_unavailable_reason(lead)
+            or not has_published_product_store_list(session, lead.routing_product_id)):
+        return context
+    stores = list(session.scalars(select(DimStore).order_by(DimStore.store_id)))
+    by_id, by_city = _index_stores(stores)
+    history = set(session.scalars(select(ClueAssignmentRound.assigned_store_id)
+        .where(ClueAssignmentRound.lead_key == lead.lead_key)
+        .where(ClueAssignmentRound.execution_mode.in_(("formal", "legacy")))))
+    # City fallback covers every potential nearby candidate in rounds 1 and 2.
+    candidates, _, _ = _strategy_candidates(
+        strategy_type="city_fallback", lead=lead, sale_store={}, stores=stores,
+        stores_by_id=by_id, stores_by_city=by_city, scores={},
+        historical_store_ids=history, max_distance_km=None,
+        allowed_store_ids=load_product_store_ids(session, lead.routing_product_id))
+    if any(candidate["eligible"] for candidate in candidates):
+        context.scores_by_rule_version[_product_score_key(binding)] = load_product_store_scores(
+            session, stores, rule_version_id=binding.rule_version_id,
+            rule_snapshot=binding.rule_version_snapshot or {}, now=now)
+    return context
+
+
 def continue_product_routing(
     session: Session,
     lead_key: str,
     *,
     now: datetime,
     transition_key: str,
+    prepared_scores: _AllocationBatchContext | None = None,
 ) -> AllocationResult:
     """Continue a flow lead after the caller has invalidated its old task.
 
@@ -591,6 +628,8 @@ def continue_product_routing(
     return _allocate_product_routing_locked(
         session, lead, now=_aware(now), actor="product_routing_continuation",
         transition_key=_required_text(transition_key, "transition_key"),
+        batch_context=prepared_scores,
+        require_prepared_scores=prepared_scores is not None,
     )
 
 
@@ -636,6 +675,7 @@ def _allocate_product_routing_locked(
     allocation_cycle_id: str | None = None,
     allow_headquarters: bool = False,
     batch_context: _AllocationBatchContext | None = None,
+    require_prepared_scores: bool = False,
 ) -> AllocationResult:
     trial = execution_mode == "trial"
     if not trial and lead.order_id:
@@ -784,7 +824,7 @@ def _allocate_product_routing_locked(
     if anchor_reason:
         return headquarters(anchor_reason)
     allowed_store_ids = load_product_store_ids(session, lead.routing_product_id)
-    score_key = f"product:{binding.rule_version_id}:{(binding.rule_version_snapshot or {}).get('product_scope', 'jingcheng')}"
+    score_key = _product_score_key(binding)
     scores = batch_context.scores_by_rule_version.get(score_key) if batch_context is not None else None
     for business_round in range(start_round, 3):
         strategy_type = FIXED_STRATEGY_TYPES[business_round]
@@ -795,6 +835,10 @@ def _allocate_product_routing_locked(
             allowed_store_ids=allowed_store_ids)
         selected = next((candidate for candidate in candidates if candidate["rank"] == 1), None)
         if selected is not None and business_round >= 1 and scores is None:
+            if require_prepared_scores:
+                # The list gained a candidate during preflight. Roll back and
+                # retry with fresh facts instead of scoring under a write lock.
+                raise RuntimeError("product continuation eligibility changed during scoring")
             # Sales identity and a genuinely empty candidate set need no
             # nationwide historical task query. Score only a qualifying city
             # selection, then retain the evidence for this bounded batch.

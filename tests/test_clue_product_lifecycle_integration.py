@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 
 from apps.api.dy_api.models import (
@@ -64,7 +64,7 @@ def rounds(session, order_id):
     ).order_by(ClueAssignmentRound.assigned_at, ClueAssignmentRound.round_no)))
 
 
-def test_switch_and_expiry_keep_the_original_assignment_contract(client, db_session):
+def test_switch_and_expiry_keep_the_original_assignment_contract(client, db_session, monkeypatch):
     configure_stores(db_session)
     _login(client)
     start = datetime.now(timezone.utc) - timedelta(days=3)
@@ -90,8 +90,29 @@ def test_switch_and_expiry_keep_the_original_assignment_contract(client, db_sess
     assert (initial.round_no, initial.assigned_store_id) == (1, "nearby")
     old_task = initial.assignment_round_id
     due_at = first_time + timedelta(hours=24, seconds=1)
-    run_product_follow_up_batch(factory, now=due_at)
-    run_product_follow_up_batch(factory, now=due_at)
+    from apps.worker import clue_allocation_engine as engine
+
+    # Statement triggers lock shared publication counters on the first write.
+    # The nationwide score read must finish before even a skipped decision flushes.
+    writes, writes_at_score = [], []
+    def track_write(conn, cursor, statement, params, context, many):
+        if context.isinsert or context.isupdate or context.isdelete:
+            writes.append(statement.split()[0])
+
+    original = engine.load_product_store_scores
+    def score(*args, **kwargs):
+        result = original(*args, **kwargs)
+        writes_at_score.append((kwargs["now"], list(writes)))
+        return result
+
+    monkeypatch.setattr(engine, "load_product_store_scores", score)
+    event.listen(db_session.get_bind(), "before_cursor_execute", track_write)
+    try:
+        assert run_product_follow_up_batch(factory, now=due_at)["assigned"] == 1
+        assert run_product_follow_up_batch(factory, now=due_at)["processed"] == 0
+    finally:
+        event.remove(db_session.get_bind(), "before_cursor_execute", track_write)
+    assert writes and writes_at_score == [(due_at, [])]
     first_round, second_round = rounds(db_session, "enabled")
     assert first_round.closed_at is not None
     assert (second_round.round_no, second_round.assigned_store_id) == (2, "far")
