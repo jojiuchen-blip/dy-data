@@ -285,13 +285,14 @@ def _process_product_due_round(
         reason = "first_sla_expired" if cause == "sla_expired" else "protection_expired"
         _close_product_round(lead, round_row, reason, now, session)
         return "closed", cause
-    _close_for_reassignment(lead, round_row, cause, now, session)
-    # The old active row is written before allocation can create a new task.
-    session.flush()
-    from apps.worker.clue_allocation_engine import continue_product_routing
+    from apps.worker.clue_allocation_engine import continue_product_routing, prepare_continuation_scores
 
+    with session.no_autoflush:
+        prepared = prepare_continuation_scores(session, lead, now=now)
+    # Flush the old task before creating a new one, still in the same transaction.
+    _close_for_reassignment(lead, round_row, cause, now, session)
     result = continue_product_routing(
-        session, lead.lead_key, now=now,
+        session, lead.lead_key, now=now, prepared_scores=prepared,
         transition_key=f"follow-up-due:{round_row.assignment_round_id}:{cause}",
     )
     if lead.normalized_order_status in TERMINAL_ORDER_STATUSES:
