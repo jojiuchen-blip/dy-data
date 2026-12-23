@@ -1,3 +1,4 @@
+import { routingSummary } from "../components/ClueRoutingRuleEditor";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   clueRoutingFailureMessage, clueRoutingRequestError, fetchClueRoutingProducts, fetchDouyinStoreScope, submitClueRoutingBatch,
@@ -254,7 +255,7 @@ export function AdminClueRoutingProductsPage() {
     { key: "enabled", title: "流转状态", minWidth: 115, render: (row) => <StatusChip tone={row.routing_enabled ? "success" : "neutral"}>{row.routing_enabled ? "已开启" : "已关闭"}</StatusChip> },
     { key: "list", title: "有效门店名单", align: "left", minWidth: 180, render: (row) => <div><ProductStores storeIds={row.store_ids} /><p className="clue-routing-version">{sourceLabels[row.store_list_source ?? "manual"]} · 版本 {row.list_version ?? "尚未发布"}</p></div> },
     { key: "douyin-scope", title: "抖音适用门店", align: "left", minWidth: 140, render: (row) => douyinScopeButton(row) },
-    { key: "rule", title: "已发布规则", align: "left", minWidth: 240, render: (row) => <div><span>首次跟进 {row.first_follow_up_sla_hours} 小时</span><details className="clue-routing-stores"><summary>查看保护期与到期动作</summary><ClueRoutingRuleSummary snapshot={row} /></details><p className="clue-routing-version">{row.rule_version_id ?? "正式开启时生成独立版本"}</p></div> },
+    { key: "rule", title: "已发布规则", align: "left", minWidth: 240, render: (row) => <div><span>{routingSummary(row)}</span><details className="clue-routing-stores"><summary>查看保护期与到期动作</summary><ClueRoutingRuleSummary snapshot={row} /></details><p className="clue-routing-version">{row.rule_version_id ?? "正式开启时生成独立版本"}</p></div> },
     ...(data.can_manage_grants ? [{ key: "grants", title: "商品负责人", width: 145, render: (row: ClueRoutingProduct) => <Button disabled={loading} onClick={() => setGrantsProduct(row)} size="sm">管理授权</Button> }] : []),
   ];
   const resultColumns: Column<ClueRoutingResult>[] = [
@@ -347,7 +348,7 @@ export function AdminClueRoutingProductsPage() {
             {listText && !parsedLists?.error ? <p className="resource-notice">已识别 {parsedLists?.lists.length} 个商品，{parsedLists?.lists.reduce((sum, row) => sum + row.store_ids.length, 0)} 条商品与门店关系，等待服务端校验。</p> : null}
           </> : null}
         </div> : null}
-        {action === "publish_rule" ? <div className="clue-routing-editor"><p className="resource-notice">只发布勾选字段，其余字段各商品保留原值。本品首次开启前继承精诚共享基座，须先按已确认名单开启，之后可发布独立规则。精诚养车可在关闭时预配规则。第 0、1 轮为 10 公里，第 2 轮同城兜底；首次跟进期限不改变看板固定 24 小时跟进率口径。</p><ClueRoutingRuleEditor disabled={Boolean(busy)} draft={ruleDraft} onChange={setRuleDraft} /></div> : null}
+        {action === "publish_rule" ? <div className="clue-routing-editor"><p className="resource-notice">跟进优先模式仅适用于精诚养车试验商品，单店和兜底不自动关单。只发布勾选字段，其余字段各商品保留原值。本品首次开启前继承精诚共享基座，须先按已确认名单开启，之后可发布独立规则。精诚养车可在关闭时预配规则。第 0、1 轮为 10 公里，第 2 轮同城兜底；首次跟进期限不改变看板固定 24 小时跟进率口径。</p><ClueRoutingRuleEditor disabled={Boolean(busy)} draft={ruleDraft} onChange={setRuleDraft} /></div> : null}
         {action === "request_auto_list" ? <p className="resource-notice">精诚养车和比亚迪本品均可接入。已有手动名单时，首次抖音名单须与当前有效名单一致。接入后每天更新，失败时沿用最后一版有效名单。流转须单独开启。</p> : null}
         {action === "restore_manual_list" ? <p className="resource-notice">恢复最近一次成功发布的手动名单，并允许继续上传。如果没有历史手动名单，沿用当前名单，直到首次手动发布。</p> : null}
         {action === "enable" || action === "disable" ? <div className="clue-routing-editor">

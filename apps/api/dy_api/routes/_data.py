@@ -5148,10 +5148,12 @@ class DashboardDataStore:
             {display_names}
             SELECT r.assignment_round_id,
                    r.order_id,
-                   r.round_no,
+                   CASE WHEN r.assigned_at_source = 'product_reentry'
+                        THEN r.round_no - 3 ELSE r.round_no END AS round_no,
                    c.lead_status,
                    c.current_assignment_round_id,
-                   c.current_round_no,
+                   CASE WHEN c.assigned_at_source = 'product_reentry'
+                        THEN c.current_round_no - 3 ELSE c.current_round_no END AS current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
                    COALESCE(current_store.display_name, c.assigned_store_name)
@@ -5237,11 +5239,16 @@ class DashboardDataStore:
             f"""
             {_clue_store_names_cte(self.session, params)}
             SELECT r.assignment_round_id,
+                   lead.routing_product_id AS trial_product_id,
+                   r.rule_version_id AS trial_rule_version_id,
+                   r.assigned_at_source AS trial_assignment_source,
                    r.order_id,
-                   r.round_no,
+                   CASE WHEN r.assigned_at_source = 'product_reentry'
+                        THEN r.round_no - 3 ELSE r.round_no END AS round_no,
                    c.lead_status,
                    c.current_assignment_round_id,
-                   c.current_round_no,
+                   CASE WHEN c.assigned_at_source = 'product_reentry'
+                        THEN c.current_round_no - 3 ELSE c.current_round_no END AS current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
                    COALESCE(current_store.display_name, c.assigned_store_name)
@@ -5321,6 +5328,7 @@ class DashboardDataStore:
             "verified_store_name",
             "verified_at",
             "is_self_store_verified",
+            "product_id", "rule_version_id", "assignment_source", "first_valid_follow_at",
         ]
         buffer = io.StringIO()
         buffer.write("\ufeff")
@@ -5333,6 +5341,10 @@ class DashboardDataStore:
             phone, masked = phones.get(cleaned["order_id"], ("", ""))
             cleaned["phone_plain"] = phone if self._actor_can_reveal_round_phone(row, actor) else ""
             cleaned["phone_masked"] = masked
+            cleaned.update(product_id=row.get("trial_product_id"),
+                           rule_version_id=row.get("trial_rule_version_id"),
+                           assignment_source=row.get("trial_assignment_source"),
+                           first_valid_follow_at=row.get("first_valid_follow_at"))
             writer.writerow(cleaned)
         return buffer.getvalue()
 
@@ -5379,10 +5391,12 @@ class DashboardDataStore:
             {_clue_store_names_cte(self.session, round_params)}
             SELECT r.assignment_round_id,
                    r.order_id,
-                   r.round_no,
+                   CASE WHEN r.assigned_at_source = 'product_reentry'
+                        THEN r.round_no - 3 ELSE r.round_no END AS round_no,
                    c.lead_status,
                    c.current_assignment_round_id,
-                   c.current_round_no,
+                   CASE WHEN c.assigned_at_source = 'product_reentry'
+                        THEN c.current_round_no - 3 ELSE c.current_round_no END AS current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
                    COALESCE(current_store.display_name, c.assigned_store_name)
@@ -5457,7 +5471,8 @@ class DashboardDataStore:
             SELECT follow_record.follow_up_record_id,
                    follow_record.order_id,
                    follow_record.assignment_round_id,
-                   follow_record.round_no,
+                   CASE WHEN follow_round.assigned_at_source = 'product_reentry'
+                        THEN follow_record.round_no - 3 ELSE follow_record.round_no END AS round_no,
                    follow_record.assigned_store_id,
                    follow_record.follow_result,
                    follow_record.appointment_at,
@@ -5610,11 +5625,13 @@ class DashboardDataStore:
             SELECT c.order_id,
                    c.lead_status,
                    c.current_assignment_round_id,
-                   c.current_round_no,
+                   CASE WHEN c.assigned_at_source = 'product_reentry'
+                        THEN c.current_round_no - 3 ELSE c.current_round_no END AS current_round_no,
                    c.current_round_status,
                    c.assigned_store_id AS current_assigned_store_id,
                    r.assignment_round_id,
-                   r.round_no,
+                   CASE WHEN r.assigned_at_source = 'product_reentry'
+                        THEN r.round_no - 3 ELSE r.round_no END AS round_no,
                    r.assigned_store_id,
                    r.round_status,
                    r.execution_mode,

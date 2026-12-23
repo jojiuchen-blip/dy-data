@@ -77,6 +77,7 @@ class _AllocationBatchContext:
     stores_by_id: dict[str, DimStore] = field(default_factory=dict)
     stores_by_city: dict[str, list[DimStore]] = field(default_factory=dict)
     scores_by_rule_version: dict[str, dict[str, StoreScoreSnapshot]] = field(default_factory=dict)
+    no_remaining_store: bool = False
 
 
 def allocate_lead(
@@ -569,6 +570,11 @@ def allocate_leads(
     return [results[index] for index, _lead_key in indexed_keys]
 
 
+def _product_round_offset(binding: ClueLeadRuleVersionBinding | None) -> int:
+    # A second intake must not overwrite the unique original formal rounds 0..2.
+    return 3 if binding and (binding.rule_version_snapshot or {}).get("reentry_batch") else 0
+
+
 def _product_score_key(binding: ClueLeadRuleVersionBinding) -> str:
     scope = (binding.rule_version_snapshot or {}).get("product_scope", "jingcheng")
     return f"product:{binding.rule_version_id}:{scope}"
@@ -589,8 +595,10 @@ def prepare_continuation_scores(
         return context
     stores = list(session.scalars(select(DimStore).order_by(DimStore.store_id)))
     by_id, by_city = _index_stores(stores)
+    offset = _product_round_offset(binding)
     history = set(session.scalars(select(ClueAssignmentRound.assigned_store_id)
         .where(ClueAssignmentRound.lead_key == lead.lead_key)
+        .where(ClueAssignmentRound.round_no >= offset)
         .where(ClueAssignmentRound.execution_mode.in_(("formal", "legacy")))))
     # City fallback covers every potential nearby candidate in rounds 1 and 2.
     candidates, _, _ = _strategy_candidates(
@@ -602,6 +610,8 @@ def prepare_continuation_scores(
         context.scores_by_rule_version[_product_score_key(binding)] = load_product_store_scores(
             session, stores, rule_version_id=binding.rule_version_id,
             rule_snapshot=binding.rule_version_snapshot or {}, now=now)
+    else:
+        context.no_remaining_store = True
     return context
 
 
@@ -731,13 +741,15 @@ def _allocate_product_routing_locked(
         .where(ClueAssignmentRound.lead_key == lead.lead_key)
         .where(ClueAssignmentRound.execution_mode == "formal")
         .order_by(ClueAssignmentRound.round_no.desc()).limit(1))
-    start_round = int(previous.round_no) + 1 if previous is not None else 0
-    if entry is not None:
+    binding = session.get(ClueLeadRuleVersionBinding, lead.lead_key)
+    offset = _product_round_offset(binding)
+    start_round = max(0, int(previous.round_no) + 1 - offset) if previous is not None else 0
+    if entry is not None and not offset:
         pending = (entry.source_snapshot or {}).get("product_routing", {}).get("pending_round_no")
         if isinstance(pending, int):
             start_round = max(start_round, pending)
-    binding = session.get(ClueLeadRuleVersionBinding, lead.lead_key)
     history = set(session.scalars(select(ClueAssignmentRound.assigned_store_id)
+        .where(ClueAssignmentRound.round_no >= offset)
         .where(ClueAssignmentRound.lead_key == lead.lead_key)
         .where(ClueAssignmentRound.execution_mode.in_(("formal", "legacy")))))
     history.discard(None)
@@ -760,21 +772,28 @@ def _allocate_product_routing_locked(
         snapshot["product_routing"] = {"product_id": lead.routing_product_id,
             "routing_mode": lead.routing_mode, "pending_round_no": business_round,
             "business_round_no": business_round, "transition_key": transition_key}
+        storage_round = offset + business_round
+        if offset:
+            snapshot["product_routing"]["reentry_batch"] = binding.rule_version_snapshot["reentry_batch"]
         round_id = _assignment_round_id(lead_key=lead.lead_key, execution_mode=execution_mode,
-            allocation_cycle_id=allocation_cycle_id, round_no=business_round) if selected and not trial else None
+            allocation_cycle_id=allocation_cycle_id, round_no=storage_round) if selected and not trial else None
         if selected:
             snapshot["assignment_round"] = {"assignment_round_id": round_id,
-                "round_no": business_round, "execution_mode": execution_mode,
+                "round_no": storage_round, "execution_mode": execution_mode,
                 "allocation_cycle_id": allocation_cycle_id}
-            snapshot["execution_timing"] = {"auto_expiry_enabled": lead.routing_mode == "flow" and not trial,
-                "first_follow_up_sla_hours": (binding.rule_version_snapshot or {}).get("first_follow_up_sla_hours", 24) if binding else 24}
+            settings = (binding.rule_version_snapshot or {}) if binding else {}
+            retain = _retain_product_round(settings, business_round)
+            snapshot["execution_timing"] = {
+                "auto_expiry_enabled": lead.routing_mode == "flow" and not trial and not retain,
+                "first_follow_up_sla_hours": None if retain else settings.get("first_follow_up_sla_hours", 24),
+            }
         decision = _record_decision(session, lead=lead, binding=binding,
             execution_mode=execution_mode, allocation_cycle_id=allocation_cycle_id,
             actor=actor, executed_at=now, strategy_type=strategy_type,
             execution_order=business_round, status=status, reason=reason, snapshot=snapshot,
             selected_store_id=selected["store_id"] if selected else None,
             selected_store_name=selected["store_name"] if selected else None,
-            assignment_round_id=round_id, round_no=business_round if selected else None,
+            assignment_round_id=round_id, round_no=storage_round if selected else None,
             transition_key=transition_key)
         decisions.append(decision.decision_id)
         return decision
@@ -1021,6 +1040,7 @@ def _rank_eligible_candidates(candidates: list[dict[str, Any]]) -> list[dict[str
     ranked.sort(
         key=lambda candidate: (
             -float(candidate["score"]["composite_score"]),
+            -float(candidate["score"].get("follow_any_rate", 0)),
             float(candidate["distance_km"]),
             str(candidate["store_id"]),
         )
@@ -1164,6 +1184,8 @@ def _score_snapshot_payload(snapshot: StoreScoreSnapshot | None, *, used_for_ran
         "snapshot_date": snapshot.snapshot_date.isoformat() if snapshot.snapshot_date else None,
         "computed_at": _iso_datetime(snapshot.computed_at),
         "composite_score": float(snapshot.composite_score),
+        **{key: value for key, value in (snapshot.config_json or {}).items()
+           if key in {"follow_any_rate", "follow_any_numerator", "follow_any_source", "score_run_id"}},
         "conversion_rate": float(snapshot.conversion_rate),
         "conversion_value_source": snapshot.conversion_value_source,
         "follow_24h_rate": float(snapshot.follow_24h_rate),
@@ -1416,6 +1438,11 @@ def _record_decision(
     return decision
 
 
+def _retain_product_round(settings, round_no: int) -> bool:
+    profile = settings.get("routing_profile")
+    return profile == "single" or (profile == "relay" and round_no == 2)
+
+
 def _ensure_selected_round(
     session: Session,
     *,
@@ -1435,6 +1462,8 @@ def _ensure_selected_round(
     rule_snapshot = dict(binding.rule_version_snapshot or {}) if binding is not None else {}
     first_follow_up_sla_hours = _positive_int(rule_snapshot.get("first_follow_up_sla_hours"), 24)
     protection_days = _positive_int(rule_snapshot.get("protection_days"), 7)
+    retain = _retain_product_round(rule_snapshot, decision.round_no - _product_round_offset(binding))
+    deadline = None if retain else executed_at + timedelta(hours=first_follow_up_sla_hours)
     round_row = ClueAssignmentRound(
         assignment_round_id=decision.assignment_round_id,
         order_id=lead.order_id or "",
@@ -1445,7 +1474,7 @@ def _ensure_selected_round(
         allocation_cycle_id=decision.allocation_cycle_id,
         round_no=decision.round_no,
         assigned_at=executed_at,
-        assigned_at_source="clue_allocation_engine",
+        assigned_at_source="product_reentry" if _product_round_offset(binding) else "clue_allocation_engine",
         assigned_store_id=selected["store_id"],
         assigned_store_name=selected["store_name"],
         follow_result="pending",
@@ -1453,14 +1482,14 @@ def _ensure_selected_round(
         is_follow_success=False,
         round_status="active_unfollowed",
         execution_mode=decision.execution_mode,
-        expires_at=executed_at + timedelta(hours=first_follow_up_sla_hours),
-        first_sla_expires_at=executed_at + timedelta(hours=first_follow_up_sla_hours),
-        auto_expiry_enabled=(
+        expires_at=deadline,
+        first_sla_expires_at=deadline,
+        auto_expiry_enabled=not retain and (
             bool(auto_expiry_enabled_override)
             if auto_expiry_enabled_override is not None
             else bool(rule_snapshot.get("auto_expiry_enabled", True))
         ),
-        first_follow_up_sla_hours=first_follow_up_sla_hours,
+        first_follow_up_sla_hours=None if retain else first_follow_up_sla_hours,
         protection_days=protection_days,
         created_at=executed_at,
         updated_at=executed_at,

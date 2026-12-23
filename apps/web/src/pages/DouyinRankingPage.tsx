@@ -164,7 +164,7 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
     { key: "orderAverage", title: metricTitle("店均订单量", averageDescription), align: "right", numeric: true, render: (row) => displayAverage(row.orderAverage) },
     { key: "follow24hRate", title: metricTitle("24小时跟进率", FOLLOW_24H_DESCRIPTION), align: "right", numeric: true, render: (row) => <><span className="ranking-follow-main">{displayRate(metricsWarming ? undefined : row.follow24hRate)}（{displayCount(metricsWarming ? undefined : row.followNumerator)}/{displayCount(metricsWarming ? undefined : row.followDenominator)}）</span><AuxiliaryFollowRates metrics={metricsWarming ? undefined : row} /></> },
     { key: "verificationRate", title: metricTitle("核销率", VERIFICATION_RATE_DESCRIPTION), align: "right", numeric: true, render: (row) => `${displayRate(metricsWarming ? undefined : row.verificationRate)}（${displayCount(metricsWarming ? undefined : row.verificationNumerator)}/${displayCount(metricsWarming ? undefined : row.verificationDenominator)}）` },
-    { key: "selfStoreVerificationCount", title: metricTitle("自店核销量", SELF_STORE_VERIFICATION_DESCRIPTION), align: "right", numeric: true, render: (row) => metricsWarming || row.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(row.selfStoreVerificationCount) },
+    { key: "selfStoreVerificationCount", title: metricTitle("抖音核销量（非考核）", SELF_STORE_VERIFICATION_DESCRIPTION), align: "right", numeric: true, render: (row) => metricsWarming || row.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(row.selfStoreVerificationCount) },
   ];
 
   return (
@@ -203,7 +203,7 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
             <MetricCard interactiveTooltip hideTooltipIcon label="抖音订单量" value={formatInteger(totals?.orderCount ?? 0)} meta={<><TooltipLabel label="店均订单量" description={averageDescription} interactive hideIcon /> {displayAverage(totals?.orderAverage)} · {sourceLabel}</>} description={orderDescription} />
             <MetricCard interactiveTooltip hideTooltipIcon label="24小时跟进率" value={displayRate(metricsWarming ? undefined : totals?.follow24hRate)} meta={<><div>有效 {displayCount(metricsWarming ? undefined : totals?.followNumerator)} / 接收 {displayCount(metricsWarming ? undefined : totals?.followDenominator)}</div><AuxiliaryFollowRates metrics={metricsWarming ? undefined : totals} /></>} description={`${productLabel}对应的正式分配任务。${FOLLOW_24H_DESCRIPTION}`} />
             <MetricCard interactiveTooltip hideTooltipIcon label="核销率" value={displayRate(metricsWarming ? undefined : totals?.verificationRate)} meta={`核销 ${displayCount(metricsWarming ? undefined : totals?.verificationNumerator)} / 接收 ${displayCount(metricsWarming ? undefined : totals?.verificationDenominator)}`} description={VERIFICATION_RATE_DESCRIPTION} />
-            <MetricCard interactiveTooltip hideTooltipIcon label="自店核销量" value={metricsWarming || totals?.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(totals.selfStoreVerificationCount)} meta="按该店首次有效核销日期计单" description={SELF_STORE_VERIFICATION_DESCRIPTION} />
+            <MetricCard interactiveTooltip hideTooltipIcon label="抖音核销量（非考核）" value={metricsWarming || totals?.selfStoreVerificationCount == null ? "暂不可用" : formatInteger(totals.selfStoreVerificationCount)} meta="按该店首次有效核销日期计单" description={SELF_STORE_VERIFICATION_DESCRIPTION} />
           </MetricStrip>
           <SectionCard
             className="content-section"

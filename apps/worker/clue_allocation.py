@@ -4897,6 +4897,10 @@ def load_product_store_scores(
     the same product scope throughout. These transient rows are not published
     to the legacy score tables.
     """
+    if rule_snapshot.get("routing_profile") in ("single", "relay"):
+        from apps.worker.clue_trial_scores import load_trial_scores
+
+        return load_trial_scores(session, stores, str(rule_snapshot["score_run_id"]), rule_version_id)
     window_end = _aware(now)
     lookback_days = max(int(rule_snapshot.get("lookback_days") or 30), 1)
     min_samples = max(int(rule_snapshot.get("min_samples") or 1), 1)

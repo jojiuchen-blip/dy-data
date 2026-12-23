@@ -192,7 +192,7 @@ def run_product_follow_up_batch(
     limit = max(1, min(int(batch_size), 200))
     stats = {key: 0 for key in (
         "processed", "sla_expired", "protection_expired", "terminal_closed",
-        "assigned", "headquarters", "closed", "skipped", "failed",
+        "assigned", "headquarters", "closed", "skipped", "failed", "retained",
     )}
     attempted: set[str] = set()
     for _ in range(limit):
@@ -281,7 +281,13 @@ def _process_product_due_round(
     policy = _product_follow_up_policy(session, lead)
     action_key = "pending_action" if cause == "sla_expired" else f"{round_row.follow_result}_action"
     action = policy.get(action_key, "close")
-    if action != "next" or int(round_row.round_no) >= 2:
+    business_round = round_row.round_no - (3 if round_row.assigned_at_source == "product_reentry" else 0)
+    if policy.get("routing_profile") == "single" or (
+            policy.get("routing_profile") == "relay" and business_round == 2):
+        round_row.auto_expiry_enabled = False
+        round_row.expires_at = None
+        return "retained", cause
+    if action != "next" or business_round >= 2:
         reason = "first_sla_expired" if cause == "sla_expired" else "protection_expired"
         _close_product_round(lead, round_row, reason, now, session)
         return "closed", cause
@@ -289,6 +295,13 @@ def _process_product_due_round(
 
     with session.no_autoflush:
         prepared = prepare_continuation_scores(session, lead, now=now)
+    if prepared.no_remaining_store and policy.get("routing_profile") == "relay":
+        # A valid empty city pool is different from an unavailable list or anchor.
+        # Keep the original task and its audit trail out of future expiry batches.
+        round_row.auto_expiry_enabled = False
+        round_row.expires_at = None
+        round_row.updated_at = now
+        return "retained", cause
     # Flush the old task before creating a new one, still in the same transaction.
     _close_for_reassignment(lead, round_row, cause, now, session)
     result = continue_product_routing(
@@ -305,6 +318,10 @@ def _process_product_due_round(
         round_row.reassign_reason = None
         _close_for_terminal_order(lead, round_row, now, session)
         return "terminal_closed", None
+    if policy.get("routing_profile") == "relay" and result.status == "closed":
+        # A store disappeared between the two eligibility reads. Roll back
+        # the entire transition; the next preflight can retain the old task.
+        raise RuntimeError("candidate changed during product handoff")
     if result.status not in {"assigned", "headquarters", "closed"}:
         raise RuntimeError("product continuation did not resolve the expired task")
     return result.status, cause
@@ -360,6 +377,7 @@ def _product_follow_up_policy(session: Session, lead: ClueMasterLead) -> dict[st
     configured = snapshot.get("follow_up_policy", {}) if isinstance(snapshot, dict) else {}
     if isinstance(configured, dict):
         policy.update(configured)
+    policy["routing_profile"] = snapshot.get("routing_profile") if isinstance(snapshot, dict) else None
     return policy
 
 
@@ -383,7 +401,7 @@ def _apply_product_summary(
         base = appointment_at if action == "appointment" else now
         round_row.protection_started_at = now
         round_row.protection_expires_at = base + timedelta(hours=int(policy[f"{action}_hours"]))
-        round_row.expires_at = round_row.protection_expires_at
+        round_row.expires_at = round_row.protection_expires_at if round_row.auto_expiry_enabled else None
 
 
 def _close_product_round(
@@ -611,6 +629,7 @@ def _close_for_reassignment(
     reason_by_cause = {
         "lost": "follow_lost",
         "request_store_change": "request_store_change",
+        "product_reentry": "product_reentry",
         "sla_expired": "first_sla_expired",
         "protection_expired": "protection_expired",
     }

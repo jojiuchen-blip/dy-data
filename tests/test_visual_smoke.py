@@ -2904,7 +2904,7 @@ def test_douyin_board_dates_levels_and_auxiliary_follow(browser, vite_real_api_b
         follow_card = page.locator(".metric-card").filter(has_text="24小时跟进率")
         expect(follow_card.locator(".metric-card__value")).to_have_text("30%")
         expect(follow_card).to_contain_text("40%（4/10）")
-        expect(page.locator(".metric-card").filter(has_text="自店核销量").locator(".metric-card__value")).to_have_text("3")
+        expect(page.locator(".metric-card").filter(has_text="抖音核销量（非考核）").locator(".metric-card__value")).to_have_text("3")
         page.get_by_label("结束日期", exact=True).fill("2026-09-09")
         expect(page.get_by_role("link", name="测试集团", exact=True)).to_have_attribute("href", re.compile("periodEnd=2026-09-09"))
         page.get_by_label("查看层级", exact=True).click()

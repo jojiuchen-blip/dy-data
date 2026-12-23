@@ -160,3 +160,166 @@ def test_headquarters_resume_after_mapping_repair_creates_one_task(
     only_round, = rounds(db_session, "missing-anchor")
     assert (only_round.round_no, only_round.assigned_store_id) == (expected_round, expected_store)
     assert db_session.get(ClueHeadquartersPoolEntry, entry["headquarters_pool_entry_id"]).status != "active"
+
+
+@pytest.mark.parametrize(("profile", "stores", "first_round", "last_round"), [
+    ("single", ["nearby", "far"], 1, 1),
+    ("single", ["far"], 2, 2),
+    ("relay", ["nearby", "far"], 1, 2),
+    ("relay", ["nearby"], 1, 1),
+    ("relay", ["far"], 2, 2),
+])
+def test_follow_priority_profiles(client, db_session, profile, stores, first_round, last_round):
+    configure_stores(db_session)
+    _login(client)
+    sku = db_session.scalar(select(DimSkuProductRule).where(DimSkuProductRule.product_id == PRODUCT))
+    sku.product_scope = "精诚养车"
+    db_session.commit()
+    change_product(client, "publish_list", store_ids=stores)
+    change_product(client, "enable", authorization_note="已确认测试适用门店")
+    start = datetime.now(timezone.utc) - timedelta(days=3)
+    factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
+    ingest(db_session, "old", start)
+    change_product(client, "publish_rule", rules={"routing_profile": profile, "first_follow_up_sla_hours": 48})
+    ingest(db_session, "new", start)
+    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 2
+    first, = rounds(db_session, "new")
+    assert first.round_no == first_round
+    assert first.auto_expiry_enabled == (profile == "relay" and first_round < 2)
+    old, = rounds(db_session, "old")
+    assert old.first_follow_up_sla_hours == 24 and old.auto_expiry_enabled
+    assert run_product_follow_up_batch(factory, now=start + timedelta(hours=24))["processed"] == 1
+    assert len(rounds(db_session, "new")) == 1
+    assert run_product_follow_up_batch(factory, now=start + timedelta(hours=47))["processed"] == 0
+    due = run_product_follow_up_batch(factory, now=start + timedelta(hours=48))
+    assert not due["failed"]
+    last = rounds(db_session, "new")[-1]
+    assert last.round_no == last_round
+    assert not last.auto_expiry_enabled and last.closed_at is None and last.expires_at is None
+    assert run_product_follow_up_batch(factory, now=start + timedelta(days=12))["processed"] == 0
+    response = client.post("/api/v1/clues/orders/new/follow-up", json={
+        "assignment_round_id": last.assignment_round_id, "follow_result": "further_follow_up",
+    })
+    assert response.status_code == 200, response.text
+    assert run_product_follow_up_batch(factory, now=start + timedelta(days=20))["processed"] == 0
+    assert rounds(db_session, "new")[-1].closed_at is None
+
+
+def test_trial_ranking_uses_exact_rates_then_cumulative_then_distance(db_session):
+    from apps.api.dy_api.models import StoreScoreSnapshotRun
+    from apps.worker.clue_allocation_engine import _rank_eligible_candidates, _score_snapshot_payload
+    from apps.worker.clue_trial_scores import TRIAL_KEY, TRIAL_MODE, load_trial_scores
+
+    now = datetime.now(timezone.utc)
+    counts = {"late": ["X", 2, 5, 10], "timely": ["X", 3, 3, 10],
+              "near": ["X", 2, 2, 10], "far": ["X", 2, 2, 10]}
+    db_session.add(StoreScoreSnapshotRun(
+        snapshot_run_id="baseline", snapshot_date=now.date(), run_mode=TRIAL_MODE,
+        scheduled_key=TRIAL_KEY, window_start=now - timedelta(days=30), window_end=now,
+        config_json={"store_counts": counts}, computed_at=now,
+    ))
+    db_session.flush()
+    queries = []
+
+    def track(conn, cursor, statement, params, context, many):
+        queries.append(statement)
+
+    event.listen(db_session.get_bind(), "before_cursor_execute", track)
+    try:
+        scores = load_trial_scores(db_session, [_store(k) for k in counts], "baseline", "v1")
+    finally:
+        event.remove(db_session.get_bind(), "before_cursor_execute", track)
+    assert len(queries) == 1 and "store_score_snapshot_runs" in queries[0]
+    ranked = _rank_eligible_candidates([
+        {"store_id": key, "eligible": True, "distance_km": distance,
+         "score": _score_snapshot_payload(scores[key], used_for_ranking=True)}
+        for key, distance in zip(counts, (8, 9, 2, 3))
+    ])
+    assert [row["store_id"] for row in ranked] == ["timely", "late", "near", "far"]
+
+
+def test_untouched_reentry_keeps_old_tasks_and_rechecks_live_state(client, db_session, monkeypatch):
+    from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon
+    from apps.worker import clue_product_reentry as reentry
+
+    configure_stores(db_session)
+    _login(client)
+    sku = db_session.scalar(select(DimSkuProductRule).where(DimSkuProductRule.product_id == PRODUCT))
+    sku.product_scope = "精诚养车"
+    db_session.commit()
+    change_product(client, "publish_list", store_ids=["nearby", "far"])
+    change_product(client, "enable", authorization_note="测试已确认")
+    start = datetime.now(timezone.utc) - timedelta(hours=2)
+    monkeypatch.setattr(reentry, "SINCE", start - timedelta(minutes=1))
+    factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
+    for oid in ("untouched", "contact", "refund", "early", "verified", "expired"):
+        db_session.add_all([
+            RawDouyinOrder(order_id=oid, order_status="201", pay_time=start, sale_time=start),
+            RawDouyinOrderCoupon(order_id=oid, coupon_id=oid, coupon_status="201", source_observed_at=start),
+        ])
+        ingest(db_session, oid, start if oid != "early" else start - timedelta(days=1))
+    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 6
+    change_product(client, "publish_rule", rules={"routing_profile": "relay", "first_follow_up_sla_hours": 48})
+    plan = reentry.preview(factory, {PRODUCT: "relay"}, datetime.now(timezone.utc))
+    assert plan["counts"] == {"eligible": 5}, plan["counts"]
+    old, = rounds(db_session, "contact")
+    response = client.post("/api/v1/clues/orders/contact/follow-up", json={
+        "assignment_round_id": old.assignment_round_id, "follow_result": "further_follow_up",
+    })
+    assert response.status_code == 200
+    db_session.scalar(select(RawDouyinOrderCoupon).where(
+        RawDouyinOrderCoupon.order_id == "refund")).coupon_refunded_cent = 1
+    db_session.scalar(select(RawDouyinOrderCoupon).where(
+        RawDouyinOrderCoupon.order_id == "verified")).coupon_status = "401"
+    db_session.scalar(select(RawDouyinOrder).where(
+        RawDouyinOrder.order_id == "expired")).order_status = "closed"
+    db_session.commit()
+    results = [reentry.apply_one(factory, plan, item, "test", "fixture") for item in plan["items"]]
+    assert sorted(results) == ["assigned", "coupon_not_available", "ever_followed", "missing_coupon_or_refund", "order_not_active"], results
+    again = [reentry.apply_one(factory, plan, item, "test", "fixture") for item in plan["items"]]
+    assert "assigned" not in again
+    for oid in ("contact", "refund", "early", "verified", "expired"):
+        assert len(rounds(db_session, oid)) == 1
+    before, after = rounds(db_session, "untouched")
+    assert before.closed_at and before.terminal_reason == "product_reentry"
+    assert before.rule_version_id != after.rule_version_id and after.assigned_at_source == "product_reentry"
+    assert after.round_no == 4 and after.closed_at is None
+    assert run_product_follow_up_batch(factory, now=start + timedelta(hours=51))["failed"] == 0
+    final = rounds(db_session, "untouched")[-1]
+    assert final.round_no == 5 and final.auto_expiry_enabled is False
+
+
+@pytest.mark.parametrize("profile", ["single", "relay"])
+def test_sales_first_and_timely_handoff_protection(client, db_session, profile):
+    from test_clue_allocation_engine import _add_sale_store
+
+    configure_stores(db_session)
+    _login(client)
+    db_session.scalar(select(DimSkuProductRule).where(
+        DimSkuProductRule.product_id == PRODUCT)).product_scope = "精诚养车"
+    db_session.commit()
+    change_product(client, "publish_list", store_ids=["original", "nearby", "far"])
+    change_product(client, "enable", authorization_note="已确认测试适用门店")
+    change_product(client, "publish_rule", rules={"routing_profile": profile, "first_follow_up_sla_hours": 48})
+    factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
+    start = datetime.now(timezone.utc) - timedelta(hours=47)
+    for oid in ("late", "pending"):
+        _add_sale_store(db_session, order_id=oid, store_id="original", coupon_id=oid)
+        ingest(db_session, oid, start)
+    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 2
+    first, = rounds(db_session, "late")
+    assert first.round_no == 0 and first.assigned_store_id == "original"
+    response = client.post("/api/v1/clues/orders/late/follow-up", json={
+        "assignment_round_id": first.assignment_round_id, "follow_result": "further_follow_up",
+    })
+    assert response.status_code == 200, response.text
+    result = run_product_follow_up_batch(factory, now=start + timedelta(hours=48))
+    assert result["failed"] == 0 and result["assigned"] == int(profile == "relay")
+    assert len(rounds(db_session, "late")) == 1
+    run_product_follow_up_batch(factory, now=start + timedelta(hours=96))
+    series = rounds(db_session, "pending")
+    assert [r.round_no for r in series] == ([0, 1, 2] if profile == "relay" else [0])
+    assert not series[-1].auto_expiry_enabled
+    assert run_product_follow_up_batch(factory, now=start + timedelta(hours=214))["processed"] == 0
+    result = run_product_follow_up_batch(factory, now=start + timedelta(hours=216))
+    assert result["assigned"] == int(profile == "relay")

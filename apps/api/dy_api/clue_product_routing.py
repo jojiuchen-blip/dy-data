@@ -38,7 +38,7 @@ from apps.worker.daily_windows import SHANGHAI_TIMEZONE
 SHARED_BASE_SCOPE_KEY = "product_base:jingcheng"
 PRODUCT_PROCESSING_CHUNK_SIZE = 200
 SHARED_BASE_LOCK_KEY = 5942041150069
-RULE_PATCH_KEYS = frozenset(DEFAULT_FOLLOW_UP_POLICY) | {"first_follow_up_sla_hours", "follow_up_policy"}
+RULE_PATCH_KEYS = frozenset(DEFAULT_FOLLOW_UP_POLICY) | {"first_follow_up_sla_hours", "follow_up_policy", "routing_profile"}
 STORE_LIST_SOURCE_ACTIONS = frozenset({"request_auto_list", "restore_manual_list"})
 DOUYIN_STORE_LIST_PUBLISHER = "system:douyin-store-sync"
 
@@ -476,6 +476,7 @@ def _product_snapshots(session: Session, actor: Any, catalog_rows: Sequence[Mapp
             "product_scope": "jingcheng" if product_id in jingcheng else "byd",
             "routing_enabled": bool(config and config.routing_enabled),
             "rule_version_id": config.rule_version_id if config else None,
+            "routing_profile": settings["routing_profile"],
             "first_follow_up_sla_hours": settings["first_follow_up_sla_hours"],
             "follow_up_policy": deepcopy(settings["follow_up_policy"]),
             "store_ids": sorted(member_ids.get(product_id, [])),
@@ -607,7 +608,7 @@ def _apply_change(session: Session, actor: Any, product_id: str, payload: Mappin
             if inherit_as_new:
                 effective_settings = _shared_snapshot(session, base_version)
                 if action == "publish_rule":
-                    effective_settings.update(_patched_rule(effective_settings, payload.get("rules") or {}))
+                    effective_settings.update(_patched_rule({**effective_settings, "product_scope": after["product_scope"]}, payload.get("rules") or {}))
             version = _publish_version(session, rule, actor, effective_settings, product_scope=after["product_scope"],
                                        base_version_id=inherited_base_id)
             config.rule_version_id = version.rule_version_id
@@ -698,7 +699,14 @@ def _patched_rule(before: Mapping[str, Any], rules: Mapping[str, Any]) -> dict[s
         policy = normalize_follow_up_policy({**before["follow_up_policy"], **nested, **flat})
     except (ValueError, TypeError):
         raise ProductRoutingError("INVALID_RULE", "保护小时须为1至8760的整数，到期动作仅支持next或close") from None
-    return {"first_follow_up_sla_hours": sla, "follow_up_policy": policy}
+    profile = rules.get("routing_profile", before.get("routing_profile", "standard"))
+    if profile not in ("standard", "single", "relay"):
+        raise ProductRoutingError("INVALID_RULE", "未知的商品派单模式")
+    if profile != "standard" and before.get("product_scope") != "jingcheng":
+        raise ProductRoutingError("INVALID_RULE", "跟进优先仅用于精诚养车独立商品规则")
+    if profile == "relay" and policy["pending_action"] != "next":
+        raise ProductRoutingError("INVALID_RULE", "转派模式下待跟进到期动作须为续派")
+    return {"first_follow_up_sla_hours": sla, "follow_up_policy": policy, "routing_profile": profile}
 
 
 def _shared_base_version(session: Session) -> ClueAllocationRuleVersion | None:
@@ -709,6 +717,7 @@ def _shared_base_version(session: Session) -> ClueAllocationRuleVersion | None:
 
 def _shared_snapshot(session: Session, version: ClueAllocationRuleVersion | None) -> dict[str, Any]:
     return {"rule_version_id": version.rule_version_id if version else None,
+            "routing_profile": (version.snapshot or {}).get("routing_profile", "standard") if version else "standard",
             "first_follow_up_sla_hours": version.first_follow_up_sla_hours if version else 24,
             "follow_up_policy": normalize_follow_up_policy((version.snapshot or {}).get("follow_up_policy") if version else None),
             "can_manage": True}
@@ -743,13 +752,21 @@ def _publish_version(
 ) -> ClueAllocationRuleVersion:
     snapshot = {"schema_version": 2, "product_scope": product_scope,
                 "follow_up_policy": deepcopy(settings["follow_up_policy"])}
+    profile = settings.get("routing_profile", "standard")
+    priority = profile in {"single", "relay"}
+    if priority:
+        from apps.worker.clue_trial_scores import ensure_trial_baseline
+
+        snapshot.update(routing_profile=profile, score_run_id=ensure_trial_baseline(session, _actor_key(actor)))
     if base_version_id:
         snapshot["base_rule_version_id"] = base_version_id
     base = session.get(ClueAllocationRuleVersion, base_version_id) if base_version_id else None
-    version = create_rule_version(session, rule.rule_id, auto_expiry_enabled=True,
+    version = create_rule_version(session, rule.rule_id, auto_expiry_enabled=profile != "single",
         first_follow_up_sla_hours=settings["first_follow_up_sla_hours"], protection_days=7,
-        conversion_weight=Decimal("0.7"), follow_24h_weight=Decimal("0.3"),
-        lookback_days=base.lookback_days if base else 30, min_samples=base.min_samples if base else 20,
+        conversion_weight=Decimal(0) if priority else Decimal("0.7"),
+        follow_24h_weight=Decimal(1) if priority else Decimal("0.3"),
+        lookback_days=30 if priority or not base else base.lookback_days,
+        min_samples=5 if priority else (base.min_samples if base else 20),
         strategy_configs=[
             {"strategy_type": "sales_store_priority", "enabled": True, "execution_order": 1, "params": {"max_distance_km": 10}},
             {"strategy_type": "nearby_city_optimization", "enabled": True, "execution_order": 2, "params": {"max_distance_km": 10, "selection_mode": "score"}},
@@ -836,7 +853,9 @@ def _actor_key(actor: Any) -> str:
 
 
 def _rule_settings(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    return {"first_follow_up_sla_hours": snapshot["first_follow_up_sla_hours"], "follow_up_policy": snapshot["follow_up_policy"]}
+    return {"first_follow_up_sla_hours": snapshot["first_follow_up_sla_hours"],
+            "routing_profile": snapshot.get("routing_profile", "standard"),
+            "follow_up_policy": snapshot["follow_up_policy"]}
 
 
 def _normalized_ids(values: Sequence[str]) -> list[str]:

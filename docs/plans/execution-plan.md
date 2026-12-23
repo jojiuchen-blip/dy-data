@@ -1,3 +1,7 @@
+# DYDATA-150 商品派单同期对照
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-150.md) · [看板](delivery-plans/task-kanban-dydata-150.md) · [子计划](delivery-plans/sub-delivery-plan-dydata-150-T1.1-routing.md)
+
 # 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-07）
 
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-125.md)、[任务看板](delivery-plans/task-kanban-dydata-125.md)及[子计划](delivery-plans/sub-delivery-plan-dydata-125-T1.2-sale-identity.md)。
