@@ -27,6 +27,7 @@ class FollowUpPolicyPatch(StrictRoutingModel):
 class ProductRulePatch(FollowUpPolicyPatch):
     """A field patch for one product or the shared Jingcheng base."""
 
+    routing_profile: Literal["standard", "single", "relay"] | None = None
     first_follow_up_sla_hours: int | None = Field(default=None, ge=1, le=168, strict=True)
     follow_up_policy: FollowUpPolicyPatch | None = None
 

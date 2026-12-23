@@ -17,11 +17,15 @@ export interface ClueRoutingPolicy {
   unreachable_action: ClueRoutingExpiryAction;
 }
 
+export type RoutingProfile = "standard" | "single" | "relay";
+
 export interface ClueRoutingRuleWrite extends Partial<ClueRoutingPolicy> {
+  routing_profile?: RoutingProfile;
   first_follow_up_sla_hours?: number;
 }
 
 export interface ClueRoutingRuleSnapshot {
+  routing_profile?: RoutingProfile;
   rule_version_id: string | null;
   first_follow_up_sla_hours: number;
   follow_up_policy: Partial<ClueRoutingPolicy>;

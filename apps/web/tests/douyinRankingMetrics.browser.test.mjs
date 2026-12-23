@@ -60,7 +60,7 @@ for (const width of [1440, 390]) {
       const card = page.locator(".metric-card").filter({ hasText: "24小时跟进率" });
       await card.getByText("50%（5/10）", { exact: false }).waitFor();
       assert.match(await card.innerText(), /有效 3 \/ 接收 10/);
-      const selfCard = page.locator(".metric-card").filter({ hasText: "自店核销量" });
+      const selfCard = page.locator(".metric-card").filter({ hasText: "抖音核销量（非考核）" });
       assert.equal(await selfCard.locator(".metric-card__value").innerText(), "7");
       const row = width === 1440 ? page.locator("tbody tr").first() : page.locator(".data-table-mobile-card").first();
       assert.match(await row.innerText(), /30%（3\/10）/);

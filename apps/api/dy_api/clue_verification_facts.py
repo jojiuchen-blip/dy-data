@@ -65,6 +65,9 @@ def enrich_verification_facts(session: Session, rows: list[dict[str, Any]], cuto
         row["verified_store_id"] = chosen.verified_store_id if chosen else None
         row["verified_store_name"] = chosen.verified_store_name if chosen else None
         row["verification_facts"] = [detail.as_dict() for detail in details]
+        row["first_valid_follow_at"] = (
+            metric.first_valid_follow_at.isoformat() if metric and metric.first_valid_follow_at else ""
+        )
         row["follow_counted_pre_verification_sync"] = bool(
             metric and metric.reason_code == "pre_sync_follow_credited"
         )

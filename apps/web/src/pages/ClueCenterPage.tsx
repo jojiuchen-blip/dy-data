@@ -1353,7 +1353,7 @@ export function ClueCenterPage({
             </span>
           </div>
         }
-        description={!isDetailsView ? "与指标看板使用相同口径。跟进和核销率按接收日期取样，自店核销量按该店首次有效核销日期取样；时间均为北京时间。" : undefined}
+        description={!isDetailsView ? "与指标看板使用相同口径。跟进和核销率按接收日期取样，抖音核销量（非考核）按该店首次有效核销日期取样；时间均为北京时间。" : undefined}
         title={pageHeadingTitle}
       />
 
@@ -1600,7 +1600,7 @@ export function ClueCenterPage({
             interactiveTooltip
           />
           <MetricCard
-            label="自店核销量"
+            label="抖音核销量（非考核）"
             meta="按该店首次有效核销日期计单"
             value={metricsWarming || overview.self_store_verification_count == null ? "暂不可用" : formatInteger(overview.self_store_verification_count)}
             description={SELF_STORE_VERIFICATION_DESCRIPTION}

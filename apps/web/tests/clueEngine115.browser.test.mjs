@@ -124,11 +124,11 @@ for (const width of [1440, 390]) {
     });
     await page.goto(`${baseUrl}/clues`);
     const cards = page.locator(".clue-metric-grid");
-    await cards.getByText("自店核销量", { exact: true }).waitFor();
+    await cards.getByText("抖音核销量（非考核）", { exact: true }).waitFor();
     const metric = (label) => cards.locator(".metric-card").filter({ has: page.locator(".metric-card__label").getByText(label, { exact: true }) }).locator(".metric-card__value");
     assert.equal(await metric("24小时跟进率").innerText(), "30%");
     assert.equal(await metric("累计跟进率（辅助）").innerText(), "60%");
-    assert.equal(await metric("自店核销量").innerText(), "7");
+    assert.equal(await metric("抖音核销量（非考核）").innerText(), "7");
     if (width === 390) await page.getByRole("button", { name: /^筛选/ }).click();
     await page.getByLabel("商品范围", { exact: true }).click();
     const changed = page.waitForResponse((response) => response.url().includes("product_scope=byd"));
@@ -146,13 +146,13 @@ for (const width of [1440, 390]) {
     mode = "legacy";
     await page.reload();
     await cards.getByText("暂不可用", { exact: true }).first().waitFor();
-    assert.equal(await metric("自店核销量").innerText(), "暂不可用");
+    assert.equal(await metric("抖音核销量（非考核）").innerText(), "暂不可用");
     assert.equal(await metric("24小时跟进率").innerText(), "暂不可用");
     mode = "warming";
     await page.reload();
     await cards.getByText("暂不可用", { exact: true }).first().waitFor();
     assert.equal(await metric("24小时跟进率").innerText(), "暂不可用");
-    assert.equal(await metric("自店核销量").innerText(), "暂不可用");
+    assert.equal(await metric("抖音核销量（非考核）").innerText(), "暂不可用");
     assert.doesNotMatch(await cards.innerText(), /0 \/ 0/);
   }));
 }
@@ -218,7 +218,7 @@ for (const width of [1440, 921, 390]) {
     const header = page.locator(".workspace-topbar");
     const trigger = header.getByRole("button", { name: "查看线索流转公告全文", exact: true });
     await trigger.waitFor();
-    await page.locator(".clue-metric-grid").getByText("自店核销量", { exact: true }).waitFor();
+    await page.locator(".clue-metric-grid").getByText("抖音核销量（非考核）", { exact: true }).waitFor();
     const track = header.locator(".workspace-announcement__track");
     assert.match(await track.innerText(), /精诚养车首批商品线索已正式开启流转/);
     if (width !== 390) {
