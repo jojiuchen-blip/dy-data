@@ -5,7 +5,7 @@ from playwright.sync_api import expect
 
 from test_visual_clue_onboarding import (
     browser, vite_real_api_base_url, tour_backend,
-    connect_backend, close_backend_context,
+    connect_backend, close_backend_context, open_clue_list,
 )
 
 
@@ -38,7 +38,7 @@ def test_verification_store_and_filter(browser, vite_real_api_base_url, tour_bac
     page.on("pageerror", lambda error: errors.append(str(error)))
     connect_backend(page, base)
     try:
-        page.goto(f"{vite_real_api_base_url}/clues/details?product_type=all")
+        open_clue_list(page, f"{vite_real_api_base_url}/clues/details?product_type=all")
         surface = page.locator(".clue-card-list" if width < 768 else ".clue-table-wrap")
         # The desktop container class is resolved from the table to avoid layout coupling.
         if width >= 768:
