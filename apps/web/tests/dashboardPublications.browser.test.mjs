@@ -29,6 +29,9 @@ async function withPage(run) {
     if (url.pathname.endsWith("/auth/me")) return route.fulfill({ json: payload(user) });
     if (url.pathname.endsWith("/commission-rules/summary")) return route.fulfill({ json: payload({ non_commission_owner_accounts: [], commission_skus: [] }) });
     if (await handler(route, url)) return;
+    if (url.pathname.endsWith("/finance/registered-fees")) {
+      return route.fulfill({ json: payload({ available: false }) });
+    }
     return route.fulfill({ json: payload({}) });
   });
   try { await run({ page, requests, handle: (next) => { handler = next; } }); assert.deepEqual(errors, []); }
@@ -137,6 +140,48 @@ test("expired fixed version recovers once, 422 never retries, and 503 refresh ke
   await page.getByRole("button", { name: "导出排行", exact: true }).isDisabled().then((value) => assert.equal(value, true));
   assert.equal(requests.length, before + 1);
   assert.equal(requests.at(-1).searchParams.get("publication_id"), "r2", "failed latest refresh must keep the previous version pinned");
+}));
+
+test("finance register pins the source version and switches back to original statements on demand", async () => withPage(async ({ page, requests, handle }) => {
+  const version = "a".repeat(64);
+  handle(async (route, url) => {
+    if (url.pathname.endsWith("/finance/registered-fees")) {
+      await route.fulfill({ json: payload({
+        available: true, version, month: "2026-10", feeDirection: "PROMOTION", metricScope: "MONTH",
+        amountCent: 321, page: 1, pageSize: 50, total: 1,
+        list: [{ statementMonth: "2026-10", subject: "登记主体", sourceRow: 2, sapCode: "00012", amountCent: 321 }],
+      }) });
+      return true;
+    }
+    if (url.pathname.endsWith("/finance/registered-fees/export")) {
+      await route.fulfill({ contentType: "text/csv", headers: { "Content-Disposition": "attachment; filename=original.csv" }, body: "store\n" });
+      return true;
+    }
+    if (url.pathname.endsWith("/finance/summary")) {
+      await route.fulfill({ json: payload({ metrics: {} }, "finance", "orig") });
+      return true;
+    }
+    if (url.pathname.endsWith("/finance/invoices")) {
+      await route.fulfill({ json: payload({ list: [], total: 0, page: 1, pageSize: 50 }, "finance", "orig") });
+      return true;
+    }
+    return false;
+  });
+  await page.goto(`${baseUrl}/finance/promotion?month=2026-10`);
+  await page.locator("tbody").getByText("登记主体").waitFor();
+  assert.match(await page.locator("tbody").innerText(), /3\.21/);
+  assert.equal(requests.filter((url) => url.pathname.endsWith("/finance/summary")).length, 0);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "导出当前筛选结果", exact: true }).click();
+  await download;
+  const exported = requests.find((url) => url.pathname.endsWith("/finance/registered-fees/export"));
+  assert.equal(exported.searchParams.get("version"), version);
+  assert.equal(exported.searchParams.get("month"), "2026-10");
+  await page.getByRole("button", { name: "查看原账单与发票" }).click();
+  await page.locator(".publication-time").waitFor();
+  assert.equal(requests.find((url) => url.pathname.endsWith("/finance/invoices")).searchParams.get("publication_id"), "orig");
+  await page.getByRole("button", { name: "返回财务登记" }).click();
+  await page.locator("tbody").getByText("登记主体").waitFor();
 }));
 
 test("finance first summary pins list and export to same version", async () => withPage(async ({ page, requests, handle }) => {
