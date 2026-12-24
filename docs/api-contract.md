@@ -288,6 +288,6 @@ DYDATA-104 的账号、渠道生效月延续及显式停用接口见 [结算范�
 
 ## DYDATA-150 商品分配配置
 
-商品规则批量发布沿用本人交互会话、商品授权、预览、幂等键与逐商品结果。可选 `rules.routing_profile` 为 `standard`（既有规则）、`single`（单店）或 `relay`（前两轮允许续派，末轮保留）。省略时保留原值。后两者限独立精诚商品，不写入共享基座。时限仍由 `first_follow_up_sla_hours` 控制，试验采用 48。24 小时看板口径独立。首派筛选规则相同。
+商品规则批量发布沿用本人交互会话、商品授权、预览、幂等键与逐商品结果。可选 `rules.routing_profile` 为 `standard`（既有规则）、`single`（单店）或 `relay`（前两轮允许续派，末轮保留）。省略时保留原值。后两者限独立精诚商品，不写入共享基座。切换到试验模式须已开启流转，具有非空的有效名单，并显式提交 `first_follow_up_sla_hours=48`。正式提交以 `expected_list_versions` 逐商品核对预览时的名单版本，换版返回 `LIST_VERSION_CHANGED`，该商品不写入。已发布的试验商品在列表和提交回执中返回 `score_run_id`、`published_at`、`auto_expiry_enabled`、`follow_24h_weight`、`conversion_weight`、`lookback_days` 和 `min_samples`，不将旧版回执复制到变更预览。24 小时看板口径独立。首派筛选规则相同。
 
 轮次 CSV 在最后追加 `product_id`、`rule_version_id`、`assignment_source`、`first_valid_follow_at`。最后一项复用现有任务事实，按该轮最早获计的有效提交取时刻，未提交留空。重接来源为 `product_reentry`，各轮按业务轮次展示。任务编号是唯一键，重新接入不会复用原任务编号。按订单排除重接记录及对应旧轮次后再做新单对照。权限、看板核销计算与历史导出不变。

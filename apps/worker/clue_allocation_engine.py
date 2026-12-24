@@ -619,7 +619,7 @@ def continue_product_routing(
     session: Session,
     lead_key: str,
     *,
-    now: datetime,
+    now: datetime | None,
     transition_key: str,
     prepared_scores: _AllocationBatchContext | None = None,
 ) -> AllocationResult:
@@ -636,7 +636,7 @@ def continue_product_routing(
     if lead.routing_mode != "flow":
         return AllocationResult(lead.lead_key, "skipped", "product_routing_not_enabled", None, None)
     return _allocate_product_routing_locked(
-        session, lead, now=_aware(now), actor="product_routing_continuation",
+        session, lead, now=now, actor="product_routing_continuation",
         transition_key=_required_text(transition_key, "transition_key"),
         batch_context=prepared_scores,
         require_prepared_scores=prepared_scores is not None,
@@ -678,7 +678,7 @@ def _allocate_product_routing_locked(
     session: Session,
     lead: ClueMasterLead,
     *,
-    now: datetime,
+    now: datetime | None,
     actor: str,
     transition_key: str,
     execution_mode: str = "formal",
@@ -700,6 +700,9 @@ def _allocate_product_routing_locked(
             .where(ClueAssignmentRound.execution_mode.in_(("formal", "legacy"))).limit(1))
         if conflicting is not None:
             return AllocationResult(lead.lead_key, "skipped", "order_already_has_task_stream", None, None)
+    # A live continuation can block on the old task or order lock. Sample its
+    # evidence cutoff here so a refund that committed while waiting is visible.
+    now = _aware(now or utcnow())
     if trial:
         terminal = load_terminal_evidence(session, {lead.order_id}, observed_through=now).get(lead.order_id)
         is_terminal = terminal is not None and terminal.is_terminal

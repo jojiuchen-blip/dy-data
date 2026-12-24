@@ -210,7 +210,9 @@ def run_product_follow_up_batch(
                     .where(ClueAssignmentRound.assignment_round_id == round_id)
                     .with_for_update().execution_options(populate_existing=True, autoflush=False)
                 )
-                outcome, cause = _process_product_due_round(session, lead, round_row, processed_at)
+                # The batch cutoff selects candidates. Recheck evidence at lock
+                # acquisition and handoff, retaining an explicit replay clock.
+                outcome, cause = _process_product_due_round(session, lead, round_row, now)
                 session.commit()
                 stats["processed"] += 1
                 stats[outcome] += 1
@@ -257,8 +259,9 @@ def _process_product_due_round(
     session: Session,
     lead: ClueMasterLead,
     round_row: ClueAssignmentRound | None,
-    now: datetime,
+    fixed_now: datetime | None,
 ) -> tuple[str, str | None]:
+    now = _aware(fixed_now)
     if (lead.routing_mode != "flow" or round_row is None
             or not _is_current_self_owned_round(lead, round_row)):
         return "skipped", None
@@ -295,9 +298,12 @@ def _process_product_due_round(
 
     with session.no_autoflush:
         prepared = prepare_continuation_scores(session, lead, now=now)
+    now = _aware(fixed_now)
     if prepared.no_remaining_store and policy.get("routing_profile") == "relay":
         # A valid empty city pool is different from an unavailable list or anchor.
         # Keep the original task and its audit trail out of future expiry batches.
+        if refresh_terminal_evidence_for_locked_lead(session, lead, now=now):
+            return "terminal_closed", None
         round_row.auto_expiry_enabled = False
         round_row.expires_at = None
         round_row.updated_at = now
@@ -305,7 +311,7 @@ def _process_product_due_round(
     # Flush the old task before creating a new one, still in the same transaction.
     _close_for_reassignment(lead, round_row, cause, now, session)
     result = continue_product_routing(
-        session, lead.lead_key, now=now, prepared_scores=prepared,
+        session, lead.lead_key, now=fixed_now, prepared_scores=prepared,
         transition_key=f"follow-up-due:{round_row.assignment_round_id}:{cause}",
     )
     if lead.normalized_order_status in TERMINAL_ORDER_STATUSES:
@@ -401,7 +407,8 @@ def _apply_product_summary(
         base = appointment_at if action == "appointment" else now
         round_row.protection_started_at = now
         round_row.protection_expires_at = base + timedelta(hours=int(policy[f"{action}_hours"]))
-        round_row.expires_at = round_row.protection_expires_at if round_row.auto_expiry_enabled else None
+        retained = policy["routing_profile"] in ("single", "relay") and not round_row.auto_expiry_enabled
+        round_row.expires_at = None if retained else round_row.protection_expires_at
 
 
 def _close_product_round(

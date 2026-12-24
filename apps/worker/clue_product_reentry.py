@@ -10,21 +10,26 @@ from pathlib import Path
 from time import sleep
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import (
     ClueAllocationAuditLog, ClueAllocationRuleVersion, ClueAssignmentRound, ClueCenterOrder,
     ClueFollowUpRecord, ClueLeadRuleVersionBinding, ClueMasterLead, ClueProductRoutingConfig,
     RawDouyinClue, RawDouyinOrder, RawDouyinOrderCoupon, RawDouyinRefundRecord,
-    RawDouyinVerifyRecord,
+    RawDouyinVerifyRecord, ClueProductStoreListVersion, ClueProductStoreListMember,
+    ClueHeadquartersPoolEntry, DouyinRefundEvent, StoreScoreSnapshotRun,
 )
+from apps.api.dy_api.clue_product_routing_policy import DEFAULT_FOLLOW_UP_POLICY
 from apps.worker.clue_allocation import (
     _coupon_statuses_by_order, _resolve_status, _verified_at_by_order, load_terminal_evidence,
 )
 from apps.worker.clue_allocation_engine import _allocate_product_routing_locked
 from apps.worker.clue_follow_up_state import _close_for_reassignment
 from apps.worker.clue_rule_versions import rule_version_snapshot
+from apps.worker.clue_trial_scores import TRIAL_KEY, TRIAL_MODE
+from apps.worker.collectors.normalizers import first, text as source_text
+from apps.worker.collectors.orders import _coupon_rows
 from apps.worker.order_status import ACTIVE_COUPON_STATUSES
 
 SINCE = datetime(2026, 12, 16, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -44,6 +49,51 @@ def _limit(session):
     if session.get_bind().dialect.name == "postgresql":
         session.execute(text("SET LOCAL lock_timeout = '1s'"))
         session.execute(text("SET LOCAL statement_timeout = '10s'"))
+
+
+def _configuration(session, products, *, lock=False):
+    """Pin every selected product, including products with no old leads."""
+    config, version = ClueProductRoutingConfig, ClueAllocationRuleVersion
+    lists, members, runs = ClueProductStoreListVersion, ClueProductStoreListMember, StoreScoreSnapshotRun
+    query = (select(config, version)
+             .join(version, version.rule_version_id == config.rule_version_id)
+             .join(lists, lists.list_version_id == config.active_list_version_id)
+             .where(config.product_id.in_(products), config.routing_enabled.is_(True),
+                    version.rule_id == config.rule_id, version.status == "published",
+                    lists.product_id == config.product_id,
+                    exists().where(members.list_version_id == lists.list_version_id))
+             .order_by(config.product_id))
+    if lock:
+        query = query.with_for_update(of=config, read=True, nowait=True)
+    frozen = {}
+    for row, rule in session.execute(query):
+        profile = products[row.product_id]
+        snapshot = rule.snapshot or {}
+        if (profile not in ("single", "relay") or snapshot.get("routing_profile") != profile
+                or snapshot.get("product_scope") != "jingcheng" or not snapshot.get("score_run_id")
+                or rule.first_follow_up_sla_hours != 48 or rule.auto_expiry_enabled != (profile == "relay")
+                or (rule.follow_24h_weight, rule.conversion_weight, rule.lookback_days, rule.min_samples) != (1, 0, 30, 5)
+                or (profile == "relay" and snapshot.get("follow_up_policy") != DEFAULT_FOLLOW_UP_POLICY)):
+            return None
+        frozen[row.product_id] = [rule.rule_version_id, row.active_list_version_id, snapshot["score_run_id"]]
+    score_runs = {values[2] for values in frozen.values()}
+    if frozen.keys() != products.keys() or len(score_runs) != 1:
+        return None
+    if not session.scalar(select(runs.snapshot_run_id).where(
+            runs.snapshot_run_id.in_(score_runs), runs.run_mode == TRIAL_MODE, runs.scheduled_key == TRIAL_KEY)):
+        return None
+    return frozen
+
+
+def _guard_source_writes(session):
+    if session.get_bind().dialect.name == "postgresql":
+        # Row locks cannot fence newly inserted refund or verification rows.
+        # Never wait for an active import. Release after this one order.
+        session.execute(text(
+            "LOCK TABLE raw_douyin_clues, raw_douyin_orders, raw_douyin_order_coupons, "
+            "raw_douyin_refund_records, douyin_refund_event, raw_douyin_verify_records, "
+            "settlement_order_details IN SHARE MODE NOWAIT"
+        ))
 
 
 def _selection(session, products, until):
@@ -86,17 +136,55 @@ def _load_evidence(session, leads, now):
         "lead_counts": Counter(session.scalars(select(ClueMasterLead.order_id).where(
             ClueMasterLead.order_id.in_(orders)))),
         "bindings": index(ClueLeadRuleVersionBinding, ClueLeadRuleVersionBinding.lead_key, keys),
+        "headquarters": set(session.scalars(select(ClueHeadquartersPoolEntry.lead_key).where(
+            ClueHeadquartersPoolEntry.lead_key.in_(keys), ClueHeadquartersPoolEntry.status == "active"))),
         "configs": configs, "versions": versions, "rounds": rounds, "coupons": coupons,
         "followed": set(session.scalars(select(ClueFollowUpRecord.order_id).where(
             ClueFollowUpRecord.order_id.in_(orders)))),
         "centers": index(ClueCenterOrder, ClueCenterOrder.order_id, orders),
         "orders": index(RawDouyinOrder, RawDouyinOrder.order_id, orders),
         "after_sale": set(session.scalars(select(RawDouyinRefundRecord.order_id).where(
-            RawDouyinRefundRecord.order_id.in_(orders)))),
+            RawDouyinRefundRecord.order_id.in_(orders)).union_all(
+                select(DouyinRefundEvent.order_id).where(DouyinRefundEvent.order_id.in_(orders))))),
         "verified": verified, "verified_at": _verified_at_by_order(session, orders, now=now),
         "states": _coupon_statuses_by_order(session, orders),
         "terminal": load_terminal_evidence(session, orders, observed_through=now),
     }
+
+
+def _consistent_ownership(lead, rows, center):
+    if any((r.closed_at is None) != (r.round_status == "active_unfollowed")
+           or r.round_status == "active_followed" for r in rows):
+        return False
+    active = [r for r in rows if r.closed_at is None]
+    if lead.lifecycle_status == "active":
+        return bool(lead.allocation_state == "assigned" and lead.pool_location == "store_follow_up_pool"
+                    and not lead.closed_at and not lead.closed_reason and len(active) == 1
+                    and active[0].assignment_round_id == lead.current_assignment_round_id
+                    and center and center.current_assignment_round_id == lead.current_assignment_round_id
+                    and center.current_round_status == "active_unfollowed" and center.lead_status == "active"
+                    and center.assigned_store_id == active[0].assigned_store_id)
+    return (lead.lifecycle_status == "closed_order" and lead.closed_reason in REOPENABLE
+            and lead.allocation_state == "closed" and lead.pool_location == "closed"
+            and lead.closed_at is not None and not lead.current_assignment_round_id and not active
+            and (not center or (center.lead_status == "closed" and
+                 center.current_assignment_round_id in {None, *(r.assignment_round_id for r in rows)})))
+
+
+def _coupon_evidence_matches(order, coupons):
+    embedded = _coupon_rows(order.raw_payload or {})
+    if not embedded:
+        return True
+    ids = set()
+    for row in embedded:
+        key = source_text(first(row, "coupon_id", "certificate_id", "code"))
+        status = source_text(first(row, "coupon_status", "certificate_status", "status", "item_status"))
+        if (not key or key in ids or status not in ACTIVE_COUPON_STATUSES
+                or any(row.get(field) not in (None, "", 0, "0") for field in (
+                    "refund_time", "coupon_refund_time", "coupon_refunded_cent", "refund_amount"))):
+            return False
+        ids.add(key)
+    return ids == {r.coupon_id for r in coupons}
 
 
 def _eligible(lead, products, until, now, facts):
@@ -120,6 +208,9 @@ def _eligible(lead, products, until, now, facts):
     current = binding.rule_version_snapshot or {}
     if current.get("routing_profile") in ("single", "relay") or current.get("reentry_batch"):
         return None, "already_new"
+    if (lead.lead_key in facts["headquarters"] or current.get("product_id") != lead.routing_product_id
+            or current.get("rule_version_id") != binding.rule_version_id):
+        return None, "state_conflict"
     version = facts["versions"].get(config.rule_version_id)
     if (not version or version.status != "published" or (version.snapshot or {}).get("routing_profile")
             != products[lead.routing_product_id] or not version.snapshot.get("score_run_id")
@@ -134,10 +225,11 @@ def _eligible(lead, products, until, now, facts):
         return None, "prior_contact_or_terminal"
     if any(r.lead_key != lead.lead_key or r.round_no not in (0, 1, 2) for r in rows):
         return None, "ambiguous_rounds"
-    active = [r.assignment_round_id for r in rows if not r.closed_at]
-    if active != ([lead.current_assignment_round_id] if lead.current_assignment_round_id else []):
+    if any(r.execution_mode == "formal" and r.rule_version_id != binding.rule_version_id for r in rows):
         return None, "state_conflict"
     center = facts["centers"].get(oid)
+    if not _consistent_ownership(lead, rows, center):
+        return None, "state_conflict"
     if center and (center.is_followed or center.verified_at or
                    center.follow_result not in (None, "pending")):
         return None, "center_contact_or_terminal"
@@ -147,7 +239,8 @@ def _eligible(lead, products, until, now, facts):
     if oid in facts["after_sale"]:
         return None, "after_sale"
     coupons = facts["coupons"][oid]
-    if not coupons or any(c.coupon_refunded_cent or c.coupon_refunded_amount_cent or c.coupon_refund_time
+    if not coupons or not _coupon_evidence_matches(order, coupons) or any(
+                          c.coupon_refunded_cent or c.coupon_refunded_amount_cent or c.coupon_refund_time
                           or c.latest_refund_at for c in coupons):
         return None, "missing_coupon_or_refund"
     if oid in facts["verified"]:
@@ -169,6 +262,13 @@ def _eligible(lead, products, until, now, facts):
 def preview(factory, products, until):
     counts = Counter()
     items = []
+    with factory() as session:
+        _limit(session)
+        frozen = _configuration(session, products)
+    result = {"batch": BATCH, "products": products, "until": until.isoformat(),
+              "configuration": frozen, "items": items}
+    if not frozen:
+        return {**result, "counts": {"new_profile_not_ready": 1}}
     last = None
     while True:
         with factory() as session:
@@ -190,8 +290,11 @@ def preview(factory, products, until):
                     items.append(item)
             last = keys[-1]
         sleep(0.2)
-    return {"batch": BATCH, "products": products, "until": until.isoformat(),
-            "counts": dict(counts), "items": items}
+    with factory() as session:
+        _limit(session)
+        if _configuration(session, products) != frozen:
+            return {**result, "items": [], "counts": {"new_profile_not_ready": 1}}
+    return {**result, "counts": dict(counts)}
 
 class NoReplacement(Exception):
     """Roll back old ownership if the new selection cannot be completed."""
@@ -205,10 +308,14 @@ def apply_one(factory, plan, candidate, actor, backup_reference):
     try:
         with factory.begin() as session:
             _limit(session)
+            if not plan.get("configuration") or _configuration(
+                    session, plan["products"], lock=True) != plan["configuration"]:
+                raise ValueError("product configuration changed; stop and preview again")
             lead = session.scalar(select(ClueMasterLead).where(
                 ClueMasterLead.lead_key == candidate["key"]).with_for_update(skip_locked=True))
             if not lead:
                 return "missing_or_busy"
+            _guard_source_writes(session)
             now = datetime.now(timezone.utc)
             config = session.get(ClueProductRoutingConfig, lead.routing_product_id, with_for_update={"read": True})
             item, reason = _eligible(lead, plan["products"], until, now, _load_evidence(session, [lead], now))
@@ -244,7 +351,15 @@ def apply_one(factory, plan, candidate, actor, backup_reference):
             result = _allocate_product_routing_locked(
                 session, lead, now=now, actor=actor, transition_key=BATCH, allow_headquarters=True,
             )
-            if result.status != "assigned" or not result.assignment_round_id:
+            if result.status != "assigned" or result.reason or not result.assignment_round_id:
+                raise NoReplacement()
+            new = session.get(ClueAssignmentRound, result.assignment_round_id)
+            center = session.scalar(select(ClueCenterOrder).where(ClueCenterOrder.order_id == lead.order_id))
+            if (not new or new.lead_key != lead.lead_key or new.rule_version_id != binding.rule_version_id
+                    or new.assigned_at_source != "product_reentry" or new.round_no not in (3, 4, 5)
+                    or new.closed_at or new.round_status != "active_unfollowed"
+                    or lead.current_assignment_round_id != new.assignment_round_id
+                    or not center or center.current_assignment_round_id != new.assignment_round_id):
                 raise NoReplacement()
             session.add(ClueAllocationAuditLog(
                 audit_log_id="reentry-" + _stamp([BATCH, lead.lead_key]), actor=actor,
@@ -269,7 +384,7 @@ def main(argv=None):
     parser.add_argument("--backup-reference")
     parser.add_argument("--digest")
     parser.add_argument("--offset", type=int, default=0)
-    parser.add_argument("--limit", type=int, default=20, choices=range(1, 51))
+    parser.add_argument("--limit", type=int, default=5, choices=range(1, 51))
     args = parser.parse_args(argv)
     products = json.loads(args.products.read_text("utf-8-sig"))
     if (not isinstance(products, dict) or Counter(products.values()) != {"single": 2, "relay": 7}
@@ -284,13 +399,18 @@ def main(argv=None):
             json.dump(result, handle)
         print(json.dumps({"counts": result["counts"], "digest": _stamp(result)}))
         return
+    if args.offset == 0 and args.limit > 5:
+        parser.error("first batch is limited to five orders")
     plan = json.loads(args.apply.read_text("utf8"))
     if (not args.actor or not args.backup_reference or args.offset < 0 or _stamp(plan) != args.digest
             or products != plan["products"] or plan["counts"].get("new_profile_not_ready")):
         parser.error("check preview, versions, actor, digest and backup")
     counts = Counter()
     for item in plan["items"][args.offset:args.offset + args.limit]:
-        counts[apply_one(factory, plan, item, args.actor, args.backup_reference)] += 1
+        outcome = apply_one(factory, plan, item, args.actor, args.backup_reference)
+        if outcome == "missing_or_busy":
+            parser.error(f"locked or missing lead at offset {args.offset + sum(counts.values())}; preview again")
+        counts[outcome] += 1
         sleep(0.25)
     print(json.dumps({"counts": counts, "next_offset": args.offset + sum(counts.values())}))
 

@@ -61,6 +61,31 @@ def _wait_on_lock(engine, pid):
     pytest.fail("competing transaction did not wait for product row lock")
 
 
+def test_reentry_uses_one_frozen_configuration_and_fails_fast_on_import(product_pg_engine):
+    from apps.worker.clue_product_reentry import _configuration, _guard_source_writes
+    from sqlalchemy.exc import OperationalError
+
+    with Session(product_pg_engine) as session:
+        _batch(session, "publish_list", store_ids=["001"])
+        _batch(session, "enable", authorization_note="测试名单已确认")
+        active = session.get(ClueProductRoutingConfig, "p-jc").active_list_version_id
+        result = _batch(session, "publish_rule", expected_list_versions={"p-jc": active},
+                        rules={"routing_profile": "single", "first_follow_up_sla_hours": 48})
+        assert result["succeeded"] == 1
+        session.commit()
+        frozen = _configuration(session, {"p-jc": "single"}, lock=True)
+        assert frozen["p-jc"][1] == active
+        for table in ("raw_douyin_refund_records", "settlement_order_details"):
+            with product_pg_engine.begin() as writer:
+                writer.execute(text(f"LOCK TABLE {table} IN ROW EXCLUSIVE MODE"))
+                with pytest.raises(OperationalError) as error:
+                    _guard_source_writes(session)
+                assert error.value.orig.sqlstate == "55P03"
+                session.rollback()
+        _guard_source_writes(session)
+        session.rollback()
+
+
 def test_daily_catalogue_keeps_last_verified_postgres_scope(product_pg_engine):
     product_id = "7260000000000000000"
     with Session(product_pg_engine) as session:

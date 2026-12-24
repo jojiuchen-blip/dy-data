@@ -255,3 +255,40 @@ def test_terminal_discovered_by_real_continuation_is_committed_without_retry(pro
         assert row.closed_at == NOW + timedelta(hours=2)
         assert row.reassigned_at is None and row.reassign_reason is None
         assert session.get(ClueMasterLead, "lead-1").allocation_state == "closed"
+
+
+@pytest.mark.parametrize("has_next", [True, False])
+def test_live_expiry_observes_refund_newer_than_batch_cutoff(product_factory, monkeypatch, has_next):
+    factory, state = product_factory
+    with factory.begin() as session:
+        first = clue_allocation_engine.allocate_lead(session, "lead-1", now=NOW)
+    if not has_next:
+        state["stores"] = {first.selected_store_id}
+        policy = clue_follow_up_state._product_follow_up_policy
+        monkeypatch.setattr(clue_follow_up_state, "_product_follow_up_policy",
+                            lambda *args: {**policy(*args), "routing_profile": "relay"})
+    batch = NOW + timedelta(days=1)
+    clock = [batch]
+    monkeypatch.setattr(clue_allocation_engine, "utcnow", lambda: clock[0])
+    aware = clue_follow_up_state._aware
+    monkeypatch.setattr(clue_follow_up_state, "_aware", lambda value: aware(value or clock[0]))
+    prepare = clue_allocation_engine.prepare_continuation_scores
+
+    def refund_while_scoring(*args, **kwargs):
+        scores = prepare(*args, **kwargs)
+        assert scores.no_remaining_store == (not has_next)
+        clock[0] += timedelta(seconds=5)
+        with factory.begin() as source:
+            source.add(RawDouyinOrder(order_id="order-1", order_status="201", updated_at=NOW))
+            source.flush()
+            source.add(RawDouyinOrderCoupon(order_id="order-1", coupon_id="batch-refund",
+                coupon_status="301", coupon_status_normalized="refunded",
+                latest_refund_at=clock[0], source_observed_at=clock[0]))
+        return scores
+
+    monkeypatch.setattr(clue_allocation_engine, "prepare_continuation_scores", refund_while_scoring)
+    result = clue_follow_up_state.run_product_follow_up_batch(factory)
+    assert result["terminal_closed"] == 1 and result["failed"] == result["assigned"] == 0
+    with factory() as session:
+        assert session.query(ClueAssignmentRound).one().assignment_round_id == first.assignment_round_id
+        assert session.get(ClueMasterLead, "lead-1").normalized_order_status == "refunded"

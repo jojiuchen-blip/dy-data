@@ -216,7 +216,7 @@ export function AdminClueRoutingProductsPage() {
     const transaction = pendingApply ?? {
       body: {
         ...clueRoutingBodyForResults(review.body, review.results, "preview"), preview: false,
-        ...(review.body.action === "enable" ? { expected_list_versions: Object.fromEntries(review.results.filter((row) => row.status === "preview").map((row) => [row.product_id, row.before.list_version ?? null])) } : {}),
+        ...(["enable", "publish_rule"].includes(review.body.action) ? { expected_list_versions: Object.fromEntries(review.results.filter((row) => row.status === "preview").map((row) => [row.product_id, row.before.list_version ?? null])) } : {}),
         ...(review.body.action === "request_auto_list" ? { expected_douyin_scope_checks: Object.fromEntries(review.results.flatMap((row) => {
           const verifiedAt = row.after.douyin_store_scope?.checked_at;
           return row.status === "preview" && row.before.store_list_source !== "douyin" && row.after.store_list_source === "douyin" && verifiedAt
@@ -348,7 +348,7 @@ export function AdminClueRoutingProductsPage() {
             {listText && !parsedLists?.error ? <p className="resource-notice">已识别 {parsedLists?.lists.length} 个商品，{parsedLists?.lists.reduce((sum, row) => sum + row.store_ids.length, 0)} 条商品与门店关系，等待服务端校验。</p> : null}
           </> : null}
         </div> : null}
-        {action === "publish_rule" ? <div className="clue-routing-editor"><p className="resource-notice">跟进优先模式仅适用于精诚养车试验商品，单店和兜底不自动关单。只发布勾选字段，其余字段各商品保留原值。本品首次开启前继承精诚共享基座，须先按已确认名单开启，之后可发布独立规则。精诚养车可在关闭时预配规则。第 0、1 轮为 10 公里，第 2 轮同城兜底；首次跟进期限不改变看板固定 24 小时跟进率口径。</p><ClueRoutingRuleEditor disabled={Boolean(busy)} draft={ruleDraft} onChange={setRuleDraft} /></div> : null}
+        {action === "publish_rule" ? <div className="clue-routing-editor"><p className="resource-notice">跟进优先模式仅适用于已开启流转的精诚养车试验商品。切换时请同时勾选首次跟进期限并填写 48 小时。单店和兜底不自动关单。只发布勾选字段，其余字段各商品保留原值。本品首次开启前继承精诚共享基座，须先按已确认名单开启，之后可发布独立规则。精诚养车可在关闭时预配常规规则。第 0、1 轮为 10 公里，第 2 轮同城兜底；首次跟进期限不改变看板固定 24 小时跟进率口径。</p><ClueRoutingRuleEditor disabled={Boolean(busy)} draft={ruleDraft} onChange={setRuleDraft} /></div> : null}
         {action === "request_auto_list" ? <p className="resource-notice">精诚养车和比亚迪本品均可接入。已有手动名单时，首次抖音名单须与当前有效名单一致。接入后每天更新，失败时沿用最后一版有效名单。流转须单独开启。</p> : null}
         {action === "restore_manual_list" ? <p className="resource-notice">恢复最近一次成功发布的手动名单，并允许继续上传。如果没有历史手动名单，沿用当前名单，直到首次手动发布。</p> : null}
         {action === "enable" || action === "disable" ? <div className="clue-routing-editor">

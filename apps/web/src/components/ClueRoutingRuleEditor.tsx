@@ -48,6 +48,9 @@ export function readClueRoutingRuleDraft(draft: ClueRoutingRuleDraft): { rules: 
       rules[field.key] = current.value;
     }
   }
+  if (["single", "relay"].includes(String(rules.routing_profile)) && rules.first_follow_up_sla_hours !== 48) {
+    return { rules: {}, error: "选择跟进优先模式时，请勾选首次跟进期限并填写 48 小时。" };
+  }
   return { rules: rules as ClueRoutingRuleWrite, error: Object.keys(rules).length ? "" : "请勾选至少一个要发布的规则字段。" };
 }
 
@@ -85,7 +88,7 @@ export function ClueRoutingRuleEditor({ draft, onChange, disabled = false, selec
 }
 
 export function routingSummary(snapshot: Partial<ClueRoutingRuleSnapshot>) {
-  if (snapshot.routing_profile === "single") return "单店留存 · 不自动到期";
+  if (snapshot.routing_profile === "single") return `单店留存 · 不自动到期（首次跟进期限 ${snapshot.first_follow_up_sla_hours} 小时）`;
   if (snapshot.routing_profile === "relay") return `前两轮 ${snapshot.first_follow_up_sla_hours} 小时转派 · 兜底留店`;
   return `首次跟进 ${snapshot.first_follow_up_sla_hours} 小时`;
 }
@@ -100,7 +103,12 @@ export function ClueRoutingRuleSummary({ snapshot }: { snapshot: Partial<ClueRou
   if (snapshot.routing_profile === "single" || snapshot.routing_profile === "relay") {
     return <dl className="clue-routing-rule-summary">
       <div><dt>派单</dt><dd>{routingSummary(snapshot)}</dd></div>
-      <div><dt>评分</dt><dd>试验启动前 30 天的 24 小时有效跟进率占 100%，同分看累计跟进率，再看距离。</dd></div>
+      {snapshot.published_at ? <>
+        <div><dt>评分</dt><dd>近 {snapshot.lookback_days} 天，最少 {snapshot.min_samples} 次。及时跟进权重 {snapshot.follow_24h_weight}，核销权重 {snapshot.conversion_weight}。</dd></div>
+        <div><dt>评分批次</dt><dd>{snapshot.score_run_id ?? "未生成"}</dd></div>
+        <div><dt>生效时间</dt><dd>{new Date(snapshot.published_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}（北京时间）</dd></div>
+        <div><dt>自动到期</dt><dd>{snapshot.auto_expiry_enabled ? "开启" : "关闭"}</dd></div>
+      </> : <div><dt>评分</dt><dd>试验启动前 30 天的 24 小时有效跟进率占 100%，同分看累计跟进率，再看距离。</dd></div>}
       {snapshot.routing_profile === "relay" ? <>
         <div><dt>前两轮保护</dt><dd>预约后 {hours(policy?.appointment_hours)}，进一步跟进 {hours(policy?.further_follow_up_hours)}，未联系上 {hours(policy?.unreachable_hours)}。</dd></div>
         <div><dt>保护到期</dt><dd>预约{policy?.appointment_action === "close" ? "关闭" : "续派"}，进一步跟进{policy?.further_follow_up_action === "close" ? "关闭" : "续派"}，未联系上{policy?.unreachable_action === "close" ? "关闭" : "续派"}。续派无下家时留店。</dd></div>

@@ -210,6 +210,13 @@ def test_admin_can_view_and_manually_refresh_m1_store_score_snapshots(
     assert view.json()["data"]["run"]["snapshot_run_id"] == "score-run-test"
     assert view.json()["data"]["rows"][0]["composite_score"] == 0.5
 
+    from apps.worker.clue_trial_scores import ensure_trial_baseline
+
+    ensure_trial_baseline(db_session, "fixture")
+    db_session.commit()
+    default = client.get("/api/v1/admin/clue-allocation/store-scores")
+    assert default.json()["data"]["run"]["snapshot_run_id"] == "score-run-test"
+
     missing_rule_version = client.post(
         "/api/v1/admin/clue-allocation/store-scores/refresh",
         json={},

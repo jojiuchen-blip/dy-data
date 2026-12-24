@@ -3083,14 +3083,20 @@ def _validated_store_score_config(
 
 
 def _score_rule_version_ids_for_refresh(session: Session) -> list[str]:
+    # Trial bindings always use the frozen launch baseline, even after retirement.
+    def scheduled(snapshot):
+        return func.coalesce(snapshot["routing_profile"].as_string(), "standard").not_in(("single", "relay"))
+
     published_version_ids = session.scalars(
         select(ClueAllocationRuleVersion.rule_version_id)
         .where(ClueAllocationRuleVersion.status == "published")
+        .where(scheduled(ClueAllocationRuleVersion.snapshot))
         .order_by(ClueAllocationRuleVersion.rule_version_id)
     ).all()
     bound_version_ids = session.scalars(
         select(ClueLeadRuleVersionBinding.rule_version_id)
         .join(ClueMasterLead, ClueMasterLead.lead_key == ClueLeadRuleVersionBinding.lead_key)
+        .where(scheduled(ClueLeadRuleVersionBinding.rule_version_snapshot))
         .where(ClueMasterLead.lifecycle_status == "active")
         .where(ClueMasterLead.normalized_order_status == "active")
         .order_by(ClueLeadRuleVersionBinding.rule_version_id)

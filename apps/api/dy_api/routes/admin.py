@@ -2579,7 +2579,10 @@ def list_store_score_snapshots(
             if pinned_generation_id is None:
                 raise LineageError("pinned score generation id is empty")
 
-        run_statement = select(StoreScoreSnapshotRun)
+        from apps.worker.clue_trial_scores import TRIAL_MODE
+
+        # The shared trial baseline stores aggregates, not displayable store rows.
+        run_statement = select(StoreScoreSnapshotRun).where(StoreScoreSnapshotRun.run_mode != TRIAL_MODE)
         if scope_store_ids is not None:
             run_statement = run_statement.where(
                 exists(

@@ -26,6 +26,13 @@ export interface ClueRoutingRuleWrite extends Partial<ClueRoutingPolicy> {
 
 export interface ClueRoutingRuleSnapshot {
   routing_profile?: RoutingProfile;
+  score_run_id?: string | null;
+  published_at?: string | null;
+  auto_expiry_enabled?: boolean;
+  follow_24h_weight?: number;
+  conversion_weight?: number;
+  min_samples?: number;
+  lookback_days?: number;
   rule_version_id: string | null;
   first_follow_up_sla_hours: number;
   follow_up_policy: Partial<ClueRoutingPolicy>;

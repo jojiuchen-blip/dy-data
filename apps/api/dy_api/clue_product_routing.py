@@ -245,6 +245,7 @@ def batch_product_changes(
                     if config.rule_version_id:
                         applied_version = session.get(ClueAllocationRuleVersion, config.rule_version_id)
                         after.update(_rule_settings(_shared_snapshot(session, applied_version)))
+                        after.update(_trial_receipt(applied_version))
                     _audit(session, actor, f"product_routing_{payload['action']}", product_id,
                            before, after, request_id=request_id,
                            detail={"authorization_note": str(payload.get("authorization_note") or "").strip()})
@@ -476,6 +477,7 @@ def _product_snapshots(session: Session, actor: Any, catalog_rows: Sequence[Mapp
             "product_scope": "jingcheng" if product_id in jingcheng else "byd",
             "routing_enabled": bool(config and config.routing_enabled),
             "rule_version_id": config.rule_version_id if config else None,
+            **_trial_receipt(version),
             "routing_profile": settings["routing_profile"],
             "first_follow_up_sla_hours": settings["first_follow_up_sla_hours"],
             "follow_up_policy": deepcopy(settings["follow_up_policy"]),
@@ -537,6 +539,17 @@ def _preview_change(session: Session, before: Mapping[str, Any], payload: Mappin
         if not rules:
             raise ProductRoutingError("INVALID_RULE", "请至少选择一个要修改的规则字段")
         after.update(_patched_rule(before, rules))
+        # Never carry proof from a previous published version into a preview.
+        if after != before:
+            for key in TRIAL_RECEIPT_FIELDS:
+                after.pop(key, None)
+        if after["routing_profile"] in ("single", "relay"):
+            if not before["routing_enabled"] or not before["list_version"] or not before["store_ids"]:
+                raise ProductRoutingError("PUBLISHED_LIST_REQUIRED", "请先按已确认的有效名单开启商品流转")
+            if not payload.get("preview", True):
+                expected = (payload.get("expected_list_versions") or {}).get(before["product_id"])
+                if expected != before["list_version"]:
+                    raise ProductRoutingError("LIST_VERSION_CHANGED", "请重新预览并确认当前有效名单后再发布")
     elif action == "enable":
         if not str(payload.get("authorization_note") or "").strip():
             raise ProductRoutingError("AUTHORIZATION_REQUIRED", "正式开启前须填写业务负责人确认名单并授权开启的说明")
@@ -704,6 +717,9 @@ def _patched_rule(before: Mapping[str, Any], rules: Mapping[str, Any]) -> dict[s
         raise ProductRoutingError("INVALID_RULE", "未知的商品派单模式")
     if profile != "standard" and before.get("product_scope") != "jingcheng":
         raise ProductRoutingError("INVALID_RULE", "跟进优先仅用于精诚养车独立商品规则")
+    if profile != "standard" and (sla != 48 or (
+            before.get("routing_profile") != profile and "first_follow_up_sla_hours" not in rules)):
+        raise ProductRoutingError("INVALID_RULE", "切换跟进优先模式时，请勾选首次跟进期限并填写 48 小时")
     if profile == "relay" and policy["pending_action"] != "next":
         raise ProductRoutingError("INVALID_RULE", "转派模式下待跟进到期动作须为续派")
     return {"first_follow_up_sla_hours": sla, "follow_up_policy": policy, "routing_profile": profile}
@@ -713,6 +729,25 @@ def _shared_base_version(session: Session) -> ClueAllocationRuleVersion | None:
     return session.scalar(select(ClueAllocationRuleVersion).join(ClueAllocationRule,
         ClueAllocationRule.rule_id == ClueAllocationRuleVersion.rule_id).where(
         ClueAllocationRule.scope_key == SHARED_BASE_SCOPE_KEY, ClueAllocationRuleVersion.status == "published").limit(1))
+
+
+TRIAL_RECEIPT_FIELDS = (
+    "score_run_id", "published_at", "auto_expiry_enabled", "follow_24h_weight",
+    "conversion_weight", "min_samples", "lookback_days",
+)
+
+
+def _trial_receipt(version: ClueAllocationRuleVersion | None) -> dict[str, Any]:
+    if not version or (version.snapshot or {}).get("routing_profile") not in ("single", "relay"):
+        return {}
+    return {
+        "score_run_id": version.snapshot.get("score_run_id"),
+        "published_at": _utc_timestamp(version.published_at).isoformat() if version.published_at else None,
+        "auto_expiry_enabled": version.auto_expiry_enabled,
+        "follow_24h_weight": float(version.follow_24h_weight),
+        "conversion_weight": float(version.conversion_weight),
+        "min_samples": version.min_samples, "lookback_days": version.lookback_days,
+    }
 
 
 def _shared_snapshot(session: Session, version: ClueAllocationRuleVersion | None) -> dict[str, Any]:

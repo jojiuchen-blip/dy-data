@@ -39,11 +39,12 @@ def change_product(client, action, **fields):
     assert preview.status_code == 200, preview.text
     item = preview.json()["data"]["results"][0]
     assert item["status"] == "preview"
-    if action == "enable":
+    if action in {"enable", "publish_rule"}:
         body["expected_list_versions"] = {PRODUCT: item["before"]["list_version"]}
     result = client.post(BATCH, json={**body, "preview": False}, headers={"Idempotency-Key": uuid4().hex})
     assert result.status_code == 200, result.text
     assert result.json()["data"]["failed"] == 0, result.json()
+    return result.json()["data"]["results"][0]["after"]
 
 
 def ingest(session, order_id, now, poi="original-poi"):
@@ -180,8 +181,14 @@ def test_follow_priority_profiles(client, db_session, profile, stores, first_rou
     start = datetime.now(timezone.utc) - timedelta(days=3)
     factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
     ingest(db_session, "old", start)
-    change_product(client, "publish_rule", rules={"routing_profile": profile, "first_follow_up_sla_hours": 48})
+    published = change_product(client, "publish_rule", rules={"routing_profile": profile, "first_follow_up_sla_hours": 48})
+    assert published["score_run_id"] and published["published_at"]
+    assert published["auto_expiry_enabled"] == (profile == "relay")
+    assert (published["follow_24h_weight"], published["conversion_weight"]) == (1, 0)
+    assert (published["lookback_days"], published["min_samples"]) == (30, 5)
     ingest(db_session, "new", start)
+    from apps.worker.clue_allocation import _score_rule_version_ids_for_refresh
+    assert published["rule_version_id"] not in _score_rule_version_ids_for_refresh(db_session)
     assert run_formal_allocation_batch(factory, now=start)["assigned"] == 2
     first, = rounds(db_session, "new")
     assert first.round_no == first_round
@@ -203,6 +210,43 @@ def test_follow_priority_profiles(client, db_session, profile, stores, first_rou
     assert response.status_code == 200, response.text
     assert run_product_follow_up_batch(factory, now=start + timedelta(days=20))["processed"] == 0
     assert rounds(db_session, "new")[-1].closed_at is None
+
+
+def test_direct_follow_up_still_displays_the_protection_deadline(client, db_session):
+    configure_stores(db_session)
+    _login(client)
+    start = datetime.now(timezone.utc) - timedelta(hours=1)
+    ingest(db_session, "direct", start)
+    factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
+    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 1
+    task, = rounds(db_session, "direct")
+    assert not task.auto_expiry_enabled
+    response = client.post("/api/v1/clues/orders/direct/follow-up", json={
+        "assignment_round_id": task.assignment_round_id, "follow_result": "further_follow_up",
+    })
+    assert response.status_code == 200, response.text
+    updated, = rounds(db_session, "direct")
+    assert updated.expires_at == updated.protection_expires_at is not None
+
+
+def test_follow_priority_rejects_stale_lists_and_implicit_24_hours(client, db_session):
+    configure_stores(db_session)
+    _login(client)
+    db_session.scalar(select(DimSkuProductRule)).product_scope = "精诚养车"
+    db_session.commit()
+    previous = change_product(client, "publish_list", store_ids=["nearby"])
+    enabled = change_product(client, "enable", authorization_note="测试已确认")
+    body = {"product_ids": [PRODUCT], "action": "publish_rule", "rules": {"routing_profile": "relay"}}
+    assert client.post(BATCH, json={**body, "preview": True}).json()["data"]["failed"] == 1
+    body["rules"]["first_follow_up_sla_hours"] = 48
+    assert client.post(BATCH, json={**body, "preview": True}).json()["data"]["failed"] == 0
+    change_product(client, "publish_list", store_ids=["far"])
+    response = client.post(BATCH, json={**body, "preview": False,
+        "expected_list_versions": {PRODUCT: previous["list_version"]}},
+        headers={"Idempotency-Key": uuid4().hex})
+    item = response.json()["data"]["results"][0]
+    assert item["status"] == "failed" and item["after"]["rule_version_id"] == enabled["rule_version_id"]
+    assert "LIST_VERSION_CHANGED" in response.text
 
 
 def test_trial_ranking_uses_exact_rates_then_cumulative_then_distance(db_session):
@@ -239,7 +283,7 @@ def test_trial_ranking_uses_exact_rates_then_cumulative_then_distance(db_session
 
 
 def test_untouched_reentry_keeps_old_tasks_and_rechecks_live_state(client, db_session, monkeypatch):
-    from apps.api.dy_api.models import RawDouyinOrder, RawDouyinOrderCoupon
+    from apps.api.dy_api.models import ClueCenterOrder, RawDouyinOrder, RawDouyinOrderCoupon
     from apps.worker import clue_product_reentry as reentry
 
     configure_stores(db_session)
@@ -252,16 +296,31 @@ def test_untouched_reentry_keeps_old_tasks_and_rechecks_live_state(client, db_se
     start = datetime.now(timezone.utc) - timedelta(hours=2)
     monkeypatch.setattr(reentry, "SINCE", start - timedelta(minutes=1))
     factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
-    for oid in ("untouched", "contact", "refund", "early", "verified", "expired"):
+    for oid in ("untouched", "contact", "refund", "early", "verified", "expired", "incomplete",
+                "conflict", "also-hq", "mismatch"):
         db_session.add_all([
             RawDouyinOrder(order_id=oid, order_status="201", pay_time=start, sale_time=start),
             RawDouyinOrderCoupon(order_id=oid, coupon_id=oid, coupon_status="201", source_observed_at=start),
         ])
         ingest(db_session, oid, start if oid != "early" else start - timedelta(days=1))
-    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 6
+    assert run_formal_allocation_batch(factory, now=start)["assigned"] == 10
+    hq, = rounds(db_session, "also-hq")
+    db_session.add(ClueHeadquartersPoolEntry(headquarters_pool_entry_id="conflict", lead_key=hq.lead_key,
+                                             reason="inconsistent"))
+    db_session.flush()
+    mismatched, = rounds(db_session, "mismatch")
+    mismatched.rule_version_id = None
+    db_session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "incomplete")).raw_payload = {
+        "coupons": [{"coupon_id": "incomplete", "status": "201"}, {"status": "301", "refund_time": "1"}],
+    }
+    db_session.scalar(select(ClueCenterOrder).where(ClueCenterOrder.order_id == "conflict")).current_assignment_round_id = None
+    db_session.commit()
+    ingest(db_session, "pending", start)
     change_product(client, "publish_rule", rules={"routing_profile": "relay", "first_follow_up_sla_hours": 48})
+    incomplete = reentry.preview(factory, {PRODUCT: "relay", "empty-product": "single"}, datetime.now(timezone.utc))
+    assert incomplete["counts"]["new_profile_not_ready"] and not incomplete["items"]
     plan = reentry.preview(factory, {PRODUCT: "relay"}, datetime.now(timezone.utc))
-    assert plan["counts"] == {"eligible": 5}, plan["counts"]
+    assert plan["counts"] == {"eligible": 5, "state_conflict": 4, "missing_coupon_or_refund": 1}, plan["counts"]
     old, = rounds(db_session, "contact")
     response = client.post("/api/v1/clues/orders/contact/follow-up", json={
         "assignment_round_id": old.assignment_round_id, "follow_result": "further_follow_up",
@@ -287,6 +346,13 @@ def test_untouched_reentry_keeps_old_tasks_and_rechecks_live_state(client, db_se
     assert run_product_follow_up_batch(factory, now=start + timedelta(hours=51))["failed"] == 0
     final = rounds(db_session, "untouched")[-1]
     assert final.round_no == 5 and final.auto_expiry_enabled is False
+    saved = client.post("/api/v1/clues/orders/untouched/follow-up", json={
+        "assignment_round_id": final.assignment_round_id, "follow_result": "further_follow_up",
+    })
+    assert saved.status_code == 200 and saved.json()["data"]["round_no"] == 2
+    change_product(client, "publish_list", store_ids=["far"])
+    with pytest.raises(ValueError, match="configuration changed"):
+        reentry.apply_one(factory, plan, plan["items"][0], "test", "fixture")
 
 
 @pytest.mark.parametrize("profile", ["single", "relay"])

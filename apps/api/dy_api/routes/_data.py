@@ -5742,6 +5742,8 @@ class DashboardDataStore:
                 # The locked action updated this same identity in the session.
                 # Include its deadline without a second detail query after commit.
                 record["round_status"] = formal_round.round_status
+                if formal_round.assigned_at_source == "product_reentry":
+                    record["round_no"] = formal_round.round_no - 3
                 record["round_expires_at"] = _clue_utc_datetime(formal_round.expires_at)
             return result.status, record
         # Non-formal rounds are evidence only and never enter the business workflow.

@@ -583,7 +583,14 @@ def test_tour_waits_for_current_filter_refresh(browser: Browser, vite_real_api_b
     page = context.new_page()
     connect_backend(page, base)
     try:
-        page.goto(f"{vite_real_api_base_url}/clues/details")
+        # Let both initial reads finish before timing the render or holding the
+        # next request. A slow fixture response is not a stale filter result.
+        with (
+            page.expect_response("**/api/v1/clues/filters*") as filters,
+            page.expect_response("**/api/v1/clues/assignment-rounds?*") as initial,
+        ):
+            page.goto(f"{vite_real_api_base_url}/clues/details")
+        assert filters.value.ok and initial.value.ok
         expect(page.locator(".clue-table-view .clue-detail-trigger:visible")).to_have_count(2)
         held_routes: list[Route] = []
         page.route("**/api/v1/clues/assignment-rounds?*", lambda route: held_routes.append(route))
