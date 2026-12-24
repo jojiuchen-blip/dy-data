@@ -4,9 +4,11 @@ import {
   downloadFinanceImportErrors,
   fetchFinanceImportDetail,
   fetchFinanceImports,
+  registerHistoricalFees,
   reverseFinanceImport,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { FileDropzone, SectionCard } from "../components/layout";
 import { DataTable, type Column } from "../components/DataTable";
 import { FieldInput } from "../components/FormControls";
 import { ResourceNotice } from "../components/ResourceState";
@@ -36,7 +38,44 @@ const importTypes = [
   ["SAP_CONFIRMATION", "SAP 确认"],
 ] as const;
 
-export function FinanceImportsPage({ searchParams }: { searchParams: URLSearchParams }) {
+function FinanceRegistrationPanel() {
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [receipt, setReceipt] = useState("");
+  const [error, setError] = useState("");
+  async function upload() {
+    if (!file || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const { data } = await registerHistoricalFees(file);
+      setReceipt(`${data.alreadyRegistered ? "已核对已有登记，未重复写入" : "登记成功"}，共 ${data.rowCount} 行。可在推广服务费和管理服务费中按月查看。`);
+      setFile(null);
+    } catch (reason) {
+      setError(userFacingError(reason, "登记失败，请核对财务原表文件。"));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return open ? (
+    <SectionCard title="2026 年 8 至 10 月财务登记">
+      <p>仅接收核准文件。按月登记推广费和管理费全额，保留原账单和开票状态。</p>
+      <FileDropzone accept=".json" label="财务核准文件" fileName={file?.name}
+        disabled={busy} inputKey={receipt} onFileChange={(value) => {
+          setFile(value); setError(""); setReceipt("");
+        }} />
+      <div className="finance-heading__actions">
+        <Button disabled={!file} loading={busy} onClick={upload} variant="primary">确认登记</Button>
+        <Button disabled={busy} onClick={() => { setOpen(false); setFile(null); setError(""); }} variant="text">收起</Button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {receipt && <p role="status">{receipt}</p>}
+    </SectionCard>
+  ) : <div><Button onClick={() => setOpen(true)} variant="secondary">登记历史财务金额</Button></div>;
+}
+
+export function FinanceImportsPage({ searchParams, canRegister }: { searchParams: URLSearchParams; canRegister: boolean }) {
   const [importType, setImportType] = useState(searchParams.get("importType") ?? "");
   const [month, setMonth] = useState(searchParams.get("month") ?? "");
   const [selectedBatchId, setSelectedBatchId] = useState("");
@@ -155,6 +194,7 @@ export function FinanceImportsPage({ searchParams }: { searchParams: URLSearchPa
         <div><p className="eyebrow">财务管理员</p><h1>导入记录</h1><p>四类数据均从对应业务页面发起导入；本页用于查询批次、错误、覆盖关系和操作审计，并可对符合条件的批次发起撤销。</p></div>
         <span className="finance-scope-note">整批成功或整批失败</span>
       </section>
+      {canRegister && <FinanceRegistrationPanel />}
       <div className="finance-policy-banner finance-import-policy" role="note">
         <strong>仅保存导入日志，不保存原始上传文件。</strong>
         <span>日志记录导入类型、源文件名称、数据行数、校验结果、操作人、导入时间和覆盖摘要。</span>

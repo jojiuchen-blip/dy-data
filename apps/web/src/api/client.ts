@@ -3150,6 +3150,47 @@ export interface FinanceQuery extends QueryParams {
   pageSize?: number;
 }
 
+type RegisteredQuery = Pick<FinanceQuery, "month" | "feeDirection" | "metricScope" | "q">;
+
+export interface RegisteredFeeRow {
+  statementMonth: string;
+  sourceRow: number;
+  sapCode: string;
+  subject: string;
+  amountCent: number;
+}
+
+type RegisteredFees = { available: false } | {
+  available: true;
+  version: string;
+  month: string;
+  feeDirection: FeeDirection;
+  metricScope: BillingMetricScope;
+  amountCent: number;
+  list: RegisteredFeeRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
+const registeredPath = "/admin/finance/registered-fees";
+
+export function fetchRegisteredFees(query: RegisteredQuery & { page: number; pageSize: number }) {
+  return requestJson<RegisteredFees>(registeredPath, query).then(
+    (response) => ({ ...response, usingMock: false }),
+  );
+}
+
+export function exportRegisteredFees(query: RegisteredQuery & { version: string }) {
+  return requestDownloadResult(`${registeredPath}/export`, query);
+}
+
+export function registerHistoricalFees(file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  return sendForm<{ alreadyRegistered: boolean; rowCount: number; version: string }>(registeredPath, form);
+}
+
 export function fetchFinanceSummary(
   query: Required<Pick<FinanceQuery, "month" | "feeDirection">> &
     Pick<FinanceQuery, "metricScope" | "storeId" | "q" | "invoiceStatus" | "publication_id">,

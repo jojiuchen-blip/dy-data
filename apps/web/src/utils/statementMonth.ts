@@ -59,6 +59,7 @@ export function replaceStatementMonthInUrl(month: string): void {
   const current = `${window.location.pathname}${window.location.search}`;
   if (href !== current) {
     window.history.replaceState(null, "", href);
+    window.dispatchEvent(new Event("statementmonthchange"));
   }
 }
 

@@ -10,7 +10,7 @@ from threading import Event
 from sqlalchemy import create_engine, inspect, text
 
 
-EXPECTED_HEAD = "20261221_0079"
+EXPECTED_HEAD = "20261224_0080"
 LOCK_KEY = "dydata-release-gate:finance-import-version:3:2026-08"
 
 

@@ -1,3 +1,9 @@
+# 当前执行 DYDATA-141 历史财务登记（2026-12-24）
+
+- 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-141.md)、[任务看板](delivery-plans/task-kanban-dydata-141.md)、[子计划](delivery-plans/sub-delivery-plan-dydata-141-T1.1-register.md)
+
+S4 / T1.1 进行中。8 至 10 月两项费用按财务原表当月全额登记，按月及方向验证明细和汇总。只读对照原账单。上线、登记与回读在 [DYDATA-141](https://linear.app/keith-lim/issue/DYDATA-141) 分别记录。
+
 # 当前执行 DYDATA-142 来客月结与每日分佣预估（2026-12-21）
 
 [主计划](delivery-plans/main-delivery-plan-dydata-142.md)、[任务看板](delivery-plans/task-kanban-dydata-142.md)、[子计划](delivery-plans/sub-delivery-plan-dydata-142-T1.1-laike.md)

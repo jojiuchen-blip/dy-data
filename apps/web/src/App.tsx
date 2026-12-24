@@ -449,6 +449,7 @@ export function App() {
             <FinanceDisputesPage searchParams={searchParams} />
           ) : location.pathname === "/finance/imports" ? (
             <FinanceImportsPage
+              canRegister={user.can_manage_global_settings && ["FIN01", "FIN02", "FIN06"].every((key) => user.page_keys.includes(key))}
               key={`finance-imports:${searchParams.toString()}`}
               searchParams={searchParams}
             />

@@ -2,6 +2,13 @@
 
 > 当前运行契约以 `apps/api/dy_api/routes/`、Pydantic schema、依赖和测试为准。双费率、商品同步和双费用结算契约见 [Foundation API 设计](prd/foundation/foundation-api-dy-data.md)；T3.1 已实现结算筛选、榜单、单店分账、订单费用明细与同口径导出，生产迁移和端到端发布验收仍以 T4.1 结果为准。
 
+## 历史财务登记（DYDATA-141）
+
+- 全门店管理员查看 2026 年 8 至 10 月推广服务费和管理服务费时，优先展示已登记的财务原表。可切换到原账单与发票。其他月份、限定门店的用户和门店自助流程不变。金额不代表开票、确认或结算状态。跨期票号不再计入新月份。
+- 在财务导入记录页选择「登记历史财务金额」。`POST /api/v1/admin/finance/registered-fees` 需要全部门店和 FIN01、FIN02、FIN06。只接收经核准的文件（multipart 的 `file`）。版本为原始文件 SHA-256。文件为 UTF-8 JSON，`format=1`，按月排列的 `sources` 每项含 `month`、原表 `sha256` 和 `rows`，每行依次为原表行号、SAP 字符串、财务主体、推广费分、管理费分。原表空值保留 null。按账期和行号保留同编码多行。校验文件、月份、行号、非负金额及逐月两费平衡，事务写入及回读。重复提交只校验，返回 `alreadyRegistered`、`rowCount` 和 `version`。未获核准返回 422，版本冲突或残缺返回 409。无覆盖或撤销入口。
+- 同路径 GET 要求全门店及对应方向 FIN01 或 FIN02。指定 `month`、`feeDirection=PROMOTION|MANAGEMENT`，可选 `metricScope=MONTH|CUMULATIVE`、`q`、`page` 和 `pageSize`。按主体或 SAP 搜索，只列该方向正金额行。返回对应筛选合计 `amountCent`、`total` 和行明细 `list`。累计只包含登记起月至选择月。尚未登记返回 `available=false`。同路径追加 `/export` 并传入列表版本 `version` 导出全部匹配行。每次重新验证权限。
+- 0080 迁移仅新增登记表。灰度或应用回退保留登记数据和表结构。表非空禁止降级。登记文件与原表需保存在授权的财务环境。
+
 ## 1. 基础约定
 
 ### 每日分佣预估（DYDATA-142）

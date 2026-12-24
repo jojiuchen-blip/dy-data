@@ -418,3 +418,17 @@
 | 目标 foundation 文件及章节 | `docs/prd/foundation/foundation-api-dy-data/settlement-reporting.md` §1、`docs/prd/foundation/foundation-schema-dy-data/settlement-reporting.md` |
 | 严重度 | 建议 |
 | 状态 | 待评审 |
+
+## S4-FCR-024 历史财务登记
+
+| 字段 | 内容 |
+|---|---|
+| ID | `S4-FCR-024` |
+| 来源 Task | `DYDATA-141 / T1.1` |
+| 分类 | DRIFT |
+| 改动项 | 记录历史财务登记表、全门店权限及读写接口。 |
+| 原因 | 当月登记金额与开票流程分开，保留历史原表依据。 |
+| 指向代码块 | `apps/api/dy_api/finance_registration.py`、`apps/api/dy_api/routes/dashboard.py::register_finance_fees` |
+| 目标 foundation 文件及章节 | 财务模块 API 与 Schema，见 `docs/api-contract.md` 的历史财务登记章节。 |
+| 严重度 | 建议 |
+| 状态 | 待评审 |

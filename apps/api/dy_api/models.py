@@ -2654,6 +2654,28 @@ class PromotionInvoiceAllocation(Base):
     )
 
 
+class FinanceRegisteredFee(Base):
+    """Historical source rows. A SAP code can occur twice on one sheet."""
+
+    __tablename__ = "finance_registered_fees"
+    __table_args__ = (
+        CheckConstraint("source_row >= 2 AND expected_rows > 0", name="ck_registered_rows"),
+        CheckConstraint("promotion_cent >= 0 AND management_cent >= 0", name="ck_registered_amount"),
+    )
+
+    statement_month: Mapped[str] = mapped_column(String(7), primary_key=True)
+    source_row: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sap_code: Mapped[str] = mapped_column(String(128))
+    subject: Mapped[str] = mapped_column(String(255))
+    promotion_cent: Mapped[int | None] = mapped_column(BigInteger)
+    management_cent: Mapped[int | None] = mapped_column(BigInteger)
+    source_sha256: Mapped[str] = mapped_column(String(64))
+    version: Mapped[str] = mapped_column(String(64))
+    expected_rows: Mapped[int] = mapped_column(Integer)
+    registered_by: Mapped[str] = mapped_column(String(128))
+    registered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class FinanceImportBatch(Base):
     __tablename__ = "finance_import_batch"
     __table_args__ = (

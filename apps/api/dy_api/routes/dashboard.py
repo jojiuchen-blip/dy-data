@@ -9,6 +9,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from io import StringIO, TextIOWrapper
+from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -22,6 +23,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import aliased, sessionmaker
 
 from dy_api.auth import AuthContext, get_current_user
+from apps.api.dy_api import finance_registration
 from dy_api.db import get_session_factory
 from dy_api.export_metadata import export_filter_header
 from apps.api.dy_api.download_localization import (
@@ -4402,6 +4404,84 @@ def register_promotion_invoice(
             )
         _raise_reporting_error(request, status.HTTP_409_CONFLICT, "PROMOTION_INVOICE_CONFLICT", "发票号码或账期分配已存在")
     return _reporting_success(request, _promotion_invoice_header_item(session, invoice))
+
+
+def _require_register_access(request: Request, user: AuthContext, *pages: str) -> None:
+    for page in pages:
+        _require_finance_admin(user, request, page_key=page)
+    # Source legal entities have no reliable one-to-one mapping to store permissions.
+    if not user.has_global_data_access:
+        _raise_reporting_error(request, 403, "DATA_SCOPE_FORBIDDEN", "查看原表需要全部门店的数据权限")
+
+
+def _register_conflict(request: Request) -> None:
+    _raise_reporting_error(request, 409, "FINANCE_REGISTER_CONFLICT", "财务登记版本不一致或记录不完整，请核对原表")
+
+
+@router.post("/admin/finance/registered-fees")
+def register_finance_fees(
+    request: Request, file: UploadFile = File(...),
+    current_user: AuthContext = Depends(get_current_user), store=Depends(get_data_store),
+):
+    _require_register_access(request, current_user, "FIN01", "FIN02", "FIN06")
+    try:
+        receipt = finance_registration.register(
+            _billing_session(store, request), file.file.read(finance_registration.MAX_BYTES + 1),
+            current_user.user_id or current_user.username,
+        )
+    except ValueError:
+        _raise_reporting_error(request, 422, "INVALID_FINANCE_REGISTER", "请使用已核准的完整财务登记文件")
+    except finance_registration.RegisterConflict:
+        _register_conflict(request)
+    return _reporting_success(request, receipt)
+
+
+def _registered_query(
+    request: Request,
+    month: Literal["2026-08", "2026-09", "2026-10"],
+    fee_direction: Literal["PROMOTION", "MANAGEMENT"] = Query(alias="feeDirection"),
+    metric_scope: Literal["MONTH", "CUMULATIVE"] = Query("MONTH", alias="metricScope"),
+    q: str = Query("", max_length=255),
+    current_user: AuthContext = Depends(get_current_user),
+):
+    _require_register_access(request, current_user, FINANCE_DIRECTION_PAGE_KEYS[fee_direction])
+    return dict(month=month, direction=fee_direction, scope=metric_scope, q=q)
+
+
+@router.get("/admin/finance/registered-fees")
+def get_registered_fees(
+    request: Request, page: int = Query(1, ge=1, le=1000000),
+    page_size: int = Query(50, alias="pageSize", ge=1, le=500),
+    query: dict = Depends(_registered_query), store=Depends(get_data_store),
+):
+    try:
+        result = finance_registration.read(
+            _billing_session(store, request), **query, page=page, page_size=page_size
+        )
+    except finance_registration.RegisterConflict:
+        _register_conflict(request)
+    return _reporting_success(request, result)
+
+
+@router.get("/admin/finance/registered-fees/export")
+def export_registered_fees(
+    request: Request, version: str = Query(..., min_length=64, max_length=64),
+    query: dict = Depends(_registered_query), store=Depends(get_data_store),
+):
+    try:
+        result = finance_registration.read(_billing_session(store, request), **query, export_version=version)
+    except finance_registration.RegisterConflict:
+        _register_conflict(request)
+    direction = query["direction"].lower()
+    return _finance_csv_download(
+        request=request, filename_prefix=f"finance-registered-{direction}",
+        fieldnames=["statement_month", "subject", "sap_code", "source_row", "amount_cent"],
+        header_labels={
+            "subject": "财务主体", "source_row": "原表行号",
+            "amount_cent": "推广费（元）" if direction == "promotion" else "管理费（元）",
+        } if chinese_download(request) else None,
+        rows=result["list"],
+    )
 
 
 @router.get("/admin/finance/summary")
