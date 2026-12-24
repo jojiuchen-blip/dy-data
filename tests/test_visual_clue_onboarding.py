@@ -182,6 +182,17 @@ def connect_backend(page: Page, base: str) -> None:
     page.route("**/api/v1/**", forward)
 
 
+def open_clue_list(page: Page, url: str) -> None:
+    # The list stays in its loading state until both reads succeed. Start the
+    # UI assertion budget after the fixture responses, even on a busy runner.
+    with (
+        page.expect_response("**/api/v1/clues/filters*") as filters,
+        page.expect_response("**/api/v1/clues/assignment-rounds?*") as initial,
+    ):
+        page.goto(url)
+    assert filters.value.ok and initial.value.ok
+
+
 def close_backend_context(page: Page, store: TourDataStore) -> None:
     # Context.close disposes route.fetch responses before stopping callbacks.
     # Release synthetic slow responses and drain handlers while requests live.
@@ -583,7 +594,7 @@ def test_tour_waits_for_current_filter_refresh(browser: Browser, vite_real_api_b
     page = context.new_page()
     connect_backend(page, base)
     try:
-        page.goto(f"{vite_real_api_base_url}/clues/details")
+        open_clue_list(page, f"{vite_real_api_base_url}/clues/details")
         expect(page.locator(".clue-table-view .clue-detail-trigger:visible")).to_have_count(2)
         held_routes: list[Route] = []
         page.route("**/api/v1/clues/assignment-rounds?*", lambda route: held_routes.append(route))
