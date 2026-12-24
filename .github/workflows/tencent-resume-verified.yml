@@ -1,88 +1,105 @@
 name: Resume verified Tencent deployment
+
 "on":
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  finance-source-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-141-retained-builds'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 12
     env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
       TENCENT_HOST: ${{ vars.TENCENT_HOST }}
       TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
       TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-141 Verify server readiness without logging business records
+        shell: bash
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
           set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
+          umask 077
+          python3 - <<'PY'
+          import os,time,hashlib,re,json,subprocess,tarfile,zipfile
+          from pathlib import Path
+          def out(*args):print('source141',*args,flush=True)
+          def fingerprint(p):return hashlib.sha256(str(p).encode()).hexdigest()[:12]
+          def stamp(p):return hashlib.sha256(p.read_bytes().replace(b'\r\n',b'\n')).hexdigest()
+          def tool(*args):return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=30)
+          base=Path('/opt/dy-dashboard')
+          project=re.compile(r'(?:dy[-_]?dashboard|dy[-_]?data|dy[-_]?release|douyin|clue[-_]?daily|laike[-_]?close|dy[-_]?clue)',re.I)
+          skip={'node_modules','.git','.venv','site-packages','postgres','postgresql','db','browser-profile','browser-data','browser-exports','secrets','credentials','__pycache__','dist','profiles','cache'}
+          targets=[base]
+          for p in [Path('/opt'),Path('/srv'),Path('/tmp'),Path('/var/tmp')]:
+              if not p.is_dir():continue
+              for d in p.iterdir():
+                  if d!=base and project.search(d.name) and not d.is_symlink() and d.is_dir():targets.append(d)
+          seen=set()
+          archives=[]
+          for d in targets:
+              for root,dirs,files in os.walk(d,followlinks=False):
+                  path=Path(root)
+                  dirs[:]=[n for n in dirs if n not in skip and not n.startswith('.') and not (path/n).is_symlink() and len(path.relative_to(d).parts)<6]
+                  if path.name=='versions' and '20261223_0080_clue_daily_activation.py' in files:
+                      out('activation_source',fingerprint(path.parent.parent),stamp(path/'20261223_0080_clue_daily_activation.py'))
+                  if path.name=='src' and 'App.tsx' in files and (path/'pages/FinanceFeePage.tsx').is_file():
+                      seen.add(fingerprint(path.parent.parent.parent))
+                      out('web_source',fingerprint(path.parent.parent.parent),stamp(path/'App.tsx'),len(list(path.rglob('*[Dd]aily*[Rr]eport*'))))
+                  for name in files:
+                      if name.endswith(('.tar.gz','.tgz','.tar','.zip','.tar.xz','.tar.bz2')) and re.search(r'source|deploy|repo|release|dydata|dy-dashboard|clue|web|patch|build|daily|2026122[34]',name,re.I):
+                          f=path/name
+                          if not f.is_symlink() and f.is_file() and f.stat().st_mtime>time.time()-4*86400 and f.stat().st_size<160*1024**2:archives.append(f)
+          for d in [Path('/tmp'),Path('/var/tmp')]:
+              for p in d.iterdir():
+                  if project.search(p.name) and p.name.endswith(('.tar.gz','.tgz','.tar','.zip')) and not p.is_symlink() and p.is_file() and p.stat().st_mtime>time.time()-4*86400 and p.stat().st_size<160*1024**2:archives.append(p)
+          out('candidate_count',len(seen),len(archives))
+          for p in sorted(archives,key=lambda p:p.stat().st_mtime,reverse=True)[:10]:
+              try:
+                  with (zipfile.ZipFile(p) if p.suffix=='.zip' else tarfile.open(p,'r:*')) as z:
+                      names=z.namelist() if p.suffix=='.zip' else z.getnames()
+                      out('archive',fingerprint(p),[any(s.endswith(n) for s in names) for n in ('20261223_0080_clue_daily_activation.py','src/App.tsx','pages/FinanceFeePage.tsx','apps/api/dy_api/models.py')])
+              except Exception as e:out('archive_skip',type(e).__name__)
+          names=tool('docker','image','ls','--format','{{.Repository}}:{{.Tag}} {{.ID}}')
+          tags=[line for line in names.splitlines() if line.startswith('dy-dashboard-') and re.search(r'web|api|worker',line)]
+          out('retained_images',len(tags),'web_build_stage_tags',sum(bool(re.search(r'builder|frontend-build|web-build',line)) for line in tags))
+          for s in ('api','worker','web'):
+              cid='dy-dashboard-'+s+'-1'
+              obj=json.loads(tool('docker','inspect',cid))[0]
+              meta=json.loads(tool('docker','image','inspect',obj['Image']))[0]
+              sha=(meta['Config'].get('Labels') or {}).get('org.opencontainers.image.revision','')
+              out('live',s,obj['Image'][:19],sha if re.fullmatch('[a-f0-9]{40}',sha) else 'no_revision_label',obj['State']['Status'])
+          out('web_runtime',tool('docker','exec','dy-dashboard-web-1','sh','-c','test -f /app/src/App.tsx && echo source || echo compiled; find /usr/share/nginx/html -name "*.map" | wc -l; find /usr/share/nginx/html -iname "*daily*report*" | wc -l').split())
+          PY
+          docker exec -i dy-dashboard-worker-1 python - 2>/dev/null <<'PY'
+          import logging,os
+          from pathlib import Path
+          from sqlalchemy import text
+          from apps.api.dy_api.db import get_session_factory
+          from apps.worker.laike_close.__main__ import status
+          logging.disable(logging.CRITICAL)
+          for n in range(8,13):
+              month=f"2026-{n:02}"
+              with get_session_factory()() as session:
+                  try:
+                      session.execute(text('SET TRANSACTION READ ONLY'))
+                      session.execute(text("SET LOCAL statement_timeout='6s'"))
+                      data,path=status(session,month)
+                      print('source141 finance_report',n,*[bool(data[o]) for o in ('month_complete','current_statements','visible_statements','report_ready','sources_sealed')],flush=True)
+                  except Exception as e:
+                      print('source141 finance_report',n,type(e).__name__,flush=True)
+                  finally:session.rollback()
+          PY
           REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
