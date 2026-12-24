@@ -12,15 +12,17 @@
 - `apps/api/dy_api/clue_product_routing.py`
 - `apps/worker/clue_allocation_engine.py`
 - `apps/worker/clue_follow_up_state.py`
+- `apps/worker/clue_trial_scores.py`
+- `apps/worker/clue_product_reentry.py`
 - `tests/test_clue_product_lifecycle_integration.py`
 
-**完成标准**：旧单不变，保留路径可追溯，不增加逐单实验写入，前端构建和后端回归通过。
+**完成标准**：新规则仅自动作用于新入池。已跟进的旧单沿用原规则。按[交接说明](../../devlog/20261224_product_follow_priority.md#reentry)单独重接符合条件的未跟进存量，保留历史路径。日常派单不增加逐单实验写入，前端构建和后端回归通过。
 
 **完成收尾：验证**：执行专项、回归、构建并记录真实发布结果。
 
 **完成收尾：状态同步**：记录验收与回退依据。
 
-**Owner**：本窗口执行，业务负责人验收。
+**Owner**：代码已合入，发布同事执行上线，业务负责人验收。
 
 **前置**：DYDATA-150 已登记并授权。
 

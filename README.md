@@ -22,6 +22,8 @@
   <a href="./RELEASING.md">版本与发布</a>
 </p>
 
+> **DYDATA-150 上线交接**　[精诚养车线索分配改造与上线交接](./docs/devlog/20261224_product_follow_priority.md) · [九款商品配置](./docs/devlog/20261224_product_follow_priority.md#launch) · [未跟进存量重接](./docs/devlog/20261224_product_follow_priority.md#reentry) · [验收与回退](./docs/devlog/20261224_product_follow_priority.md#checks)
+
 ## 从数据到行动
 
 dy-data 将抖音订单、券核销、退款状态、门店与账号归属、销售表现、经营线索、跟进记录和运营规则放进同一套系统。业务结果不止停留在看板数字，还能回到订单、券、门店、账号、规则版本和任务记录复核。

@@ -2,4 +2,4 @@
 
 | Task | 子开发计划 | 执行方式 | 依赖 | 状态 | 更新时间 | 备注 |
 |---|---|---|---|---|---|---|
-| T1.1 | [商品分配和复盘](sub-delivery-plan-dydata-150-T1.1-routing.md) | Codex 执行，业务负责人验收 | DYDATA-150 | 进行中 | 2026-12-23 | 只切新批次 |
+| T1.1 | [商品分配和复盘](sub-delivery-plan-dydata-150-T1.1-routing.md) | 发布同事执行，业务负责人验收 | DYDATA-150 | 进行中 | 2026-12-24 | [已合入，待部署](../../devlog/20261224_product_follow_priority.md)。新批次切换和未跟进存量重接分别验收 |

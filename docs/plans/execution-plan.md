@@ -1,5 +1,7 @@
 # DYDATA-150 商品派单同期对照
 
+[交接说明](../devlog/20261224_product_follow_priority.md) · [已合入代码 PR #119](https://github.com/jojiuchen-blip/dy-data/pull/119)。由发布同事接手部署，商品切换与合格存量重接分别验收。
+
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-150.md) · [看板](delivery-plans/task-kanban-dydata-150.md) · [子计划](delivery-plans/sub-delivery-plan-dydata-150-T1.1-routing.md)
 
 # 当前执行 DYDATA-125 月结候选与销售身份证据（2026-12-07）
