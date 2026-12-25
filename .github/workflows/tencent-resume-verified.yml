@@ -4,15 +4,15 @@ name: Resume verified Tencent deployment
 permissions:
   contents: read
 concurrency:
-  group: direct-invoice-technical-readback
+  group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  verify-live-invoicing:
-    if: github.ref == 'refs/heads/codex/dydata-151-release-check'
+  verify-store-history:
+    if: github.ref == 'refs/heads/codex/dydata-141-store-check'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
-      - name: Verify service identity, workload, published assets and invoice eligibility read-only
+      - name: Validate historical registration in isolation
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,38 +29,10 @@ jobs:
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
           rev="dd4e8538a7abd67c1014f2d4e82f922466455917"
-          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    session.rollback()\nprint('READBACK_OK')"
-          def probe_api(override=None,service="api"):
-              script=readback.encode()
-              if override:
-                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
-              else:
-                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
-              success=b"READBACK_OK" in r.stdout and r.returncode==0
-              if not success:
-                  report('readback_failed',service,r.returncode,re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
-              check(success,'read-only eligibility guard')
-              report('readback_passed',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
-          def probe_worker(override=None):
-              script=b"""from apps.worker import billing_auto_confirmation as job
-          from apps.worker import scheduler
-          import inspect
-          assert not job.auto_confirmation_enabled()
-          assert not job.process_due_auto_confirmations(None)
-          assert "process_due_auto_confirmations" not in inspect.getsource(scheduler._process_settlement_and_finance_queue)
-          print('SCHEDULER_OK')
-          """
-              if override:
-                  r=compose(override,'run','--rm','--no-deps','-T','worker','python','-',feed=script)
-              else:
-                  r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script,capture_output=True,timeout=65)
-              check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
-              report('auto_confirmation_disabled')
-
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
-          def report(*message): print("release151",*message,flush=True)
+          def report(*message): print("source141",*message,flush=True)
           def call(*args,limit=60):
               r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
               if r.returncode:raise RuntimeError("command failed")
@@ -80,40 +52,32 @@ jobs:
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
           services=['api','worker','publication-worker','web']
-          prev={'web':'131d9fb28002','api':'05b74c92f5e3','worker':'5a81815633e6','publication-worker':'63b0cff0c249','proxy':'65645c7bb6a0'}
-          release=base/'releases'/('direct-invoice-'+rev[:16])
-          prepared=json.loads((release/'prepared.json').read_text())
-          check(prepared['rev']==rev,'revision')
-          def state(service):
-              c=settings(service)
-              status='new' if c["Image"]==prepared['created'].get(service) else 'previous' if c['Image']==prepared['original'][service] else 'changed'
-              report("service",service,status,c["State"].get("Health",{}).get("Status",c["State"]["Status"]),c["RestartCount"],c["HostConfig"]["RestartPolicy"]["Name"])
-              return status
-          live={s:state(s) for s in prev}
-          report("manifest",[(k,(release/(k+'.json')).is_file()) for k in ['before','active','rollback']],query_revision())
-          report("web",docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
-          busy="""SELECT COUNT(*), count(*) FILTER(WHERE lease_expires_at>now()), COUNT(*) filter(where coalesce(state_updated_at,started_at) >now()-interval '10 minutes'), COUNT(*) filter(where job_name in ('settlement_rebuild','monthly_close')) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"""
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(busy+';\n').encode(),capture_output=True,timeout=20)
-          report('workload',r.stdout.strip().decode() if r.returncode==0 and re.fullmatch(rb'[0-9|]+',r.stdout.strip()) else 'unknown')
-          sql="""SELECT CASE WHEN job_name ~ '^[a-z_]{2,54}$' THEN job_name ELSE 'custom' END,
-              CASE WHEN job_kind ~ '^[a-z_]{2,54}$' THEN job_kind ELSE 'other' END,
-              floor(EXTRACT(EPOCH FROM (now()-started_at))/60),floor(EXTRACT(EPOCH FROM (lease_expires_at-now()))/60)
-              FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes')) LIMIT 4"""
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+';\\n'.replace('\\n','\n')).encode(),capture_output=True,timeout=20)
-          if r.returncode==0:
-              for l in r.stdout.decode().splitlines():
-                  if re.fullmatch('[a-z_|0-9-]+',l):report('active_task',l)
-          if live['api']=='new':
-              probe_api()
-          if live['worker']=='new':
-              probe_worker()
-          if live['publication-worker']=='new':
-              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              report('dashboard_readiness','ok')
-          if (release/'active.json').exists():
-              check(all(live[s]=='new' for s in services),'inconsistent identity')
-              check(query_revision()=='20261223_0080','revision drift')
-              report('stable_release',rev)
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+
+          report('revision',query_revision())
+          for s in services+['proxy']:
+              t=settings(s)
+              report(s,t["Image"][7:19],t['State'].get("Health",{}).get("Status"),[Path(i).name for i in t['Config']['Labels']['com.docker.compose.project.config_files'].split(',')],t['Config']['WorkingDir'], t['Config']['User'])
+          report('entry',docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
+          report('monthly',sql("select statement_month,count(distinct store_id),count(*) filter(where statement_status>=2),count(confirmed_at),count(sap_code_snapshot) from settlement_statement where is_current group by statement_month order by 1").splitlines())
+          report('registry',sql("select count(*),count(distinct store_id) from dim_stores"),sql("select count(*) from dim_store_poi_mappings"),sql("select count(*) from store_finance_profile"))
+          report('registry_fields',sql("select column_name from information_schema.columns where table_name='store_finance_profile' and column_name in ('is_current','sap_code','store_id','is_active','profile_status')").splitlines())
+          report('fingerprint',sql("select md5(string_agg(store_id,',' order by store_id collate \"C\")) from dim_stores"))
+          work=base/'releases/financial-history-141'
+          work.mkdir(mode=0o700,exist_ok=True)
+          check(work.resolve()==work and work.stat().st_uid==0 and work.stat().st_mode & 0o077==0,"staging access")
+          key=work/'recipient.key'
+          cert=work/'recipient.pem'
+          if not key.exists():
+              call('openssl','req','-new','-newkey','rsa:3072','-days','2','-nodes','-x509','-subj','/CN=store-history-import','-keyout',str(key),'-out',str(cert))
+          for line in cert.read_text().splitlines():report('recipient',line)
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
