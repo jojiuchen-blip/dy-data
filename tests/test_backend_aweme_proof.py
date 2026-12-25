@@ -149,14 +149,19 @@ def test_browser_flow_uses_exact_task_file_without_list_scope_or_mtime_fallback(
     playwright = SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=lambda _: browser))
     monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: nullcontext(playwright))
     monkeypatch.setattr(backend, "resolve_playwright_cdp_url", lambda _: "ws://synthetic")
+    unrelated_body = Mock()
+    start_body = Mock(return_value={"status_code": 0, "data": {"status": 1, "download_id": "our-task"}})
+    poll_body = Mock()
+
     def click(*args, **kwargs):
+        events["response"](SimpleNamespace(url="https://life.douyin.com/static/app.js", json=unrelated_body))
         events["response"](SimpleNamespace(url=START_URL, status=200,
             request=SimpleNamespace(method="POST", post_data_json={}),
-            json=lambda: {"status_code": 0, "data": {"status": 1, "download_id": "our-task"}}))
-        payload = {"data": {"download_infos": [{"download_id": "our-task", "download_type": 120,
+            json=start_body))
+        poll_body.return_value = {"data": {"download_infos": [{"download_id": "our-task", "download_type": 120,
             "status": 2, "generate_start_time": 1793084035, "generate_complete_time": 1793084040,
             "file_name": "source.xlsx", "file_url": "https://example.test/source.xlsx"}]}}
-        events["response"](SimpleNamespace(url="https://life.douyin.com/life/gate/v3/download/mget", status=200, json=lambda: payload))
+        events["response"](SimpleNamespace(url="https://life.douyin.com/life/gate/v3/download/mget", status=200, json=poll_body))
     monkeypatch.setattr(backend, "click_backend_export", click)
     unrelated_list = Mock(side_effect=AssertionError("a different list scope must not certify this export"))
     recent = Mock(side_effect=AssertionError("mtime is not exact task evidence"))
@@ -166,5 +171,8 @@ def test_browser_flow_uses_exact_task_file_without_list_scope_or_mtime_fallback(
     assert rows.proof["complete"] and len(rows) == 2
     unrelated_list.assert_not_called()
     recent.assert_not_called()
+    unrelated_body.assert_not_called()
+    start_body.assert_called_once_with()
+    poll_body.assert_called_once_with()
     request.get.assert_called_once()
     assert list(tmp_path.iterdir()) == []

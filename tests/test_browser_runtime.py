@@ -22,6 +22,17 @@ runtime = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runtime)
 
 
+@pytest.mark.parametrize("uid,exporting", [(1000, False), (0, True)])
+def test_private_desktop_rejects_untrusted_peer_and_active_export(monkeypatch, tmp_path, uid, exporting):
+    monkeypatch.setattr(runtime, "STATE_DIRECTORY", tmp_path)
+    monkeypatch.setattr(runtime.socket, "SO_PEERCRED", 17, raising=False)
+    if exporting:
+        (tmp_path / "browser-export.active").touch()
+    connection = SimpleNamespace(getsockopt=lambda *args: runtime.struct.pack("3i", 1, uid, 0))
+    monkeypatch.setattr(runtime.subprocess, "Popen", lambda *a, **k: pytest.fail("desktop started"))
+    runtime.run_desktop_connection(connection, runtime.threading.Event())
+
+
 def test_display_wait_retries_until_actual_x_connection(monkeypatch):
     outcomes = iter([1, 1, 0])
     calls = []

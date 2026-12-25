@@ -457,6 +457,7 @@ export interface AdminOperationJob {
 }
 
 export interface AdminOperationsOverview {
+  can_open_desktop?: boolean;
   components: AdminOperationComponent[];
   jobs: AdminOperationJob[];
   active_count: number;

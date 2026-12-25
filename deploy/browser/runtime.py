@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -445,6 +446,59 @@ def reset_recovery_budget() -> None:
     FAILURE_FILE.unlink(missing_ok=True)
 
 
+def run_desktop_connection(connection: socket.socket, stopping: threading.Event) -> None:
+    """Accept only the API container on its dedicated private volume."""
+    _, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    exporting = STATE_DIRECTORY / 'browser-export.active'
+    if uid != 0 or exporting.exists() or stopping.is_set():
+        return
+    # inetd mode speaks RFB only over the connected file descriptor. It never
+    # binds a TCP listener and does not touch the emergency server's password.
+    command = [
+        'x11vnc', '-inetd', '-norc', '-display', os.environ.get('DISPLAY', ':99'),
+        '-noremote', '-novncconnect', '-nosel', '-once', '-shared', '-nolookup',
+        '-noipv6', '-rfbport', '0', '-repeat', '-quiet',
+    ]
+    with subprocess.Popen(command, stdin=connection, stdout=connection,
+                          stderr=subprocess.DEVNULL, env={k: os.environ[k] for k in
+                          ('PATH', 'HOME', 'DISPLAY', 'XAUTHORITY') if k in os.environ}) as process:
+        deadline = time.monotonic() + 300
+        try:
+            while process.poll() is None and not stopping.wait(0.25):
+                if time.monotonic() >= deadline or exporting.exists():
+                    break
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+def desktop_channel(stopping: threading.Event, path: Path = Path('/run/dy-desktop/view.sock')) -> None:
+    """Serialize sessions. A missing optional channel must not restart Chromium."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        path.unlink(missing_ok=True)
+        listener.bind(str(path))
+        path.chmod(0o600)
+        listener.listen(1)
+        listener.settimeout(0.5)
+        try:
+            while not stopping.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    try:
+                        run_desktop_connection(connection, stopping)
+                    except OSError:
+                        print('desktop_connection_unavailable', flush=True)
+        finally:
+            path.unlink(missing_ok=True)
+
+
 def serve() -> None:
     """Supervise browser prerequisites without changing session or source facts."""
     supervisor = BrowserSupervisor()
@@ -454,6 +508,8 @@ def serve() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if os.environ.get('DY_DESKTOP_ACCESS') == '1':
+        threading.Thread(target=desktop_channel, args=(supervisor.stopping,), daemon=True).start()
     supervisor.run()
 
 

@@ -37,6 +37,7 @@ services:
       DY_ADMIN_USERNAME: ${DY_ADMIN_USERNAME:-}
       DY_ADMIN_PASSWORD_HASH: ${DY_ADMIN_PASSWORD_HASH:-}
       DY_SESSION_SECRET: ${DY_SESSION_SECRET:-CHANGE_ME_SESSION_SECRET}
+      DY_DESKTOP_ACCESS: ${DY_DESKTOP_ACCESS:-0}
       DY_SESSION_COOKIE_SECURE: ${DY_SESSION_COOKIE_SECURE:-true}
       DY_WEB_BASE_URL: ${DY_WEB_BASE_URL:?DY_WEB_BASE_URL is required}
       WORKER_SCHEDULER_MODE: ${WORKER_SCHEDULER_MODE:-legacy}
@@ -44,6 +45,8 @@ services:
       WORKER_DAILY_SYNC_DEADLINE_HOUR: ${WORKER_DAILY_SYNC_DEADLINE_HOUR:-6}
       DY_AGENT_ENVIRONMENT: ${DY_AGENT_ENVIRONMENT:-production}
       TZ: Asia/Shanghai
+    volumes:
+      - desktop-channel:/run/dy-desktop:ro
     expose:
       - "8000"
     mem_limit: ${API_MEMORY_LIMIT:-768m}
@@ -231,12 +234,14 @@ services:
     stop_grace_period: 30s
     shm_size: "2gb"
     environment:
+      DY_DESKTOP_ACCESS: ${DY_DESKTOP_ACCESS:-0}
       VNC_PASSWORD: ${BROWSER_VNC_PASSWORD:-CHANGE_ME_BROWSER_VNC_PASSWORD}
       CHROMIUM_START_URL: ${CHROMIUM_START_URL:-https://life.douyin.com/}
       SCREEN_WIDTH: ${BROWSER_SCREEN_WIDTH:-1440}
       SCREEN_HEIGHT: ${BROWSER_SCREEN_HEIGHT:-1000}
       TZ: Asia/Shanghai
     volumes:
+      - desktop-channel:/run/dy-desktop
       - browser-profile:/home/browser/.config/chromium
       - browser-downloads:/home/browser/Downloads
       - browser-runtime:/run/browser
@@ -325,6 +330,7 @@ networks:
 
 volumes:
   postgres-data:
+  desktop-channel:
   browser-profile:
   browser-downloads:
   browser-runtime:

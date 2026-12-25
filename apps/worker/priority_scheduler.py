@@ -739,6 +739,7 @@ def _all_priority_rows(
     *,
     lower_date: date,
     upper_date: date,
+    limit: int | None = None,
 ) -> tuple[JobRun, ...]:
     if upper_date < lower_date:
         return ()
@@ -764,9 +765,32 @@ def _all_priority_rows(
                 ),
             )
             .order_by(JobRun.business_date, JobRun.window_start, JobRun.job_id)
+            .limit(limit)
         )
     )
     return tuple(row for row in rows if _job_business_date(row) is not None)
+
+
+def priority_day_states(session: Session, days: tuple[date, ...]):
+    """Read a sorted month in one bounded query. Never use a truncated month."""
+    if not days:
+        return
+    rows = _all_priority_rows(session, lower_date=days[0], upper_date=days[-1], limit=MAX_PRIORITY_ROWS)
+    if len(rows) >= MAX_PRIORITY_ROWS:
+        if len(days) > 1:
+            middle = len(days) // 2
+            yield from priority_day_states(session, days[:middle])
+            yield from priority_day_states(session, days[middle:])
+        # A saturated single day cannot prove its owning generation.
+        return
+    grouped: dict[date, list[JobRun]] = {}
+    for row in rows:
+        day = _job_business_date(row)
+        if day is not None:
+            grouped.setdefault(day, []).append(row)
+    for day in days:
+        day_rows = tuple(sorted(grouped.get(day, ()), key=lambda row: row.job_id))
+        yield day, _day_state(day, day_rows)
 
 
 def _business_date_predicate(business_date: date):

@@ -31,6 +31,7 @@ from apps.ops_agent.docker_api import (
     GuardrailViolation,
     RESTART_RESPONSE_PADDING_SECONDS,
     UnixSocketDockerTransport,
+    _docker_timestamp,
 )
 
 
@@ -787,7 +788,7 @@ def _decode_browser_observation(output: bytes) -> BrowserObservation:
     if (not isinstance(status, str) or status not in {"healthy", "starting", "unhealthy", "stopped"}
             or started > observed or observed > datetime.now(UTC)
             or (datetime.now(UTC)-observed).total_seconds() > BROWSER_OBSERVATION_TIMEOUT_SECONDS
-            or stamp(payload["started_at_raw"]) != started
+            or _docker_timestamp(payload["started_at_raw"]) != started
             or (checked is not None and (checked < started or checked > observed or
                 (observed-checked).total_seconds() > BROWSER_HEALTH_MAX_AGE_SECONDS))
             or (status in {"healthy", "unhealthy"} and checked is None)):

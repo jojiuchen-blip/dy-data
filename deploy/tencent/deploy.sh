@@ -592,6 +592,13 @@ log "validating compose configuration"
 log "using apt mirror $APT_MIRROR"
 validate_compose_config
 
+# Inspect the resolved services, never log Compose secrets. Do this before migrations.
+desktop_enabled="$(compose config --format json | "$PYTHON_BIN" scripts/ops/verify_laike_access.py)"
+if grep -Fxq 'DY_DESKTOP_ACCESS=1' "$ENV_FILE" && [ "$desktop_enabled" != "1" ]; then
+  log "deployment blocked: enabled desktop missing from Compose"
+  exit 1
+fi
+
 log "recording running images before any build"
 backup_running_images
 
@@ -723,6 +730,16 @@ for attempt in $(seq 1 30); do
   fi
   sleep 2
 done
+
+log "checking login monitor dependencies"
+compose exec -T worker python -B -c 'from apps.worker.browser_exports.active_marker import LOGIN_PROBE_TARGET, login_probe_target; from apps.worker.browser_exports.login_probe import check_login; from apps.worker.browser_exports.backend_aweme import _can_reuse_page'
+compose exec -T publication-worker python -B -c 'from apps.worker.priority_scheduler import priority_day_states'
+if [ "$desktop_enabled" = "1" ]; then
+  log "checking private desktop channel and dashboard entry"
+  wait_for_healthy_service browser
+  compose exec -T api sh -ec 'test "$DY_DESKTOP_ACCESS" = 1 && test -S /run/dy-desktop/view.sock'
+  "$PYTHON_BIN" scripts/ops/verify_laike_access.py --url "$HEALTH_URL"
+fi
 
 if [ "$SKIP_GIT_SYNC" = "true" ]; then
   deployed_sha="$TARGET_SHA"

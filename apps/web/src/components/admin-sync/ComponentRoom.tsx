@@ -17,6 +17,7 @@ import type {
 import { userFacingError } from "../../utils/userFacingError";
 import { Button } from "../Button";
 import { ComponentCard } from "./ComponentCard";
+import { MerchantDesktop } from "./MerchantDesktop";
 import { OpsCommandHistory } from "./OpsCommandHistory";
 import { SyncControlConfirmDialog } from "./SyncControlConfirmDialog";
 import { SyncDetailDrawer, type SyncDrawerSelection } from "./SyncDetailDrawer";
@@ -254,9 +255,12 @@ export function ComponentRoom({ onCreateTask }: ComponentRoomProps) {
           <h2 id="component-room-title">组件机房</h2>
           <p>健康与活动分别呈现；没有心跳时显示未知或失联，不推测运行状态。</p>
         </div>
-        <Button onClick={() => setRefreshKey((value) => value + 1)} type="button">
-          刷新事实
-        </Button>
+        <div className="admin-header-actions">
+          {overview?.can_open_desktop ? <MerchantDesktop /> : null}
+          <Button onClick={() => setRefreshKey((value) => value + 1)} type="button">
+            刷新事实
+          </Button>
+        </div>
       </div>
       {error ? (
         <p className="resource-notice resource-notice--warning" role="alert">
