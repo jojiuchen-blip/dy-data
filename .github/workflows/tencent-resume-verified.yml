@@ -3,16 +3,33 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  prepare-direct-release:
+  activate-direct-release:
     if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
-      - name: Verify candidate in isolation and save rollback images
+      - name: Require successful isolated verification and preparation on the pinned commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json,os,subprocess
+          for run_id,expected in ((51737870805,"86237b4d2e64cb1a4245b4a031fc22b207439f69"),(51738335552,"1877670a2d6b977e834275a32b90bb1549f8d4b2")):
+              run=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+str(run_id)]))
+              assert run["status"]=="completed" and run["conclusion"]=="success"
+              assert run["event"]=="workflow_dispatch" and run["head_sha"]==expected
+              assert run["head_branch"]=="codex/dydata-151-release-check"
+              assert run["path"]==".github/workflows/tencent-resume-verified.yml"
+              print("release151 gate",run_id,"success")
+          PY
+      - name: Activate pinned direct invoicing images with rollback on failed checks
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -135,54 +152,134 @@ jobs:
               check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
               report('auto_confirmation_disabled')
 
+          import urllib.request,urllib.error,signal
           release=base/'releases'/('direct-invoice-'+rev[:16])
-          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release access')
-          check(not (release/'active.json').exists(),'already active')
-          expected={'api':'fab8eeb3d09b','worker':'e650bd9c07ab','publication-worker':'c34d6ddd7b7f','web':'d0d8b5c0a2d3'}
-          def image_name(s,kind):return "dy-direct-"+s+":"+kind+"-"+rev[:16]
-          def iid(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
-          images={}
-          for s in services:
-              check(iid(image_name(s,'previous'))==old[s]['Image'],'previous image mismatch')
-              tag=image_name(s,'candidate')
-              images[s]=iid(tag)
-              check(images[s][7:19]==expected[s],'image mismatch')
-              labels=json.loads(call('docker','image','inspect','--format','{{json .Config.Labels}}',tag))
-              check(labels.get("org.opencontainers.image.revision")==rev,'release revision')
-          report('images_pinned')
-          def web_image(tag):
-              raw=call('docker','run','--pull=never','--rm','--network=none','--cap-drop=ALL','--read-only','--entrypoint','sh',tag,'-ec','cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
-              return {l.split(maxsplit=1)[1].removeprefix('./'):l.split()[0] for l in raw.splitlines()}
-          before_files=web_image(image_name('web','previous'))
-          after_files=web_image(image_name('web','candidate'))
-          check(before_files['index.html']==entry and after_files['index.html']!=entry,'web entry')
-          check(all(k in after_files and after_files[k]==v for k,v in before_files.items() if k.startswith('assets/')),'old tab preservation')
-          output={k:v for k,v in after_files.items() if before_files.get(k)!=v}
-          check(len(output)>1,'web changes')
-          report('preserved_browser_dependencies',len(before_files),len(after_files))
-          def save(name,obj):
-              value=release/name
-              t=release/(name+'.partial')
-              t.write_text(json.dumps(obj,sort_keys=True))
-              t.replace(value)
-          # Keep the same environment contract across candidate and rollback, including the
-          # distinction between an unset entry and an explicitly empty configuration.
-          account_fields=['DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH']
-          binding=['services:','  api:','    environment:']
-          for k in account_fields:
-              ref='"$'+'{MATCH_'+k+'?missing runtime binding}"' if k in envmap(old["api"]) else "!reset null"
-              binding.append("      "+k+": "+ref)
-          (release/'preserve.yml').write_text("\n".join(binding)+"\n")
-          for target in ('previous','candidate'):
-              save(target+'.json',{'services':{s:{'image':image_name(s,target)} for s in services}})
-              ensure_environment(release/(target+'.json'))
-          report('service_environment_matches')
-          override=release/'candidate.json'
-          warmcheck(override)
-          probe_api(override)
-          probe_worker(override)
-          save('prepared.json',{'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':images,'web':after_files,'previous_web':before_files,'time':int(time.time())})
-          report('prepared_no_cutover',rev,after_files['index.html'][:16])
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release permissions')
+          prepared=json.loads((release/'prepared.json').read_text())
+          check(prepared['rev']==rev and prepared['time']>time.time()-10800,'unverified artifact')
+          check(not (release/'active.json').exists(),'already deployed')
+          candidate=release/'candidate.json'
+          previous=release/'previous.json'
+          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          for cfg,kind in [(candidate,'created'),(previous,'original')]:
+              data=json.loads(cfg.read_text())
+              check(set(data)=={'services'} and set(data['services'])==set(services),'manifest services')
+              for service,spec in data['services'].items():
+                  check(set(spec)=={'image'} and image_id(spec['image'])==prepared[kind][service],'unexpected image')
+              ensure_environment(cfg)
+          for service in prev:
+              check(old[service]['Image']==prepared['original'][service],'concurrent update')
+          def proxy_request(path,expected):
+              addr='http://127.0.0.1:8080'
+              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
+              try:
+                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
+                      check(response.status==expected,'HTTP status')
+                      return response.read()
+              except urllib.error.HTTPError as err:
+                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
+                  check(err.code==expected,'auth boundary')
+                  return b""
+          def smoke(live_files):
+              current=proxy_request('/',200)
+              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
+              for k in ['api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
+                  proxy_request('/'+k,401)
+              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
+              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
+              verified=0
+              for path,h in live_files.items():
+                  if not path.startswith('assets/'):continue
+                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
+                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
+                  verified+=1
+                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
+              report('web_and_auth_verified',verified,'active_deps',len(referenced))
+          def idle():
+              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
+              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
+              check(r.returncode==0,'workload status')
+              return r.stdout.strip()==b'0'
+          def when_idle():
+              for i in range(45):
+                  if idle():return
+                  if i%10==0:report('waiting_for_business_task')
+                  time.sleep(8)
+              raise RuntimeError('active business task')
+          def wait_service(service,want):
+              for _ in range(42):
+                  state=settings(service)
+                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
+                      before=envmap(old[service]);now=envmap(state)
+                      check(all(before.get(k)==now.get(k) for k in before if k!='BILLING_OFFLINE_SETTLED_THROUGH'),'runtime config parity')
+                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
+                      if want!=prepared['original'][service] and service!='web':
+                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
+                      return
+                  time.sleep(2)
+              raise RuntimeError('unhealthy '+service)
+          def reload_web():
+              docker('proxy','nginx','-t')
+              docker('proxy','nginx','-s','reload')
+              time.sleep(2)
+          def switch(override,service):
+              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
+              if r.returncode:
+                  report('switch_error',service,r.returncode)
+                  raise RuntimeError('service start')
+              kind='created' if override==candidate else 'original'
+              wait_service(service,prepared[kind][service])
+              report('started',service,kind,prepared[kind][service][7:19])
+          def record(name,fields):
+              p=release/name
+              tmp=release/(name+'.partial')
+              tmp.write_text(json.dumps(fields,sort_keys=True))
+              tmp.replace(p)
+          smoke(prepared['previous_web'])
+          warmcheck(candidate)
+          probe_api(candidate)
+          probe_worker(candidate)
+          when_idle()
+          check(all(x['Id']==old[k]['Id'] for k,x in collect_live().items()),'deployment changed')
+          check(query_revision()=='20261223_0080','database changed')
+          before={s:old[s]['Image'] for s in prev}
+          record('before.json',{'images':before,'entry':entry,'time':int(time.time()),'schema':query_revision()})
+          changed=[]
+          def abort(*args): raise RuntimeError('interrupted')
+          for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,abort)
+          try:
+              for s in ['publication-worker','worker','api','web']:
+                  if s=='worker':when_idle()
+                  changed.append(s)
+                  switch(candidate,s)
+                  if s=='publication-worker':
+                      docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+                  elif s=='worker':
+                      probe_worker()
+                  elif s in ['api','web']:
+                      reload_web()
+              smoke(prepared['web'])
+              probe_api()
+              check(query_revision()=='20261223_0080','unexpected migration')
+              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              for s in services:wait_service(s,prepared['created'][s])
+              record('active.json',{'rev':rev,'time':int(time.time()),'images':prepared['created'],'web':prepared['web']['index.html'],'schema':query_revision()})
+              report('active',rev,prepared['web']['index.html'][:16],query_revision())
+          except BaseException:
+              report('rollback_start')
+              for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
+              errors=[]
+              for s in ['publication-worker','worker','api','web']:
+                  if s not in changed:continue
+                  try:switch(previous,s)
+                  except Exception:errors.append(s)
+              try:
+                  reload_web()
+                  smoke(prepared['previous_web'])
+              except Exception:errors.append('smoke')
+              report('rollback_finished',not errors,*errors)
+              record('rollback.json',{'time':int(time.time()),'errors':errors,'rev':rev})
+              raise
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
