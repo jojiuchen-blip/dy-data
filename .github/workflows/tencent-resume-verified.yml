@@ -9,8 +9,8 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  finance-source-readiness:
-    if: github.ref == 'refs/heads/codex/dydata-141-current-asset-check'
+  release-readiness:
+    if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -20,7 +20,7 @@ jobs:
       TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
       TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
     steps:
-      - name: DYDATA-141 Verify server readiness without logging business records
+      - name: DYDATA-151 Verify matched production inputs before settlement rollout
         shell: bash
         run: |
           set -euo pipefail
@@ -33,81 +33,88 @@ jobs:
           set -euo pipefail
           umask 077
           python3 - <<'PY'
-          import os,time,hashlib,re,json,subprocess,tarfile,zipfile
+          import hashlib,json,os,shutil,subprocess,time
           from pathlib import Path
-          def out(*args):print('source141',*args,flush=True)
-          def fingerprint(p):return hashlib.sha256(str(p).encode()).hexdigest()[:12]
-          def stamp(p):return hashlib.sha256(p.read_bytes().replace(b'\r\n',b'\n')).hexdigest()
-          def tool(*args):return subprocess.check_output(args,stderr=subprocess.DEVNULL,text=True,timeout=30)
-          base=Path('/opt/dy-dashboard')
-          project=re.compile(r'(?:dy[-_]?dashboard|dy[-_]?data|dy[-_]?release|douyin|clue[-_]?daily|laike[-_]?close|dy[-_]?clue)',re.I)
-          skip={'node_modules','.git','.venv','site-packages','postgres','postgresql','db','browser-profile','browser-data','browser-exports','secrets','credentials','__pycache__','dist','profiles','cache'}
-          targets=[base]
-          for p in [Path('/opt'),Path('/srv'),Path('/tmp'),Path('/var/tmp')]:
-              if not p.is_dir():continue
-              for d in p.iterdir():
-                  if d!=base and project.search(d.name) and not d.is_symlink() and d.is_dir():targets.append(d)
-          matches=[]
-          roots={}
-          for d in targets:
-              for root,dirs,files in os.walk(d,followlinks=False):
-                  path=Path(root)
-                  dirs[:]=[n for n in dirs if n not in skip and not n.startswith('.') and not (path/n).is_symlink() and len(path.relative_to(d).parts)<6]
-                  if path.name=='src' and 'App.tsx' in files and (path/'pages/FinanceFeePage.tsx').is_file():
-                      roots[fingerprint(path.parent.parent.parent)]=path.parent.parent.parent
-                  if path.name=='versions' and '20261223_0080_clue_daily_activation.py' in files:
-                      candidate=path.parent.parent
-                      if candidate==candidate.resolve() and candidate not in matches: matches.append(candidate)
-          out('sources_with_live_revision',len(matches))
-          def mapping(root,paths):
-              return {str(p.relative_to(root)):stamp(p) for path in paths for p in (root/path).rglob('*.py') if p.is_file() and not p.is_symlink() and 'node_modules' not in p.parts}
-          def live_map(service,paths):
-              script="import json,pathlib,hashlib; r=pathlib.Path('/app'); print(json.dumps({str(p.relative_to(r)):hashlib.sha256(p.read_bytes().replace(b'\\r\\n',b'\\n')).hexdigest() for top in "+repr(paths)+" for p in (r/top).rglob('*.py') if p.is_file() and not p.is_symlink() and 'node_modules' not in p.parts}))"
-              return json.loads(tool('docker','exec','dy-dashboard-'+service+'-1','python','-c',script))
-          def report(label,ls,rs):
-              out('compare',label,'count',len(ls),len(rs),'source_only',len(ls.keys()-rs.keys()),'live_only',len(rs.keys()-ls.keys()),'different',sum(ls[k]!=rs[k] for k in ls.keys()&rs.keys()))
-          def webmap(tree):
-              return {str(p.relative_to(tree)):hashlib.sha256(p.read_bytes()).hexdigest() for p in tree.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in ('.js','.html','.css')}
-          a=['apps/api','alembic/versions'];w=['apps/worker','apps/ops_agent','scripts','src']
-          live=live_map('api',a)
-          worker=live_map('worker',w)
-          webraw=tool('docker','exec','dy-dashboard-web-1','sh','-c','cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
-          web={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
-          out('live_web',len(web),hashlib.sha256(json.dumps(web,sort_keys=True).encode()).hexdigest())
-          out('live_api',hashlib.sha256(json.dumps(live,sort_keys=True).encode()).hexdigest())
-          out('live_worker',hashlib.sha256(json.dumps(worker,sort_keys=True).encode()).hexdigest())
-          web_source=base/'repo'
-          def dist(root):
-              return webmap(root/'apps/web/dist')
-          def code(root):
-              return mapping(root,a+w)
-          def proof(label,got,expected):
-              out(label,'missing',len(expected.keys()-got.keys()),'extra',len(got.keys()-expected.keys()),'mismatch',sum(got[k]!=expected[k] for k in got.keys()&expected.keys()),'exact',expected==got)
-          def sources(root):
-              return {str(p.relative_to(root)):stamp(p) for p in (root/'apps/web/src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.ts','.tsx','.js','.jsx','.css','.svg'}}
-          for tag,root in roots.items():
-              have=dist(root)
-              if not have or have.get('index.html')!=web.get('index.html'):continue
-              out("entry_match",tag, "dist_count",len(have),"source_count",len(sources(root)),"governance",(root/'AGENTS.md').is_file(),"has_app",(root/'apps/web/src/App.tsx').is_file())
-              out('exact_match_all_dist',all(web.get(k)==v for k,v in have.items()))
-              refs=set()
-              for name in have:
-                  if not name.endswith(('.html','.js','.css')):continue
-                  text=(root/'apps/web/dist'/name).read_text(errors='replace')
-                  refs.update(re.findall(r'[\w.\-]+-[A-Za-z_\d-]{8}\.(?:css|js)\b',text))
-              known=set(Path(name).name for name in have)
-              out('referenced_chunks',len(refs),'unresolved',len(refs-known),'missing_live',len(refs-set(Path(name).name for name in web)))
-              for part in ('apps/api/dy_api/models.py','apps/api/dy_api/routes/dashboard.py','apps/web/src/App.tsx','apps/web/src/api/client.ts','apps/web/src/components/Shell.tsx','apps/web/src/pages/FinanceFeePage.tsx','apps/web/src/pages/FinanceImportsPage.tsx','apps/web/src/utils/statementMonth.ts','apps/web/package-lock.json','apps/web/Dockerfile','apps/web/src/components/DailyCommissionPanel.tsx'):
-                  path=root/part;orig=base/'repo'/part
-                  out('entry_source',part,'missing' if not path.is_file() else 'same' if orig.is_file() and stamp(path)==stamp(orig) else stamp(path))
-              out('web_source_baseline',len(sources(base/'repo')))
-              for first in matches:
-                  selected=mapping(base/'repo',a+w)|mapping(first,a+w)|mapping(root,a+w)
-                  proof('layered_backend',selected,live|worker)
-                  out('web_source_counts',len(sources(first)),len(sources(root)),len(sources(base/'repo')|sources(first)|sources(root)))
-                  for t,p in roots.items():
-                      if p==root or p==first:continue
-                      comb=mapping(base/'repo',a+w)|mapping(first,a+w)|mapping(p,a+w)|mapping(root,a+w)
-                      if comb==live|worker:out('complete_backend_layer',t)
+          def report(*args):print("release151",*args,flush=True)
+          def call(*a,limit=60):
+              return subprocess.check_output(a,text=True,stderr=subprocess.DEVNULL,timeout=limit).strip()
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          base=Path("/opt/dy-dashboard")
+          repo=base/"repo"
+          free=shutil.disk_usage(base)
+          report("space",int(free.free/2**30),int(free.free*100/free.total))
+          report("tools",*[n for n in ("git","node","npm","patch","flock") if shutil.which(n)])
+          for s in ("web","api","worker","publication-worker","proxy"):
+              item=json.loads(call("docker","inspect","--format","{{json .}}","dy-dashboard-"+s+"-1"))
+              cfg=item["Config"]
+              labels=cfg.get("Labels") or {}
+              report("container",s,item["State"]["Status"],item["Image"][7:19],fp(labels.get("com.docker.compose.project.config_files","")),fp(labels.get("com.docker.compose.project.working_dir","")),sum(1 for entry in item["Mounts"] if entry['Destination'].startswith(("/app/","/usr/share/nginx/html"))))
+              if s=="worker":report("auto",any(v.lower() in ["billing_auto_confirm_enabled=true","billing_auto_confirm_enabled=1","billing_auto_confirm_enabled=on","billing_auto_confirm_enabled=yes"] for v in cfg["Env"]))
+          report("default_compose",fp(repo/"deploy/compose.yaml"),fp(repo/"deploy"))
+          report("node_image",bool(call("docker","image","ls","-q","node:22-alpine")))
+          report("db",docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"'))
+          expected={
+              "apps/api/dy_api/dashboard_publications/finance.py": "6ed23fd809aab5e6e926008c64385be1c632d9b62d2c0f463e98071b72a07242",
+              "apps/api/dy_api/dashboard_publications/finance_live.py": "91058c4bb42a98820971d455625e4d57f29b12593d813f93976bab189fd92512",
+              "apps/api/dy_api/dashboard_publications/statement_visibility.py": "85b4ea223b49d6e0ffdf8f546a894f7307be13c4ce4295420ddfe450cf5b65cb",
+              "apps/api/dy_api/download_localization.py": "a13ba20636190e0054c79d766519a5cc39eb0fc2c721c1bb5690d1ca6a609ea5",
+              "apps/api/dy_api/models.py": "be98b8a115d78a765a0b5c1340fb016ac97643c574b794757735aee94b9f35ea",
+              "apps/api/dy_api/routes/dashboard.py": "c43cbfdf08e675b912350e72ddaf19368a8d4ffdaed292a1d63a22e5186ffc67",
+              "apps/api/dy_api/routes/finance_submitted_invoices.py": "903ab2848c90864f3dbe098026d26af475965021e944c706589b0c6ab6bfa4ab",
+              "apps/web/src/App.tsx": "558ae82f431e14be251d99a768602b42e0030e544e49f6cfd55c0f57f6596cdb",
+              "apps/web/src/api/client.ts": "c32f42dac60116b91328026f8140230e38384626667bae350841d97d89e4b8ad",
+              "apps/web/src/components/Shell.tsx": "6e2ffa8b53de10fee5ead22c4fe832fc79707cf12e82c8f1fa4b109dfe752d90",
+              "apps/web/src/components/StoreFinanceTimeline.tsx": "359599892e0051f0cb60d10f326086f41edaabbb124fbe40be0b579381bf405c",
+              "apps/web/src/pages/FinanceFeePage.tsx": "4652e031fdf3f9cbed9c315af8a76784104ed862b9410b181bb7d20dea5d2a9c",
+              "apps/web/src/pages/FinanceImportsPage.tsx": "29307a440efd3be092aae1a5a8b672b181c09b7dfea756deb1bf8a28890bea05",
+              "apps/web/src/pages/FinanceSubmittedPromotionInvoices.tsx": "36fec1e6a5998fbad7b25e153f6aca7e56506d4f7a597fe9eb3b29190fbd8b26",
+              "apps/web/src/pages/StoreInvoicePage.tsx": "475ca9600b950c7edd336c6a4c35698ca3d39a9b89eb45f634351581d2aa0407",
+              "apps/web/src/pages/StoreInvoiceStatusPage.tsx": "cbd6ffaddbfe8c54b4c54a523bd267e1d7965e432749ffa2eaaa3fced37b06ac",
+              "apps/web/src/pages/StoreSettlementPage.tsx": "780e9c8eea9dff056ad8efdf5c13bf5264081362c13941b06164a19a9de22406",
+              "apps/web/src/styles.css": "096c38da2adf4697c19c7a05bb8818a6fc68644fa524d2b0866ca4fcadf74b8e",
+              "apps/web/src/types/dashboard.ts": "f08b2ab776852f894e8d8d22dc2eae04f26b68ee394d49bb2ca85a37778144a6",
+              "apps/web/src/uat/UatPreviewApp.tsx": "37fb5b84eea45d6ac3719a18df05f380c9d6c7ed9166988ce4852e61018bf2f6",
+              "apps/web/src/uat/uat-preview.css": "68fc88f4f94c39c60f2c0d551756f2eda75f8e26d032823bbcccb0b86d3d20b0",
+              "apps/web/src/utils/statementMonth.ts": "b42f6a702aff1c66e8c0fdbec0128fcd827f8d7e33adb23949c442deeefd68b8",
+              "apps/web/src/utils/userFacingLabels.ts": "c6b7caa2d519843659bde4b5822aa88575700a7d8d758ec132b2e0a393876223",
+              "apps/web/tests/dashboardPublications.browser.test.mjs": "c04e40f12fa61a7cec9051fbe82ebfbc6cf50ebea1cb06deae32177006371734",
+              "apps/worker/billing_auto_confirmation.py": "44b5b6329d6b0f31aa0da905ad41db42be7ce24dfb0cdc965c17f3bd9dd504fe",
+              "apps/worker/scheduler.py": "ab81e899b30d3565ab99c5eb62821368ad492171aa45ad931683beec5e2b0b4d",
+              "scripts/ops/confirm_overdue_statements.py": "7895b6af35bb12076a3513224c826fe974ce42a4b3ad32b5e514fc13e10bf65d",
+              "src/dy_data/billing_dates.py": "c4a6f8ebad38332742e2066943a35b26a1f48e39ad871d74359209cca40882b4",
+              "apps/web/package-lock.json": "9bd7182c143095715234b28e3b1e59121d3a4e593a06a24be49d65ec3dc05261",
+              "apps/web/package.json": "def271f027d8efcda90228a6b67291dc2245b2db9fb30f29bdee871c5f2c25fb",
+              "apps/web/tsconfig.json": "e607cd88d3605d3a8e87a8490f0c418f626eb1fe0a43926e6cc3cbee741311d9"
+          }
+          files=[k for k in expected if k.endswith('.py')]
+          webkeys=[k for k in expected if k.startswith("apps/web/")]
+          for s in ("api","worker","publication-worker"):
+              script="import hashlib,json,pathlib; p=pathlib.Path('/app'); print(json.dumps({k:hashlib.sha256((p/k).read_bytes().replace(b'\\r\\n',b'\\n')).hexdigest() for k in "+repr(files)+" if (p/k).is_file()}))"
+              d=json.loads(docker(s,"python","-c",script))
+              report("baseline",s,"matches",sum(v==expected[k] for k,v in d.items()),"compared",len(d),"changed",*[Path(k).name for k,v in d.items() if v!=expected[k]])
+              report("marker",s,fp(sorted(d.items())))
+          entry=docker("web","sha256sum","/usr/share/nginx/html/index.html").split()[0]
+          report("entry",entry[:16])
+          roots=[repo]
+          for top in [Path("/opt"),Path("/srv"),Path("/tmp"),Path("/var/tmp")]:
+              if top.is_dir():
+                  roots.extend(p for p in top.iterdir() if p.is_dir() and not p.is_symlink() and p!=base and any(x in p.name.lower() for x in ("dy-data","dy-dashboard","dydata","dy-release","douyin","laike-close","dy-clue","clue-daily")))
+          roots.append(base)
+          found=set()
+          for d in roots:
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","db","browser-profile","browser-data","browser-exports","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist") and not k.startswith(".") and not (p/k).is_symlink() and len(p.relative_to(d).parts)<6]
+                  if p.name!="web" or p.parent.name!="apps" or (p/"dist/index.html").is_symlink() or not (p/"dist/index.html").is_file():continue
+                  r=p.parent.parent
+                  if r in found or hashlib.sha256((p/"dist/index.html").read_bytes()).hexdigest()!=entry:continue
+                  found.add(r)
+                  have={k:digest((r/k).read_bytes()) for k in webkeys if (r/k).is_file() and not (r/k).is_symlink()}
+                  report("web_root",fp(r),len(have),"compared",len(webkeys),"changed",*[Path(k).name for k in webkeys if have.get(k)!=expected[k]])
+                  report("sources",len([x for x in (p/"src").rglob("*") if x.is_file()]),"node_modules",(p/"node_modules/.bin/vite").is_file())
+          report("web_matches",len(found))
+          report("end")
           PY
           REMOTE
