@@ -116,34 +116,69 @@ jobs:
           for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
               if d.is_dir():
                   roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
-          archives=set()
+          candidates=[]
           seen=set()
-          def archive(p):
-              if p.is_file() and not p.is_symlink() and p.stat().st_size<400*1024**2 and p.name.endswith((".tar.gz",".tgz",".tar",".zip")) and p.stat().st_mtime>time.time()-10*86400 and not re.search("backup|profile|data[-_]dump|credential|export|logs|database",p.name,re.I):archives.add(p)
           for d in roots:
-              if d.is_file():archive(d);continue
+              if d.is_file():continue
               for rt,dirs,ls in os.walk(d,followlinks=False):
                   p=Path(rt)
                   dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
-                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file() and p not in seen:
-                      seen.add(p);r=p.parent.parent.parent
-                      q=p.parent/"dist"
-                      if (q/"index.html").is_file() and hashlib.sha256((q/'index.html').read_bytes()).hexdigest()==entry:
-                          folder=p.parent
-                          report("frontend",fp(folder),"src",len(listfiles(folder)),"root",str(folder).startswith("/tmp/"),"private",folder.stat().st_mode & 0o22==0,folder.stat().st_uid==0)
-                          report("current_diff",*[Path(key).name for key in webkeys if not (folder/key[9:]).is_file() or digest((folder/key[9:]).read_bytes())!=expected[key]])
-                          report("fingerprint",fp(sorted(listfiles(folder).items())),"deplinks",sum(x.is_symlink() for x in folder.rglob("*") if "node_modules" not in x.parts))
-                          report("artifact",sum(1 for k,v in live.items() if (q/k).is_file() and hashlib.sha256((q/k).read_bytes()).hexdigest()==v),len([f for f in q.rglob("*") if f.is_file() and f.suffix in (".css",".html",".js")]))
-                          report("vite", (folder/"node_modules/.bin/vite").resolve().is_relative_to(folder.resolve()),"tsc",(folder/"node_modules/.bin/tsc").is_file())
-                          report("source_root_trusted",all(x.stat().st_uid==0 and (x.stat().st_mode & 0o022==0 or (x.stat().st_mode&0o1000)) for x in [folder]+list(folder.parents)))
-
-                          report("build",fp(r),int((q/"index.html").stat().st_mtime),"matches_entry",hashlib.sha256((q/"index.html").read_bytes()).hexdigest()==entry,"deps",sum((q/x).is_file() for x in paths),"matches",sum((q/k).is_file() for k in live),"node_modules",(p.parent/"node_modules/.bin/vite").is_file())
-
-          for s in ("api","worker","publication-worker","web","proxy"):
-              info=json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-              report("manifest",s,fp(info['Config']['Image']),info["Config"]["User"] in ["","root","0"],info['State'].get('Health',{}).get('Status','running'),len(info['Mounts']))
-              report("config",s,sorted([x.split("=")[0] for x in info['Config']["Env"] if x.startswith(("BILLING_","DYDATA_DAILY","CLUE_DAILY","DY_WEB_","MONTHLY_SETTLEMENT"))]))
-          report("release",call("docker","compose","version","--short"),"backup_size",max((f.stat().st_size//2**20 for f in (base/"logs/backups").glob('pre-migrate-*.dump') if f.is_file()),default=0))
-          report("end")
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if fp(folder)!="46fbaa13c20b":continue
+                      if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
+                      if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
+                      if fp(sorted(listfiles(folder).items()))!='aea0edd43219':continue
+                      candidates.append(folder)
+          assert len(set(candidates))==1
+          folder=candidates[0]
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          assert len(prior)==60 and all(live.get(k)==v for k,v in prior.items())
+          report('current_artifact_proven',len(prior))
+          import tempfile
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (folder/'node_modules').resolve()==folder/'node_modules'
+              assert (folder/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(folder/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          def describe_compose():
+              cfg=json.loads(call("docker","compose","--env-file",str(base/"env/production.env"),"-f",str(repo/"deploy/compose.yaml"),"config","--format","json"))
+              for s in ("api","worker","publication-worker","web","proxy"):
+                  actual=json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+                  intended=cfg["services"][s]
+                  env=dict(k.partition("=")[::2] for k in actual["Config"]["Env"])
+                  drift=[k for k,v in intended.get("environment",{}).items() if env.get(k)!=str(v)]
+                  report("compose",s,"image_match",actual["Config"]["Image"]==intended["image"],"changed",len(drift),"keys",*[n for n in drift if re.fullmatch("[A-Z_0-9]{2,55}",n)])
+          describe_compose()
+          report("ram_gb",int(next(k for k in Path('/proc/meminfo').read_text().splitlines() if k.startswith("MemAvailable")).split()[1])//(1024*1024))
+          with tempfile.TemporaryDirectory(prefix="verify-direct-",dir=base) as out:
+              stage=Path(out)/'web'
+              copy_web(stage)
+              proof=build_web(stage,"reproduce")
+              report("identical",proof==prior,len(proof),sum(prior.get(k)==v for k,v in proof.items()))
+              report("end")
           PY
           REMOTE
