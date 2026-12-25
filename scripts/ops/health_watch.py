@@ -61,11 +61,31 @@ def latest_heartbeat(session, component: str, worker_host: str):
     if component == "worker" and not re.fullmatch(r"[a-zA-Z0-9.-]{1,63}", worker_host):
         return None
     return session.execute(text("""
-        SELECT status, last_heartbeat_at FROM component_heartbeats
+        SELECT status, last_heartbeat_at, started_at, activity_json FROM component_heartbeats
         WHERE component_type=:component
           AND (:component='browser' OR component_instance_id LIKE :monitor)
         ORDER BY last_heartbeat_at DESC LIMIT 1
     """), {"component": component, "monitor": f"worker-resource-monitor-{worker_host}-1-%"}).first()
+
+
+def heartbeat_risk(component, latest, now: datetime, seconds: int) -> bool | None:
+    if not latest or not now - timedelta(seconds=seconds) <= latest.last_heartbeat_at <= now:
+        return True
+    if latest.status == "healthy":
+        return False
+    # A new scheduler deliberately waits 3 + 10 minutes before normal admission.
+    # While it has fresh positive samples, neither raise nor clear a prior alarm.
+    if (component == "worker" and latest.status == "draining" and
+            now - timedelta(minutes=15) <= latest.started_at <= latest.last_heartbeat_at):
+        activity = latest.activity_json
+        guard = activity.get("resource_guard") if isinstance(activity, dict) else None
+        if isinstance(guard, dict) and (guard.get("state"), guard.get("reasons")) in (
+            ("protected", ["awaiting_recovery_window"]),
+            ("recovering", ["recovery_window_complete"]),
+            ("recovering", ["stabilizing_after_recovery"]),
+        ):
+            return None
+    return True
 
 
 def roster_checks(session, now: datetime) -> dict[str, bool]:
@@ -123,8 +143,7 @@ def database_checks(worker_host: str):
         risks = {m: m not in heads or not now - timedelta(days=1) <= heads[m] <= now for m in MODULES}
         for component, seconds in (("browser", 120), ("worker", 300)):
             latest = latest_heartbeat(session, component, worker_host)
-            risks[component] = not (latest and latest.status == "healthy"
-                                    and now - timedelta(seconds=seconds) <= latest.last_heartbeat_at <= now)
+            risks[component] = heartbeat_risk(component, latest, now, seconds)
         depth = session.scalar(text("""
             SELECT g.lineage_depth FROM settlement_projection_active a
             JOIN settlement_projection_generation g USING (generation_id)
@@ -212,9 +231,10 @@ def collect(backup_dir: Path, *, check_login: bool = False) -> dict[str, bool]:
         )
         business = json.loads(result.stdout)
         if (set(business) != LABELS.keys() - {"probe", "disk", "backup", "storage", "laike_login", "laike_probe", "desktop"}
-                or any(type(value) is not bool for value in business.values())):
+                or any(type(value) is not bool and not (key == "worker" and value is None)
+                       for key, value in business.items())):
             raise ValueError("invalid probe")
-        risks.update(business, probe=False)
+        risks.update({key: value for key, value in business.items() if value is not None}, probe=False)
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
         risks["probe"] = True
     if check_login:
@@ -313,6 +333,8 @@ def main() -> int:
     else:
         risks = collect(args.backups, check_login=args.check_login)
     output = dict(risks)
+    if not risks.get("probe"):
+        output.setdefault("worker", None)
     if args.check_login:
         # Null is an unknown observation, never a recovery or a clean login.
         output.setdefault("laike_login", None)

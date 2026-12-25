@@ -265,3 +265,44 @@ def test_saturated_day_is_unknown_even_when_neighbors_can_be_read(monkeypatch):
     assert list(states) == [second]
     assert calls == [(first, second), (first, first), (second, second)]
     assert watch.daily_at_risk((first, second), states)
+
+
+@pytest.mark.parametrize("state,reason", [
+    ("protected", "awaiting_recovery_window"),
+    ("recovering", "recovery_window_complete"),
+    ("recovering", "stabilizing_after_recovery"),
+])
+def test_startup_gate_is_unknown_only_for_fresh_recovery_samples(state, reason):
+    from datetime import datetime, timezone, timedelta
+
+    now = datetime.now(timezone.utc)
+    record = SimpleNamespace(status="draining", started_at=now - timedelta(minutes=6),
+                             last_heartbeat_at=now - timedelta(seconds=4),
+                             activity_json={"resource_guard": {"state": state, "reasons": [reason]}})
+    assert watch.heartbeat_risk("worker", record, now, 300) is None
+    assert watch.heartbeat_risk("browser", record, now, 120)
+    assert watch.heartbeat_risk("worker", record, now + timedelta(seconds=301), 300)
+    record.started_at = now - timedelta(minutes=16)
+    assert watch.heartbeat_risk("worker", record, now, 300)
+    record.started_at = now - timedelta(minutes=6)
+    record.activity_json["resource_guard"]["reasons"] = ["pressure_reappeared"]
+    assert watch.heartbeat_risk("worker", record, now, 300)
+    record.status = "healthy"
+    assert not watch.heartbeat_risk("worker", record, now, 300)
+
+
+def test_worker_warmup_does_not_clear_an_existing_alert(monkeypatch, tmp_path):
+    business = {key: False for key in watch.LABELS
+                if key not in {"probe", "storage", "backup", "disk", "laike_login", "laike_probe", "desktop"}}
+    business["worker"] = None
+    monkeypatch.setattr(watch.subprocess, "run", lambda *a, **kw:
+                        SimpleNamespace(stdout=json.dumps(business).encode(), returncode=0))
+    sent = []
+    monkeypatch.setattr(watch, "send", sent.append)
+    filename = tmp_path / "state"
+    watch.notify({"worker": True}, filename, 1)
+    risks = watch.collect(tmp_path)
+    assert "worker" not in risks and not risks["probe"]
+    watch.notify(risks, filename, 2)
+    assert json.loads(filename.read_text())["worker"] == 1
+    assert not any("已恢复 采集服务心跳" in text for text in sent)
