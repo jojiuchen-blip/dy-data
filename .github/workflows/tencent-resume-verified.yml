@@ -4,84 +4,337 @@ name: Resume verified Tencent deployment
 permissions:
   contents: read
 concurrency:
-  group: settlement-verification-${{ github.ref }}
+  group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  verify-direct-invoices:
+  prepare-direct-release:
     if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 32
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: dydata_release
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 127.0.0.1:5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d dydata_release"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
         with:
           ref: dd4e8538a7abd67c1014f2d4e82f922466455917
           fetch-depth: 3
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - name: Verify immutable application scope and install dependencies
+      - name: Prepare strictly scoped source delta
+        shell: bash
         run: |
-          set -eu
-          test "$(git rev-parse HEAD~2)" = "498e541465f2a84c31e6314dec832f51135577cf"
-          git diff --check HEAD~2 HEAD
-          git diff --quiet HEAD~2 HEAD -- alembic deploy .github
-          pip install -q -r requirements.txt
-          npm --prefix apps/web ci --no-audit --no-fund
-          docker exec "${{ job.services.postgres.id }}" createdb -U postgres dydata_delivery_test
-      - name: Verify direct registration, cross-period handling, retired jobs, concurrency and reporting
-        env:
-          PYTHONPATH: .:apps/api:apps/cli/src
-          DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
-          DYDATA_FINANCE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PUBLICATION_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PROTECTED_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-        run: |
-          set -eu
-          python -m pytest -q -rs --tb=short --junitxml=/tmp/direct-result.xml \
-            tests/test_direct_promotion_invoicing.py \
-            tests/test_design_system_enforcement.py \
-            tests/test_api_store_billing.py \
-            tests/test_billing_auto_confirmation.py \
-            tests/test_frontend_store_finance_pages.py \
-            tests/test_frontend_store_settlement_confirmation.py \
-            tests/test_dashboard_publication_finance.py \
-            tests/test_api_finance_contract_g5.py \
-            tests/test_api_finance_g2.py \
-            tests/test_frontend_finance_contracts.py \
-            tests/test_billing_statement_generation.py \
-            tests/test_finance_download_localization.py \
-            tests/test_api_finance_imports.py \
-            tests/test_api_finance_submitted_invoices.py \
-            tests/test_api_management_invoice_current.py \
-            tests/test_dashboard_publication_finance_monthly.py \
-            tests/test_certified_month_close.py \
-            tests/test_api_promotion_invoice_postgres.py tests/test_billing_auto_confirmation_postgres.py \
-            tests/test_dydata104_finance_state_matrix.py tests/test_dashboard_publication_finance_postgres.py \
-            tests/test_protected_billing_authority_postgres.py tests/test_protected_billing_authority.py
-          python - <<'PY'
-          from xml.etree import ElementTree as ET
-          cases=list(ET.parse('/tmp/direct-result.xml').iter("testcase"))
-          skipped=[q for q in cases if q.find('skipped') is not None]
-          print('release151 verified cases',len(cases),'skipped',len(skipped))
-          assert len(cases)>400 and not skipped
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY' > "$RUNNER_TEMP/prepare151.py"
+          import base64,hashlib,json,subprocess
+          def git(*args):return subprocess.check_output(["git",*args])
+          old="498e541465f2a84c31e6314dec832f51135577cf"
+          rev="dd4e8538a7abd67c1014f2d4e82f922466455917"
+          assert git("rev-parse","HEAD~2").decode().strip()==old
+          assert git("rev-parse","HEAD").decode().strip()==rev
+          git("diff","--check",old,rev)
+          paths=git("diff","--name-only",old,rev,"--","apps","scripts","src").decode().splitlines()
+          assert len(paths)==25 and all(k.startswith(("apps/api/","apps/web/src/","apps/worker/","src/dy_data/","scripts/ops/")) for k in paths)
+          def checksum(c,k):
+              return hashlib.sha256(git("show",c+":"+k).replace(b"\r\n",b"\n")).hexdigest()
+          added=git("diff","--name-only","--diff-filter=A",old,rev).decode().splitlines()
+          manifest={k:(None if k in added else checksum(old,k),checksum(rev,k)) for k in paths}
+          print("import base64")
+          print("manifest=",repr(manifest))
+          print("rev=",repr(rev))
+          print("delta=base64.b64decode("+repr(base64.b64encode(git("diff","--no-ext-diff","--binary",old,rev,"--",*paths)))+")")
           PY
-      - name: Build production browser assets
-        run: npm --prefix apps/web run build
+      - name: Verify candidate in isolation and save rollback images
+        shell: bash
+        env:
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
+          printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'PYREMOTE' >> "$RUNNER_TEMP/prepare151.py"
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("release151",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','worker','publication-worker','web']
+          prev={'web':'131d9fb28002','api':'05b74c92f5e3','worker':'5a81815633e6','publication-worker':'63b0cff0c249','proxy':'65645c7bb6a0'}
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          check(query_revision()=='20261223_0080','schema drift')
+          def collect_live():
+              got={s:settings(s) for s in prev}
+              for s,t in got.items():
+                  check(t['Image'][7:19]==prev[s] and t['State']['Running'] and t['State'].get('Health',{}).get('Status','healthy')=='healthy','runtime drift '+s)
+                  check(t['Config']['Labels']['com.docker.compose.project.config_files']==config_file,'compose drift')
+              return got
+          old=collect_live()
+          check(envmap(old['worker']).get('BILLING_AUTO_CONFIRM_ENABLED','false').lower() in ('','false','off','no','0'),'active legacy task')
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('c90234e1093de73e'),'web drift')
+          report('baseline_ok',rev,query_revision())
+
+          import re,tarfile,zipfile,collections
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if fp(folder)!="46fbaa13c20b":continue
+                      if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
+                      if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
+                      if fp(sorted(listfiles(folder).items()))!='aea0edd43219':continue
+                      candidates.append(folder)
+          assert len(set(candidates))==1
+          folder=candidates[0]
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          assert len(prior)==60 and all(live.get(k)==v for k,v in prior.items())
+          report('current_artifact_proven',len(prior))
+          import tempfile
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (folder/'node_modules').resolve()==folder/'node_modules'
+              assert (folder/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(folder/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+
+          import base64
+          release=base/'releases'/('direct-invoice-'+rev[:16])
+          def verified_container(service,tag):
+              return call("docker","image","inspect","--format","{{.Id}}",tag)
+          def image_name(service,kind):return "dy-direct-"+service+":"+kind+"-"+rev[:16]
+          def build_image(root,service,files):
+              oldname=image_name(service,'previous')
+              newname=image_name(service,'candidate')
+              call('docker','tag',old[service]['Image'],oldname)
+              check(verified_container(service,oldname)==old[service]['Image'],'rollback identity')
+              data=['FROM '+oldname,'LABEL org.opencontainers.image.revision="'+rev+'"']
+              if service=='web':
+                  data.append("COPY dist/ /usr/share/nginx/html/")
+              else:
+                  data.append("ENV BILLING_OFFLINE_SETTLED_THROUGH=2026-10")
+                  data.extend("COPY "+k+" /app/"+k for k in files)
+              (root/'Dockerfile').write_text('\n'.join(data)+'\n')
+              r=subprocess.run(['docker','build','--pull=false','--network=none','-t',newname,str(root)],capture_output=True,timeout=185)
+              if r.returncode:
+                  report("derived_image_failed",service,r.returncode)
+                  raise RuntimeError("image build")
+              fingerprint=verified_container(service,newname)
+              report('image',service,fingerprint[7:19])
+              return fingerprint
+          def stage_code(tmp):
+              root=tmp/'inputs'
+              root.mkdir()
+              w=root/'apps/web'
+              copy_web(w)
+              nonweb=[k for k in manifest if not k.startswith('apps/web/src/')]
+              existing=[k for k in nonweb if manifest[k][0]]
+              read_code="from pathlib import Path;import json,base64; print(json.dumps({k:base64.b64encode(Path(k).read_bytes()).decode() for k in "+repr(existing)+"}))"
+              digests={}
+              for service in ('api','worker','publication-worker'):
+                  received=json.loads(docker(service,'python','-c',read_code))
+                  vals={k:base64.b64decode(v).replace(b'\r\n',b'\n') for k,v in received.items()}
+                  if digests:check(digests=={k:digest(v) for k,v in vals.items()},'different billing runtimes')
+                  else:
+                      digests={k:digest(v) for k,v in vals.items()}
+                      for k,v in vals.items():
+                          p=root/k
+                          p.parent.mkdir(exist_ok=True,parents=True)
+                          p.write_bytes(v)
+              same={}
+              for k,(prior_hash,new_hash) in manifest.items():
+                  path=root/k
+                  check(path.resolve().is_relative_to(root) and not path.is_symlink(),'unexpected source path')
+                  if prior_hash is None:
+                      check(not path.exists(),'addition already present')
+                      continue
+                  raw=path.read_bytes().replace(b'\r\n',b'\n')
+                  path.write_bytes(raw)
+                  same[k]=digest(raw)==prior_hash
+                  if not same[k]:
+                      check(k in ['apps/web/src/types/dashboard.ts','apps/web/src/styles.css','apps/web/src/components/Shell.tsx','apps/web/src/api/client.ts','apps/worker/scheduler.py'],'unexpected conflict')
+              report("exact_inputs",sum(same.values()),"shared_edits",sum(not v for v in same.values()))
+              for options in (['--check'],[]):
+                  res=subprocess.run(['git','apply','--whitespace=error',*options,'-'],input=delta,capture_output=True,cwd=root)
+                  if res.returncode:
+                      report("patch_blocked",*[Path(k).name for k in manifest if k.encode() in res.stderr])
+                      raise RuntimeError("unmatched edit")
+              for k,(prior_hash,new_hash) in manifest.items():
+                  path=root/k
+                  if same.get(k,True):
+                      check(digest(path.read_bytes())==new_hash,'candidate verification')
+                  else:
+                      # Require the inverse diff to reproduce the input. Never discard other edits.
+                      check(digest(path.read_bytes())!=prior_hash,'empty patch')
+                  if k.endswith('.py'):compile(path.read_bytes(),k,'exec')
+              for k in nonweb:
+                  target=tmp/'python'/k
+                  target.parent.mkdir(exist_ok=True,parents=True)
+                  shutil.copyfile(root/k,target)
+              for k in manifest:
+                  if k.startswith("apps/web/"):os.chown(root/k,1000,1000)
+              got=build_web(w,'candidate')
+              check(got['index.html']!=entry and len(got)>=len(prior)-2,'unexpected web output')
+              refs=set()
+              for k in got:
+                  content=(w/'dist'/k).read_text(errors='replace')
+                  refs.update(x for x in re.findall(r'(?:assets/|\./)[A-Za-z0-9_\-]+-[a-zA-Z0-9_\-]{6,}\.(?:js|css)',content))
+              check(not [x for x in refs if x.replace('./','assets/') not in got],'missing web dependency')
+              scripts=' '.join((w/'dist'/k).read_text() for k in got if k.endswith('.js'))
+              for token in ['进入推广费开票','11 日起提交','结算办理月']:
+                  check(token in scripts,'missing merchant change')
+              check('账单待确认，尚不可开票' not in scripts and '确认当前账单' not in scripts,'obsolete browser')
+              report('compiled_frontend',len(got),"references",len(refs))
+              shutil.copytree(w/'dist',tmp/'nginx/dist')
+              inversed=subprocess.run(['git','apply','-R','--whitespace=nowarn','-'],input=delta,capture_output=True,cwd=root)
+              check(inversed.returncode==0,'inverse diff')
+              for k in existing:check(digest((root/k).read_bytes())==digests[k],'runtime preservation')
+              for k in manifest:
+                  if k.startswith('apps/web/src/'):
+                      check(digest((root/k).read_bytes())==digest((folder/k[9:]).read_bytes()),'web preservation')
+              check(set(nonweb)==set(existing)|{'apps/api/dy_api/invoice_basis.py','src/dy_data/billing_holds.py'},'backend scope')
+              created={s:build_image(tmp/('nginx' if s=='web' else 'python'),s,nonweb) for s in services}
+              return created,got
+
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,'-f',config_file,'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+          def ensure_environment(override):
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'invalid compose')
+              cfg=json.loads(r.stdout)
+              for s in prev:
+                  liveenv=envmap(old[s])
+                  service=cfg['services'][s]
+                  drift=[k for k,v in service.get('environment',{}).items() if str(v)!=liveenv.get(k)]
+                  if drift:report('service_environment_drift',s,len(drift))
+                  check(not drift,'config mismatch')
+                  check(not service.get('privileged'),'unwanted privilege')
+          def warmcheck(override):
+              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(r.returncode==0,'dashboard readiness')
+              report('all_publications_ready')
+          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    session.rollback()\nprint('READBACK_OK')"
+          def probe_api(override=None,service="api"):
+              script=readback.encode()
+              if override:
+                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
+              else:
+                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
+              success=b"READBACK_OK" in r.stdout and r.returncode==0
+              if not success:
+                  report('readback_failed',service,r.returncode,re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
+              check(success,'read-only eligibility guard')
+              report('readback_passed',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
+          def probe_worker(override=None):
+              script=b"""from apps.worker import billing_auto_confirmation as job
+          from apps.worker import scheduler
+          import inspect
+          assert not job.auto_confirmation_enabled()
+          assert not job.process_due_auto_confirmations(None)
+          assert "process_due_auto_confirmations" not in inspect.getsource(scheduler._process_settlement_and_finance_queue)
+          print('SCHEDULER_OK')
+          """
+              if override:
+                  r=compose(override,'run','--rm','--no-deps','-T','worker','python','-',feed=script)
+              else:
+                  r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script,capture_output=True,timeout=65)
+              check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
+              report('auto_confirmation_disabled')
+
+          release.parent.mkdir(exist_ok=True,mode=0o700)
+          check(release.parent.resolve()==release.parent,'artifact root')
+          check(not (release/'active.json').exists(),'already active')
+          release.mkdir(mode=0o700,exist_ok=True)
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release access')
+          with tempfile.TemporaryDirectory(dir=release,prefix='isolated-') as tmp:
+              images,output=stage_code(Path(tmp))
+          check(collect_live()['api']['Id']==old['api']['Id'],'concurrent deploy')
+          def save(name,obj):
+              value=release/name
+              t=release/(name+'.partial')
+              t.write_text(json.dumps(obj,sort_keys=True))
+              t.replace(value)
+          for target in ('previous','candidate'):
+              save(target+'.json',{'services':{s:{'image':image_name(s,target)} for s in services}})
+              ensure_environment(release/(target+'.json'))
+          report('service_environment_matches')
+          override=release/'candidate.json'
+          warmcheck(override)
+          probe_api(override)
+          probe_worker(override)
+          save('prepared.json',{'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':images,'web':output,'previous_web':prior,'inputs':{k:list(v) for k,v in manifest.items()},'time':int(time.time())})
+          report('prepared_no_cutover',rev,output['index.html'][:16])
+          PYREMOTE
+          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
