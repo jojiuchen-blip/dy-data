@@ -97,24 +97,51 @@ jobs:
               report("marker",s,fp(sorted(d.items())))
           entry=docker("web","sha256sum","/usr/share/nginx/html/index.html").split()[0]
           report("entry",entry[:16])
-          roots=[repo]
-          for top in [Path("/opt"),Path("/srv"),Path("/tmp"),Path("/var/tmp")]:
-              if top.is_dir():
-                  roots.extend(p for p in top.iterdir() if p.is_dir() and not p.is_symlink() and p!=base and any(x in p.name.lower() for x in ("dy-data","dy-dashboard","dydata","dy-release","douyin","laike-close","dy-clue","clue-daily")))
-          roots.append(base)
-          found=set()
+          import re,tarfile,zipfile,collections
+          def describe(p):
+              return fp(p)
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def describe_source(root):
+              have={k:digest((root/k).read_bytes()) for k in webkeys if (root/k).is_file() and not (root/k).is_symlink()}
+              report("source",fp(root),len(listfiles(root/"apps/web")),"compare",len(have),"changed",*[Path(k).name for k in webkeys if have.get(k)!=expected[k]])
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          archives=set()
+          seen=set()
+          def archive(p):
+              if p.is_file() and not p.is_symlink() and p.stat().st_size<400*1024**2 and p.name.endswith((".tar.gz",".tgz",".tar",".zip")) and p.stat().st_mtime>time.time()-10*86400 and not re.search("backup|profile|data[-_]dump|credential|export|logs|database",p.name,re.I):archives.add(p)
           for d in roots:
+              if d.is_file():archive(d);continue
               for rt,dirs,ls in os.walk(d,followlinks=False):
                   p=Path(rt)
-                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","db","browser-profile","browser-data","browser-exports","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist") and not k.startswith(".") and not (p/k).is_symlink() and len(p.relative_to(d).parts)<6]
-                  if p.name!="web" or p.parent.name!="apps" or (p/"dist/index.html").is_symlink() or not (p/"dist/index.html").is_file():continue
-                  r=p.parent.parent
-                  if r in found or hashlib.sha256((p/"dist/index.html").read_bytes()).hexdigest()!=entry:continue
-                  found.add(r)
-                  have={k:digest((r/k).read_bytes()) for k in webkeys if (r/k).is_file() and not (r/k).is_symlink()}
-                  report("web_root",fp(r),len(have),"compared",len(webkeys),"changed",*[Path(k).name for k in webkeys if have.get(k)!=expected[k]])
-                  report("sources",len([x for x in (p/"src").rglob("*") if x.is_file()]),"node_modules",(p/"node_modules/.bin/vite").is_file())
-          report("web_matches",len(found))
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file() and p not in seen:
+                      seen.add(p);r=p.parent.parent.parent;describe_source(r)
+                      q=p.parent/"dist"
+                      if (q/"index.html").is_file():
+                          report("build",fp(r),int((q/"index.html").stat().st_mtime),"matches_entry",hashlib.sha256((q/"index.html").read_bytes()).hexdigest()==entry,"deps",sum((q/x).is_file() for x in paths),"matches",sum((q/k).is_file() for k in live),"node_modules",(p.parent/"node_modules/.bin/vite").is_file())
+                  if p==d or re.search(r"build|deploy|artifact|release|source|package|stage|upload",str(p.relative_to(d)),re.I):
+                      for name in ls:archive(p/name)
+          report("counts",len(roots),len(seen),len(archives))
+          for p in sorted(archives,key=lambda p:p.stat().st_mtime,reverse=True)[:18]:
+              try:
+                  with (zipfile.ZipFile(p) if p.suffix=='.zip' else tarfile.open(p,"r:*")) as t:
+                      names=t.namelist() if p.suffix=='.zip' else t.getnames()
+                      n=sum("src/App.tsx" in k for k in names)
+                      src=sum(k.endswith((".tsx",".ts")) and "node_modules" not in k for k in names)
+                      dest=sum(any(k.endswith(f) for f in paths) for k in names)
+                      if n or dest or src>10:report("package",fp(p),int(p.stat().st_mtime),"apps",n,"sources",src,"entry_deps",dest)
+              except Exception:report('could_not_match',fp(p))
           report("end")
           PY
           REMOTE
