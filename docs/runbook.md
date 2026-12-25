@@ -268,7 +268,7 @@ ExecStart=/usr/bin/python3 scripts/ops/health_watch.py --check-login --notify --
 
 主机独立发布目录内必须配对保留 `scripts/ops/health_watch.py` 与 `apps/worker/browser_exports/login_probe.py`。主机将探针源码通过标准输入送入业务 Worker，Worker 保留浏览器连接配置、共享活动标记和导出选页保护。不要只拷贝主机脚本或在旧 Worker 上跳过配套校验。管理页最长观察 20 秒。若首次返回未知且耗时在 10 至 16 秒之间，剩余预算允许再检查一次。用尽完整观察窗口、导出占用、容器故障时不会本轮重复导航。
 
-下次整包发布先确认新 Worker 保留后台页兼容及选页保护。若切回仓库路径，先核对脚本和镜像版本，再更新工作目录覆盖项。仅停发消息时撤下通知覆盖项并执行 `systemctl daemon-reload`，保留计时器、私有配置和去重状态。若要回退到缺少选页保护的 Worker，先停用定时器并等正在运行的检查退出，详见[发布记录](verification/20261214-dydata-136.md)。
+下次整包发布先确认新 Worker 保留后台页兼容及选页保护。若切回仓库路径，先核对脚本和镜像版本，再更新工作目录覆盖项。仅停发消息时撤下通知覆盖项并执行 `systemctl daemon-reload`，保留计时器、私有配置和去重状态。若要回退到缺少选页保护的 Worker，先停用定时器并等正在运行的检查退出，详见[来客登录发布边界](devlog/20261225_laike_desktop_restore.md)。
 
 启用登录检查且在监控服务设置 `DY_DESKTOP_ACCESS=1` 后，每轮同时检查 API 私有通道和线上入口。主机目录需同版保留 `scripts/ops/verify_laike_access.py`。可用 `DY_DESKTOP_HEALTH_URL` 覆盖默认回环地址。告警中 `desktop` 表示登录入口异常，`laike_probe` 表示当前无法判断登录态，只有 `laike_login=true` 表示确认需要登录。若入口也异常，通知引导至应急入口。发版验收使用不带 `--notify` 的命令，保留正常定时器的去重状态。
 
