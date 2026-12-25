@@ -15,6 +15,13 @@ jobs:
       - name: Validate historical registration in isolation
         shell: bash
         env:
+          PART0: ${{ secrets.TMP_HIST141_120FDC_0 }}
+          PART1: ${{ secrets.TMP_HIST141_120FDC_1 }}
+          PART2: ${{ secrets.TMP_HIST141_120FDC_2 }}
+          PART3: ${{ secrets.TMP_HIST141_120FDC_3 }}
+          PART4: ${{ secrets.TMP_HIST141_120FDC_4 }}
+          PART5: ${{ secrets.TMP_HIST141_120FDC_5 }}
+          PART6: ${{ secrets.TMP_HIST141_120FDC_6 }}
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
           TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
           TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
@@ -61,23 +68,66 @@ jobs:
           def sql(q):
               return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
 
-          report('revision',query_revision())
-          for s in services+['proxy']:
-              t=settings(s)
-              report(s,t["Image"][7:19],t['State'].get("Health",{}).get("Status"),[Path(i).name for i in t['Config']['Labels']['com.docker.compose.project.config_files'].split(',')],t['Config']['WorkingDir'], t['Config']['User'])
-          report('entry',docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
-          report('monthly',sql("select statement_month,count(distinct store_id),count(*) filter(where statement_status>=2),count(confirmed_at),count(sap_code_snapshot) from settlement_statement where is_current group by statement_month order by 1").splitlines())
-          report('registry',sql("select count(*),count(distinct store_id) from dim_stores"),sql("select count(*) from dim_store_poi_mappings"),sql("select count(*) from store_finance_profile"))
-          report('registry_fields',sql("select column_name from information_schema.columns where table_name='store_finance_profile' and column_name in ('is_current','sap_code','store_id','is_active','profile_status')").splitlines())
-          report('fingerprint',sql("select md5(string_agg(store_id,',' order by store_id collate \"C\")) from dim_stores"))
           work=base/'releases/financial-history-141'
-          work.mkdir(mode=0o700,exist_ok=True)
-          check(work.resolve()==work and work.stat().st_uid==0 and work.stat().st_mode & 0o077==0,"staging access")
-          key=work/'recipient.key'
-          cert=work/'recipient.pem'
-          if not key.exists():
-              call('openssl','req','-new','-newkey','rsa:3072','-days','2','-nodes','-x509','-subj','/CN=store-history-import','-keyout',str(key),'-out',str(cert))
-          for line in cert.read_text().splitlines():report('recipient',line)
+          check(work.resolve()==work and work.stat().st_uid==0 and work.stat().st_mode & 0o077==0,"private staging")
+          archive=work/'financial-source.json.gz'
+          import collections,gzip
+
+          import base64
+          def receive(payload):
+              raw=base64.b64decode(payload,validate=True)
+              check(hashlib.sha256(raw).hexdigest()=="120fdce00880bc18f089a051e1ebcb00267d977cafab9076c79cec7ea64beac7","integrity")
+              res=subprocess.run(['openssl','cms','-decrypt','-binary','-inform','DER','-inkey',str(work/'recipient.key'),'-recip',str(work/'recipient.pem')],input=raw,capture_output=True)
+              check(res.returncode==0 and hashlib.sha256(res.stdout).hexdigest()=='4d200d9781ab1e101d3294219626fb427ce8960b5310c1013417df9213e65264','input validation')
+              check(not archive.exists() or archive.read_bytes()==res.stdout,'immutable')
+              if not archive.exists():
+                  with archive.open('xb') as f:f.write(res.stdout)
+              report('received_checked')
           PYREMOTE
+          python3 - <<'WRAP'
+          import os,pathlib
+          parts=''.join(os.environ['PART'+str(i)] for i in range(7))
+          assert len(parts)==243788
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"prepare151.py"
+          with p.open("a",encoding="utf-8") as file:
+              file.write("receive("+repr(parts)+")\n")
+          WRAP
+          unset PART{0..6}
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
+          cat <<'VALIDATE' >> "$RUNNER_TEMP/prepare151.py"
+          check(hashlib.sha256(archive.read_bytes()).hexdigest()=='4d200d9781ab1e101d3294219626fb427ce8960b5310c1013417df9213e65264','private source')
+          data=json.loads(gzip.decompress(archive.read_bytes()))
+          def query_rows(q):
+              return json.loads(sql("select json_agg(t) from ("+q+") t"))
+          master={s["store_id"]:s for s in query_rows("select store_id,store_name,certified_subject_name,service_store_code,is_active from dim_stores")}
+          by_poi={s["poi_id"]:s["store_id"] for s in query_rows("select store_id,poi_id from dim_store_poi_mappings")}
+          by_name=collections.defaultdict(set)
+          for sid,s in master.items():
+              for n in ('certified_subject_name','store_name'):
+                  if s[n]:by_name[s[n]].add(sid)
+          def match(n,v):
+              poi=v['poi']
+              target=by_poi.get(poi)
+              if target:return target,'poi'
+              if poi in master:return poi,'direct'
+              if len(by_name[n])==1:return next(iter(by_name[n])),'subject'
+              return None,'unresolved'
+          def inspect_source():
+              for m,r in data.items():
+                  buckets=collections.Counter()
+                  unmatched=[]
+                  used=set()
+                  for n,v in r['rows'].items():
+                      sid,method=match(n,v)
+                      buckets[method]+=1
+                      if sid is None:
+                          unmatched.append(v['source'][0][0])
+                      else:
+                          if sid in used:buckets['duplicate']+=1
+                          used.add(sid)
+                          if not master[sid]['is_active']:buckets['inactive']+=1
+                          if by_name[n] and sid not in by_name[n]:buckets['different_subject']+=1
+                  report('coverage',m,dict(buckets),'unlinked',len(unmatched),'max_source_rows',len(r['rows']))
+          inspect_source()
+          VALIDATE
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
