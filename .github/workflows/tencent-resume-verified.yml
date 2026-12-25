@@ -1,184 +1,87 @@
 name: Resume verified Tencent deployment
-
 "on":
   workflow_dispatch:
-
 permissions:
   contents: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: settlement-verification-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  release-readiness:
+  verify-direct-invoices:
     if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
-    env:
-      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    timeout-minutes: 32
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: dydata_release
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dydata_release"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - name: DYDATA-151 Verify matched production inputs before settlement rollout
-        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          ref: 07a8c08dfe443bb9dff599bdfe278d0162adc2f8
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Verify immutable application scope and install dependencies
         run: |
-          set -euo pipefail
-          umask 077
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          cat <<'REMOTE' | ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=12 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n bash -se'
-          set -euo pipefail
-          umask 077
-          python3 - <<'PY'
-          import hashlib,json,os,shutil,subprocess,time
-          from pathlib import Path
-          def report(*args):print("release151",*args,flush=True)
-          def call(*a,limit=60):
-              return subprocess.check_output(a,text=True,stderr=subprocess.DEVNULL,timeout=limit).strip()
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          base=Path("/opt/dy-dashboard")
-          repo=base/"repo"
-          free=shutil.disk_usage(base)
-          report("space",int(free.free/2**30),int(free.free*100/free.total))
-          report("tools",*[n for n in ("git","node","npm","patch","flock") if shutil.which(n)])
-          for s in ("web","api","worker","publication-worker","proxy"):
-              item=json.loads(call("docker","inspect","--format","{{json .}}","dy-dashboard-"+s+"-1"))
-              cfg=item["Config"]
-              labels=cfg.get("Labels") or {}
-              report("container",s,item["State"]["Status"],item["Image"][7:19],fp(labels.get("com.docker.compose.project.config_files","")),fp(labels.get("com.docker.compose.project.working_dir","")),sum(1 for entry in item["Mounts"] if entry['Destination'].startswith(("/app/","/usr/share/nginx/html"))))
-              if s=="worker":report("auto",any(v.lower() in ["billing_auto_confirm_enabled=true","billing_auto_confirm_enabled=1","billing_auto_confirm_enabled=on","billing_auto_confirm_enabled=yes"] for v in cfg["Env"]))
-          report("default_compose",fp(repo/"deploy/compose.yaml"),fp(repo/"deploy"))
-          report("node_image",bool(call("docker","image","ls","-q","node:22-alpine")))
-          report("db",docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"'))
-          expected={
-              "apps/api/dy_api/dashboard_publications/finance.py": "6ed23fd809aab5e6e926008c64385be1c632d9b62d2c0f463e98071b72a07242",
-              "apps/api/dy_api/dashboard_publications/finance_live.py": "91058c4bb42a98820971d455625e4d57f29b12593d813f93976bab189fd92512",
-              "apps/api/dy_api/dashboard_publications/statement_visibility.py": "85b4ea223b49d6e0ffdf8f546a894f7307be13c4ce4295420ddfe450cf5b65cb",
-              "apps/api/dy_api/download_localization.py": "a13ba20636190e0054c79d766519a5cc39eb0fc2c721c1bb5690d1ca6a609ea5",
-              "apps/api/dy_api/models.py": "be98b8a115d78a765a0b5c1340fb016ac97643c574b794757735aee94b9f35ea",
-              "apps/api/dy_api/routes/dashboard.py": "c43cbfdf08e675b912350e72ddaf19368a8d4ffdaed292a1d63a22e5186ffc67",
-              "apps/api/dy_api/routes/finance_submitted_invoices.py": "903ab2848c90864f3dbe098026d26af475965021e944c706589b0c6ab6bfa4ab",
-              "apps/web/src/App.tsx": "558ae82f431e14be251d99a768602b42e0030e544e49f6cfd55c0f57f6596cdb",
-              "apps/web/src/api/client.ts": "c32f42dac60116b91328026f8140230e38384626667bae350841d97d89e4b8ad",
-              "apps/web/src/components/Shell.tsx": "6e2ffa8b53de10fee5ead22c4fe832fc79707cf12e82c8f1fa4b109dfe752d90",
-              "apps/web/src/components/StoreFinanceTimeline.tsx": "359599892e0051f0cb60d10f326086f41edaabbb124fbe40be0b579381bf405c",
-              "apps/web/src/pages/FinanceFeePage.tsx": "4652e031fdf3f9cbed9c315af8a76784104ed862b9410b181bb7d20dea5d2a9c",
-              "apps/web/src/pages/FinanceImportsPage.tsx": "29307a440efd3be092aae1a5a8b672b181c09b7dfea756deb1bf8a28890bea05",
-              "apps/web/src/pages/FinanceSubmittedPromotionInvoices.tsx": "36fec1e6a5998fbad7b25e153f6aca7e56506d4f7a597fe9eb3b29190fbd8b26",
-              "apps/web/src/pages/StoreInvoicePage.tsx": "475ca9600b950c7edd336c6a4c35698ca3d39a9b89eb45f634351581d2aa0407",
-              "apps/web/src/pages/StoreInvoiceStatusPage.tsx": "cbd6ffaddbfe8c54b4c54a523bd267e1d7965e432749ffa2eaaa3fced37b06ac",
-              "apps/web/src/pages/StoreSettlementPage.tsx": "780e9c8eea9dff056ad8efdf5c13bf5264081362c13941b06164a19a9de22406",
-              "apps/web/src/styles.css": "096c38da2adf4697c19c7a05bb8818a6fc68644fa524d2b0866ca4fcadf74b8e",
-              "apps/web/src/types/dashboard.ts": "f08b2ab776852f894e8d8d22dc2eae04f26b68ee394d49bb2ca85a37778144a6",
-              "apps/web/src/uat/UatPreviewApp.tsx": "37fb5b84eea45d6ac3719a18df05f380c9d6c7ed9166988ce4852e61018bf2f6",
-              "apps/web/src/uat/uat-preview.css": "68fc88f4f94c39c60f2c0d551756f2eda75f8e26d032823bbcccb0b86d3d20b0",
-              "apps/web/src/utils/statementMonth.ts": "b42f6a702aff1c66e8c0fdbec0128fcd827f8d7e33adb23949c442deeefd68b8",
-              "apps/web/src/utils/userFacingLabels.ts": "c6b7caa2d519843659bde4b5822aa88575700a7d8d758ec132b2e0a393876223",
-              "apps/web/tests/dashboardPublications.browser.test.mjs": "c04e40f12fa61a7cec9051fbe82ebfbc6cf50ebea1cb06deae32177006371734",
-              "apps/worker/billing_auto_confirmation.py": "44b5b6329d6b0f31aa0da905ad41db42be7ce24dfb0cdc965c17f3bd9dd504fe",
-              "apps/worker/scheduler.py": "ab81e899b30d3565ab99c5eb62821368ad492171aa45ad931683beec5e2b0b4d",
-              "scripts/ops/confirm_overdue_statements.py": "7895b6af35bb12076a3513224c826fe974ce42a4b3ad32b5e514fc13e10bf65d",
-              "src/dy_data/billing_dates.py": "c4a6f8ebad38332742e2066943a35b26a1f48e39ad871d74359209cca40882b4",
-              "apps/web/package-lock.json": "9bd7182c143095715234b28e3b1e59121d3a4e593a06a24be49d65ec3dc05261",
-              "apps/web/package.json": "def271f027d8efcda90228a6b67291dc2245b2db9fb30f29bdee871c5f2c25fb",
-              "apps/web/tsconfig.json": "e607cd88d3605d3a8e87a8490f0c418f626eb1fe0a43926e6cc3cbee741311d9"
-          }
-          files=[k for k in expected if k.endswith('.py')]
-          webkeys=[k for k in expected if k.startswith("apps/web/")]
-          for s in ("api","worker","publication-worker"):
-              script="import hashlib,json,pathlib; p=pathlib.Path('/app'); print(json.dumps({k:hashlib.sha256((p/k).read_bytes().replace(b'\\r\\n',b'\\n')).hexdigest() for k in "+repr(files)+" if (p/k).is_file()}))"
-              d=json.loads(docker(s,"python","-c",script))
-              report("baseline",s,"matches",sum(v==expected[k] for k,v in d.items()),"compared",len(d),"changed",*[Path(k).name for k,v in d.items() if v!=expected[k]])
-              report("marker",s,fp(sorted(d.items())))
-          entry=docker("web","sha256sum","/usr/share/nginx/html/index.html").split()[0]
-          report("entry",entry[:16])
-          import re,tarfile,zipfile,collections
-          def describe(p):
-              return fp(p)
-          def listfiles(root):
-              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
-          def describe_source(root):
-              have={k:digest((root/k).read_bytes()) for k in webkeys if (root/k).is_file() and not (root/k).is_symlink()}
-              report("source",fp(root),len(listfiles(root/"apps/web")),"compare",len(have),"changed",*[Path(k).name for k in webkeys if have.get(k)!=expected[k]])
-          def matchfile(name):
-              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
-          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
-          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
-          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
-          report("active_assets",len(live),"entry_deps",len(paths))
-          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
-          roots=[base]
-          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
-              if d.is_dir():
-                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
-          candidates=[]
-          seen=set()
-          for d in roots:
-              if d.is_file():continue
-              for rt,dirs,ls in os.walk(d,followlinks=False):
-                  p=Path(rt)
-                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
-                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
-                      folder=p.parent
-                      if fp(folder)!="46fbaa13c20b":continue
-                      if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
-                      if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
-                      if fp(sorted(listfiles(folder).items()))!='aea0edd43219':continue
-                      candidates.append(folder)
-          assert len(set(candidates))==1
-          folder=candidates[0]
-          def artifact(path):
-              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
-          prior=artifact(folder/'dist')
-          assert len(prior)==60 and all(live.get(k)==v for k,v in prior.items())
-          report('current_artifact_proven',len(prior))
-          import tempfile
-          def copy_web(stage):
-              stage.mkdir(mode=0o755,parents=True)
-              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
-              for k in names:
-                  orig=folder/k
-                  if orig.is_symlink():raise RuntimeError("linked source")
-                  if orig.is_file():shutil.copyfile(orig,stage/k)
-                  elif orig.is_dir():
-                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
-                      shutil.copytree(orig,stage/k)
-              assert (folder/'node_modules').resolve()==folder/'node_modules'
-              assert (folder/'node_modules/.bin/tsc').is_file()
-              shutil.copytree(folder/'node_modules',stage/'node_modules',symlinks=True)
-              for path in stage.rglob('*'):
-                  if path.is_symlink():
-                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
-                  else:os.chown(path,1000,1000)
-              os.chown(stage,1000,1000)
-          def build_web(stage,tag):
-              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
-              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
-              if res.returncode:
-                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
-                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
-                  raise RuntimeError("isolated build failed")
-              return artifact(stage/'dist')
-          def describe_compose():
-              cfg=json.loads(call("docker","compose","--env-file",str(base/"env/production.env"),"-f",str(repo/"deploy/compose.yaml"),"config","--format","json"))
-              for s in ("api","worker","publication-worker","web","proxy"):
-                  actual=json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-                  intended=cfg["services"][s]
-                  env=dict(k.partition("=")[::2] for k in actual["Config"]["Env"])
-                  drift=[k for k,v in intended.get("environment",{}).items() if env.get(k)!=str(v)]
-                  report("compose",s,"image_match",actual["Config"]["Image"]==intended["image"],"changed",len(drift),"keys",*[n for n in drift if re.fullmatch("[A-Z_0-9]{2,55}",n)])
-          describe_compose()
-          report("ram_gb",int(next(k for k in Path('/proc/meminfo').read_text().splitlines() if k.startswith("MemAvailable")).split()[1])//(1024*1024))
-          with tempfile.TemporaryDirectory(prefix="verify-direct-",dir=base) as out:
-              stage=Path(out)/'web'
-              copy_web(stage)
-              proof=build_web(stage,"reproduce")
-              report("identical",proof==prior,len(proof),sum(prior.get(k)==v for k,v in proof.items()))
-              report("end")
+          set -eu
+          test "$(git rev-parse HEAD^)" = "498e541465f2a84c31e6314dec832f51135577cf"
+          git diff --check HEAD^ HEAD
+          git diff --quiet HEAD^ HEAD -- alembic deploy .github
+          pip install -q -r requirements.txt
+          npm --prefix apps/web ci --no-audit --no-fund
+          docker exec "${{ job.services.postgres.id }}" createdb -U postgres dydata_delivery_test
+      - name: Verify direct registration, cross-period handling, retired jobs, concurrency and reporting
+        env:
+          PYTHONPATH: .:apps/api:apps/cli/src
+          DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
+          DYDATA_FINANCE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+          DYDATA_PUBLICATION_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+          DYDATA_PROTECTED_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+        run: |
+          set -eu
+          python -m pytest -q -rs --tb=short --junitxml=/tmp/direct-result.xml \
+            tests/test_direct_promotion_invoicing.py \
+            tests/test_design_system_enforcement.py \
+            tests/test_api_store_billing.py \
+            tests/test_billing_auto_confirmation.py \
+            tests/test_frontend_store_finance_pages.py \
+            tests/test_frontend_store_settlement_confirmation.py \
+            tests/test_dashboard_publication_finance.py \
+            tests/test_api_finance_contract_g5.py \
+            tests/test_api_finance_g2.py \
+            tests/test_frontend_finance_contracts.py \
+            tests/test_billing_statement_generation.py \
+            tests/test_finance_download_localization.py \
+            tests/test_api_finance_imports.py \
+            tests/test_api_finance_submitted_invoices.py \
+            tests/test_api_management_invoice_current.py \
+            tests/test_dashboard_publication_finance_monthly.py \
+            tests/test_certified_month_close.py \
+            tests/test_api_promotion_invoice_postgres.py tests/test_billing_auto_confirmation_postgres.py \
+            tests/test_dydata104_finance_state_matrix.py tests/test_dashboard_publication_finance_postgres.py \
+            tests/test_protected_billing_authority_postgres.py tests/test_protected_billing_authority.py
+          python - <<'PY'
+          from xml.etree import ElementTree as ET
+          cases=list(ET.parse('/tmp/direct-result.xml').iter("testcase"))
+          skipped=[q for q in cases if q.find('skipped') is not None]
+          print('release151 verified cases',len(cases),'skipped',len(skipped))
+          assert len(cases)>400 and not skipped
           PY
-          REMOTE
+      - name: Build production browser assets
+        run: npm --prefix apps/web run build
