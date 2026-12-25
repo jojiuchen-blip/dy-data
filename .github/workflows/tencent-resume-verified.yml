@@ -181,6 +181,7 @@ jobs:
               check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
               report('auto_confirmation_disabled')
 
+          release=base/'releases'/('store-history-'+rev[:16])
           register_path=release/'registered.json'
           def create_registration():
               bindings={}
