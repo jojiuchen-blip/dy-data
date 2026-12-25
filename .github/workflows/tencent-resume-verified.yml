@@ -3,33 +3,16 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: direct-invoice-technical-readback
   cancel-in-progress: false
 jobs:
-  activate-direct-release:
+  verify-live-invoicing:
     if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
-      - name: Require successful isolated verification and preparation on the pinned commits
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json,os,subprocess
-          for run_id,expected in ((51737870805,"86237b4d2e64cb1a4245b4a031fc22b207439f69"),(51738335552,"1877670a2d6b977e834275a32b90bb1549f8d4b2")):
-              run=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+str(run_id)]))
-              assert run["status"]=="completed" and run["conclusion"]=="success"
-              assert run["event"]=="workflow_dispatch" and run["head_sha"]==expected
-              assert run["head_branch"]=="codex/dydata-151-release-check"
-              assert run["path"]==".github/workflows/tencent-resume-verified.yml"
-              print("release151 gate",run_id,"success")
-          PY
-      - name: Activate pinned direct invoicing images with rollback on failed checks
+      - name: Verify service identity, workload, published assets and invoice eligibility read-only
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -46,84 +29,6 @@ jobs:
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
           rev="dd4e8538a7abd67c1014f2d4e82f922466455917"
-          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
-          from pathlib import Path
-          os.umask(0o077)
-          def report(*message): print("release151",*message,flush=True)
-          def call(*args,limit=60):
-              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
-              if r.returncode:raise RuntimeError("command failed")
-              return r.stdout.decode().strip()
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def settings(s):
-              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
-          def check(ok,error):
-              if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
-          prev={'web':'131d9fb28002','api':'05b74c92f5e3','worker':'5a81815633e6','publication-worker':'63b0cff0c249','proxy':'65645c7bb6a0'}
-          lock=open('/run/dy-dashboard-release.lock','a')
-          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-          check(os.geteuid()==0 and base.resolve()==base,'host')
-          usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
-          check(query_revision()=='20261223_0080','schema drift')
-          def collect_live():
-              got={s:settings(s) for s in prev}
-              for s,t in got.items():
-                  check(t['Image'][7:19]==prev[s] and t['State']['Running'] and t['State'].get('Health',{}).get('Status','healthy')=='healthy','runtime drift '+s)
-                  check(t['Config']['Labels']['com.docker.compose.project.config_files']==config_file,'compose drift')
-              return got
-          old=collect_live()
-          check(envmap(old['worker']).get('BILLING_AUTO_CONFIRM_ENABLED','false').lower() in ('','false','off','no','0'),'active legacy task')
-          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          check(entry.startswith('c90234e1093de73e'),'web drift')
-          report('baseline_ok',rev,query_revision())
-
-          def construct_env():
-              # Match the running service without serializing account configuration.
-              current=envmap(old["api"])
-              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
-              return dict(os.environ,**additional)
-          def args_for(override,*args):
-              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,'-f',config_file,'-f',str(override),'-f',str(release/'preserve.yml'),*args]
-          def compose(override,*args,limit=135,feed=None):
-              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
-          def ensure_environment(override):
-              r=compose(override,'config','--format','json')
-              check(r.returncode==0,'invalid compose')
-              cfg=json.loads(r.stdout)
-              for s in prev:
-                  liveenv=envmap(old[s])
-                  service=cfg['services'][s]
-                  drift=[k for k,v in service.get('environment',{}).items() if (str(v) if v is not None else None)!=liveenv.get(k)]
-                  if drift:
-                      check(s=='api' and set(drift).issubset({'DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH'}),'unexpected service drift')
-                      # A Compose-rendered value can be escaped for use in another
-                      # Compose document. Compare the actual isolated container instead.
-                      report('rendered_binding_check',s,len(drift),sum(str(service['environment'][k]).replace('$$','$')==liveenv.get(k) for k in drift))
-                      r=compose(override,'run','-d','--rm','--no-deps','-T','--entrypoint','python','api','-c','import time;time.sleep(30)')
-                      cid=r.stdout.decode().strip()
-                      check(r.returncode==0 and re.fullmatch('[a-f0-9]{64}',cid),'runtime rehearsal')
-                      sandbox=json.loads(call('docker','inspect',cid))[0]
-                      check(sandbox['Config']['Labels']['com.docker.compose.oneoff'].lower()=='true','not isolated')
-                      observed=envmap(sandbox)
-                      changed=[k for k in liveenv if observed.get(k)!=liveenv[k] and k!='BILLING_OFFLINE_SETTLED_THROUGH']
-                      report('runtime_binding_diff',s,len(changed),'account_diff',len(set(changed)&set(drift)))
-                      check(not changed,'actual environment mismatch')
-                  check(not service.get('privileged'),'unwanted privilege')
-          def warmcheck(override):
-              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(r.returncode==0,'dashboard readiness')
-              report('all_publications_ready')
           readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    session.rollback()\nprint('READBACK_OK')"
           def probe_api(override=None,service="api"):
               script=readback.encode()
@@ -152,134 +57,55 @@ jobs:
               check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
               report('auto_confirmation_disabled')
 
-          import urllib.request,urllib.error,signal
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("release151",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','worker','publication-worker','web']
+          prev={'web':'131d9fb28002','api':'05b74c92f5e3','worker':'5a81815633e6','publication-worker':'63b0cff0c249','proxy':'65645c7bb6a0'}
           release=base/'releases'/('direct-invoice-'+rev[:16])
-          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release permissions')
           prepared=json.loads((release/'prepared.json').read_text())
-          check(prepared['rev']==rev and prepared['time']>time.time()-10800,'unverified artifact')
-          check(not (release/'active.json').exists(),'already deployed')
-          candidate=release/'candidate.json'
-          previous=release/'previous.json'
-          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
-          for cfg,kind in [(candidate,'created'),(previous,'original')]:
-              data=json.loads(cfg.read_text())
-              check(set(data)=={'services'} and set(data['services'])==set(services),'manifest services')
-              for service,spec in data['services'].items():
-                  check(set(spec)=={'image'} and image_id(spec['image'])==prepared[kind][service],'unexpected image')
-              ensure_environment(cfg)
-          for service in prev:
-              check(old[service]['Image']==prepared['original'][service],'concurrent update')
-          def proxy_request(path,expected):
-              addr='http://127.0.0.1:8080'
-              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
-              try:
-                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
-                      check(response.status==expected,'HTTP status')
-                      return response.read()
-              except urllib.error.HTTPError as err:
-                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
-                  check(err.code==expected,'auth boundary')
-                  return b""
-          def smoke(live_files):
-              current=proxy_request('/',200)
-              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
-              for k in ['api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
-                  proxy_request('/'+k,401)
-              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
-              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
-              verified=0
-              for path,h in live_files.items():
-                  if not path.startswith('assets/'):continue
-                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
-                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
-                  verified+=1
-                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
-              report('web_and_auth_verified',verified,'active_deps',len(referenced))
-          def idle():
-              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
-              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
-              check(r.returncode==0,'workload status')
-              return r.stdout.strip()==b'0'
-          def when_idle():
-              for i in range(45):
-                  if idle():return
-                  if i%10==0:report('waiting_for_business_task')
-                  time.sleep(8)
-              raise RuntimeError('active business task')
-          def wait_service(service,want):
-              for _ in range(42):
-                  state=settings(service)
-                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
-                      before=envmap(old[service]);now=envmap(state)
-                      check(all(before.get(k)==now.get(k) for k in before if k!='BILLING_OFFLINE_SETTLED_THROUGH'),'runtime config parity')
-                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
-                      if want!=prepared['original'][service] and service!='web':
-                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
-                      return
-                  time.sleep(2)
-              raise RuntimeError('unhealthy '+service)
-          def reload_web():
-              docker('proxy','nginx','-t')
-              docker('proxy','nginx','-s','reload')
-              time.sleep(2)
-          def switch(override,service):
-              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
-              if r.returncode:
-                  report('switch_error',service,r.returncode)
-                  raise RuntimeError('service start')
-              kind='created' if override==candidate else 'original'
-              wait_service(service,prepared[kind][service])
-              report('started',service,kind,prepared[kind][service][7:19])
-          def record(name,fields):
-              p=release/name
-              tmp=release/(name+'.partial')
-              tmp.write_text(json.dumps(fields,sort_keys=True))
-              tmp.replace(p)
-          smoke(prepared['previous_web'])
-          warmcheck(candidate)
-          probe_api(candidate)
-          probe_worker(candidate)
-          when_idle()
-          check(all(x['Id']==old[k]['Id'] for k,x in collect_live().items()),'deployment changed')
-          check(query_revision()=='20261223_0080','database changed')
-          before={s:old[s]['Image'] for s in prev}
-          record('before.json',{'images':before,'entry':entry,'time':int(time.time()),'schema':query_revision()})
-          changed=[]
-          def abort(*args): raise RuntimeError('interrupted')
-          for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,abort)
-          try:
-              for s in ['publication-worker','worker','api','web']:
-                  if s=='worker':when_idle()
-                  changed.append(s)
-                  switch(candidate,s)
-                  if s=='publication-worker':
-                      docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-                  elif s=='worker':
-                      probe_worker()
-                  elif s in ['api','web']:
-                      reload_web()
-              smoke(prepared['web'])
+          check(prepared['rev']==rev,'revision')
+          def state(service):
+              c=settings(service)
+              status='new' if c["Image"]==prepared['created'].get(service) else 'previous' if c['Image']==prepared['original'][service] else 'changed'
+              report("service",service,status,c["State"].get("Health",{}).get("Status",c["State"]["Status"]),c["RestartCount"],c["HostConfig"]["RestartPolicy"]["Name"])
+              return status
+          live={s:state(s) for s in prev}
+          report("manifest",[(k,(release/(k+'.json')).is_file()) for k in ['before','active','rollback']],query_revision())
+          report("web",docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
+          busy="""SELECT COUNT(*), count(*) FILTER(WHERE lease_expires_at>now()), COUNT(*) filter(where coalesce(state_updated_at,started_at) >now()-interval '10 minutes'), COUNT(*) filter(where job_name in ('settlement_rebuild','monthly_close')) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"""
+          r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(busy+';\n').encode(),capture_output=True,timeout=20)
+          report('workload',r.stdout.strip().decode() if r.returncode==0 and re.fullmatch(rb'[0-9|]+',r.stdout.strip()) else 'unknown')
+          if live['api']=='new':
               probe_api()
-              check(query_revision()=='20261223_0080','unexpected migration')
+          if live['worker']=='new':
+              probe_worker()
+          if live['publication-worker']=='new':
               docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              for s in services:wait_service(s,prepared['created'][s])
-              record('active.json',{'rev':rev,'time':int(time.time()),'images':prepared['created'],'web':prepared['web']['index.html'],'schema':query_revision()})
-              report('active',rev,prepared['web']['index.html'][:16],query_revision())
-          except BaseException:
-              report('rollback_start')
-              for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
-              errors=[]
-              for s in ['publication-worker','worker','api','web']:
-                  if s not in changed:continue
-                  try:switch(previous,s)
-                  except Exception:errors.append(s)
-              try:
-                  reload_web()
-                  smoke(prepared['previous_web'])
-              except Exception:errors.append('smoke')
-              report('rollback_finished',not errors,*errors)
-              record('rollback.json',{'time':int(time.time()),'errors':errors,'rev':rev})
-              raise
+              report('dashboard_readiness','ok')
+          if (release/'active.json').exists():
+              check(all(live[s]=='new' for s in services),'inconsistent identity')
+              check(query_revision()=='20261223_0080','revision drift')
+              report('stable_release',rev)
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
