@@ -15,13 +15,6 @@ jobs:
       - name: Validate historical registration in isolation
         shell: bash
         env:
-          PART0: ${{ secrets.TMP_HIST141_120FDC_0 }}
-          PART1: ${{ secrets.TMP_HIST141_120FDC_1 }}
-          PART2: ${{ secrets.TMP_HIST141_120FDC_2 }}
-          PART3: ${{ secrets.TMP_HIST141_120FDC_3 }}
-          PART4: ${{ secrets.TMP_HIST141_120FDC_4 }}
-          PART5: ${{ secrets.TMP_HIST141_120FDC_5 }}
-          PART6: ${{ secrets.TMP_HIST141_120FDC_6 }}
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
           TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
           TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
@@ -73,28 +66,6 @@ jobs:
           archive=work/'financial-source.json.gz'
           import collections,gzip
 
-          import base64
-          def receive(payload):
-              raw=base64.b64decode(payload,validate=True)
-              check(hashlib.sha256(raw).hexdigest()=="120fdce00880bc18f089a051e1ebcb00267d977cafab9076c79cec7ea64beac7","integrity")
-              res=subprocess.run(['openssl','cms','-decrypt','-binary','-inform','DER','-inkey',str(work/'recipient.key'),'-recip',str(work/'recipient.pem')],input=raw,capture_output=True)
-              check(res.returncode==0 and hashlib.sha256(res.stdout).hexdigest()=='4d200d9781ab1e101d3294219626fb427ce8960b5310c1013417df9213e65264','input validation')
-              check(not archive.exists() or archive.read_bytes()==res.stdout,'immutable')
-              if not archive.exists():
-                  with archive.open('xb') as f:f.write(res.stdout)
-              report('received_checked')
-          PYREMOTE
-          python3 - <<'WRAP'
-          import os,pathlib
-          parts=''.join(os.environ['PART'+str(i)] for i in range(7))
-          assert len(parts)==243788
-          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"prepare151.py"
-          with p.open("a",encoding="utf-8") as file:
-              file.write("receive("+repr(parts)+")\n")
-          WRAP
-          unset PART{0..6}
-          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
-          cat <<'VALIDATE' >> "$RUNNER_TEMP/prepare151.py"
           check(hashlib.sha256(archive.read_bytes()).hexdigest()=='4d200d9781ab1e101d3294219626fb427ce8960b5310c1013417df9213e65264','private source')
           data=json.loads(gzip.decompress(archive.read_bytes()))
           def query_rows(q):
@@ -129,5 +100,17 @@ jobs:
                           if by_name[n] and sid not in by_name[n]:buckets['different_subject']+=1
                   report('coverage',m,dict(buckets),'unlinked',len(unmatched),'max_source_rows',len(r['rows']))
           inspect_source()
-          VALIDATE
+          for m,r in data.items():
+              for n,v in r["rows"].items():
+                  sid,method=match(n,v)
+                  conflict=by_name[n] and sid not in by_name[n]
+                  if conflict or not master[sid]['is_active'] or method=='subject':
+                      s=master[sid]
+                      report("anchor",m,method,"active",s['is_active'],"service",bool(s['service_store_code']),"subject_matches",len(by_name[n]),"registered_subject",s['certified_subject_name']==n,"other_service",sum(bool(master[x]['service_store_code']) for x in by_name[n]-{sid}),"promo",sum(x[1] or 0 for x in v["source"])>0,"mgmt",sum(x[2] or 0 for x in v["source"])>0,"lengths",len(v['poi']),len(n))
+          for fn in ['recipient.key','recipient.pem']:
+              path=work/fn
+              if path.exists() and path.is_file() and not path.is_symlink():path.unlink()
+          report('archive_verified')
+          PYREMOTE
+          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
