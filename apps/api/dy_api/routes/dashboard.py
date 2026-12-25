@@ -11249,7 +11249,7 @@ def _admin_promotion_invoice_item(
         "processing_status": (
             "SUBMITTED" if invoice is not None else
             "PENDING_SUBMISSION" if statement.statement_id in _invoiceable_ids(
-                session, "MANAGEMENT", store_id=statement.store_id, month=statement.statement_month,
+                session, "PROMOTION", store_id=statement.store_id,
             ) else "NOT_INVOICEABLE"
         ),
         "store_name": statement.store_name_snapshot,
@@ -11300,7 +11300,7 @@ def _admin_management_invoice_item(
         "processing_status": (
             "SUBMITTED" if invoice is not None else
             "PENDING_SUBMISSION" if statement.statement_id in _invoiceable_ids(
-                session, "PROMOTION", store_id=statement.store_id,
+                session, "MANAGEMENT", store_id=statement.store_id, month=statement.statement_month,
             ) else "NOT_INVOICEABLE"
         ),
         "store_name": statement.store_name_snapshot,

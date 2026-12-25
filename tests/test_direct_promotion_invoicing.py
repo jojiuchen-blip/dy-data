@@ -114,3 +114,18 @@ def test_chinese_export_distinguishes_processing_from_business_month(client, db_
     assert row["账期"] == "2026年08月"
     assert row["结算办理月"] == "2026年10月"
     assert "已确认金额（元）" not in row
+
+
+@pytest.mark.parametrize("year", (2026, 2027, 2028))
+@pytest.mark.parametrize("month", range(1, 13))
+def test_each_calendar_month_includes_beijing_tenth_and_defers_eleventh(year, month):
+    from src.dy_data.billing_dates import settlement_processing_month
+
+    current = f"{year:04d}-{month:02d}"
+    following = f"{year + int(month == 12):04d}-{month % 12 + 1:02d}"
+    for instant, expected in (
+        (datetime(year, month, 10, 15, 59, 59, 999999, tzinfo=timezone.utc), current),
+        (datetime(year, month, 10, 16, tzinfo=timezone.utc), following),
+    ):
+        batch = dashboard._promotion_invoice_settlement_batch_month(instant)
+        assert settlement_processing_month(batch) == expected
