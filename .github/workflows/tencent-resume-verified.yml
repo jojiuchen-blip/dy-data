@@ -95,6 +95,36 @@ jobs:
           busy="""SELECT COUNT(*), count(*) FILTER(WHERE lease_expires_at>now()), COUNT(*) filter(where coalesce(state_updated_at,started_at) >now()-interval '10 minutes'), COUNT(*) filter(where job_name in ('settlement_rebuild','monthly_close')) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"""
           r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(busy+';\n').encode(),capture_output=True,timeout=20)
           report('workload',r.stdout.strip().decode() if r.returncode==0 and re.fullmatch(rb'[0-9|]+',r.stdout.strip()) else 'unknown')
+          sql="""SELECT CASE WHEN job_name ~ '^[a-z_]{2,54}
+              probe_api()
+          if live['worker']=='new':
+              probe_worker()
+          if live['publication-worker']=='new':
+              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              report('dashboard_readiness','ok')
+          if (release/'active.json').exists():
+              check(all(live[s]=='new' for s in services),'inconsistent identity')
+              check(query_revision()=='20261223_0080','revision drift')
+              report('stable_release',rev)
+           THEN job_name ELSE 'custom' END,
+              CASE WHEN job_kind ~ '^[a-z_]{2,54}
+              probe_api()
+          if live['worker']=='new':
+              probe_worker()
+          if live['publication-worker']=='new':
+              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              report('dashboard_readiness','ok')
+          if (release/'active.json').exists():
+              check(all(live[s]=='new' for s in services),'inconsistent identity')
+              check(query_revision()=='20261223_0080','revision drift')
+              report('stable_release',rev)
+           THEN job_kind ELSE 'other' END,
+              floor(EXTRACT(EPOCH FROM (now()-started_at))/60),floor(EXTRACT(EPOCH FROM (lease_expires_at-now()))/60)
+              FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes')) LIMIT 4"""
+          r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+';\\n'.replace('\\n','\n')).encode(),capture_output=True,timeout=20)
+          if r.returncode==0:
+              for l in r.stdout.decode().splitlines():
+                  if re.fullmatch('[a-z_|0-9-]+',l):report('active_task',l)
           if live['api']=='new':
               probe_api()
           if live['worker']=='new':
