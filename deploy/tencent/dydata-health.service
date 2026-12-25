@@ -1,0 +1,14 @@
+[Unit]
+Description=Check dashboard, collection and Laike session health
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/dy-dashboard/repo
+ExecStart=/usr/bin/python3 scripts/ops/health_watch.py --check-login
+SuccessExitStatus=1
+TimeoutStartSec=120
+StateDirectory=dydata-health
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes

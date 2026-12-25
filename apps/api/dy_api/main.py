@@ -19,6 +19,7 @@ from dy_api.cli_audit import (
     configure_cli_audit_logging,
 )
 from dy_api.cli_contract import install_cli_exception_handlers
+from dy_api.desktop import DesktopAccess
 from dy_api.mcp_oauth import DatabaseMcpOAuthProvider
 from dy_api.mcp_server import create_mcp_server, install_mcp_public_routes
 from dy_api.request_resource_observation import (
@@ -73,6 +74,7 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.state.desktop_access = DesktopAccess()
     app.state.cli_audit_sink = DatabaseCliAuditSink()
     app.state.mcp_oauth_provider = oauth_provider
     app.state.mcp_server = mcp_server

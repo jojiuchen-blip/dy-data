@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 
 from dy_api.auth import (
@@ -132,7 +132,9 @@ def me(current_user: AuthContext = Depends(get_current_user)):
 
 
 @router.post("/logout")
-def logout(response: Response, current_user: AuthContext = Depends(get_current_user)):
+def logout(request: Request, response: Response, current_user: AuthContext = Depends(get_current_user)):
+    if current_user.auth_type == "env_admin":
+        request.app.state.desktop_access.revoke(request)
     clear_session_cookie(response)
     return _session_response(current_user)
 

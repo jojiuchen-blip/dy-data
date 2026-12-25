@@ -15,6 +15,7 @@ from typing import Any, Iterator
 
 
 FIXED_BROWSER_EXPORT_ACTIVE_FILE = Path("/run/browser/browser-export.active")
+LOGIN_PROBE_TARGET = FIXED_BROWSER_EXPORT_ACTIVE_FILE.with_name("laike-login.target")
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,17 @@ class BrowserExportActiveError(RuntimeError):
 
 class BrowserExportMarkerConfigurationError(RuntimeError):
     """Raised when a runtime tries to use a non-fixed marker path."""
+
+
+def login_probe_target() -> str | None:
+    """Read before listing pages so a closing target cannot lose its identity."""
+    try:
+        return LOGIN_PROBE_TARGET.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError):
+        # The export can still create a fresh tab if the probe file is unreadable.
+        return None
 
 
 class _BrowserExportMarker:

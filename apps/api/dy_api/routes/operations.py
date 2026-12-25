@@ -10,7 +10,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, WebSocket, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -29,7 +29,9 @@ from apps.api.dy_api.schemas import (
     AdminOpsCommandRequest,
 )
 from apps.worker.daily_windows import plan_daily_sync
-from dy_api.auth import get_current_super_admin
+from dy_api import desktop
+from dy_api.access_control import add_audit_log
+from dy_api.auth import AuthContext, get_current_super_admin, get_current_user
 from dy_api.routes._data import (
     generated_at,
     get_session_dependency,
@@ -271,6 +273,7 @@ def _success(data: Any) -> dict[str, Any]:
 @router.get("/overview")
 def operations_overview(
     _username: str = Depends(get_current_super_admin),
+    actor: AuthContext = Depends(get_current_user),
     session: Session = Depends(get_session_dependency),
 ):
     now = _now()
@@ -280,11 +283,29 @@ def operations_overview(
     return _success(
         {
             "components": _component_rows(session, now),
+            "can_open_desktop": desktop.allowed(actor),
             "jobs": [_job_summary(job) for job in jobs],
             "active_count": sum(job.status == "running" for job in jobs),
             "queued_count": sum(job.status in {"pending", "queued", "retry_wait"} for job in jobs),
         }
     )
+
+
+@router.post("/desktop")
+def open_desktop(request: Request, response: Response,
+                 actor: AuthContext = Depends(get_current_user),
+                 session: Session = Depends(get_session_dependency)):
+    if not desktop.allowed(actor) or not desktop.trusted(request, _configured_control_origin()):
+        raise HTTPException(status_code=403, detail="Desktop access denied")
+    audit_id = request.app.state.desktop_access.issue(request, response)
+    add_audit_log(session, action="desktop_grant", actor=actor, after={"reference": audit_id})
+    session.commit()
+    return _success({"duration_seconds": desktop.SESSION_SECONDS})
+
+
+@router.websocket("/desktop/connect")
+async def connect_desktop(websocket: WebSocket):
+    await websocket.app.state.desktop_access.connect(websocket, _configured_control_origin())
 
 
 @router.get("/components")

@@ -390,6 +390,9 @@ def create_session_token(
     }
     if user_id:
         payload["uid"] = user_id
+    if auth_type == "env_admin" and os.getenv("DY_DESKTOP_ACCESS") == "1":
+        # Two logins in one second must not share a desktop grant.
+        payload["sid"] = secrets.token_urlsafe(16)
     encoded_payload = _b64encode(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )

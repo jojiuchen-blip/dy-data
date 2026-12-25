@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dy_api.db import get_session_factory, session_scope
 from apps.api.dy_api.models import DimStorePoiMapping
-from apps.worker.browser_exports.active_marker import browser_export_active
+from apps.worker.browser_exports.active_marker import browser_export_active, login_probe_target
 from apps.worker.browser_exports.backend_aweme_parser import parse_backend_aweme_workbook
 from apps.worker.collectors.types import PhaseStats
 from apps.worker.repositories import (
@@ -262,12 +262,32 @@ def _close_owned_backend_aweme_page(
         logging.getLogger(__name__).warning("backend_aweme_owned_page_cleanup_unavailable")
 
 
+def _can_reuse_page(page: Any, probe_target: str | None) -> bool:
+    if probe_target is None:
+        return False
+    if not probe_target:
+        return True
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        session = page.context.new_cdp_session(page)
+        try:
+            return session.send("Target.getTargetInfo")["targetInfo"]["targetId"] != probe_target
+        finally:
+            session.detach()
+    except PlaywrightError:
+        # The probe may have closed the candidate after context.pages was read.
+        return False
+
+
 @contextmanager
 def managed_backend_aweme_page(
     context: Any, target_url: str, *, create_if_missing: bool = True,
 ) -> Iterator[Any]:
+    probe_target = login_probe_target()
     existing_pages = list(context.pages)
-    page = next((item for item in existing_pages if _same_backend_aweme_route(item.url, target_url)), None)
+    page = next((item for item in existing_pages if _same_backend_aweme_route(item.url, target_url)
+                 and _can_reuse_page(item, probe_target)), None)
     created = page is None
     if created:
         if not create_if_missing:
@@ -287,8 +307,12 @@ def managed_backend_aweme_page(
         completed = True
     finally:
         page.remove_listener("popup", remember_popup)
+        # A hidden probe closes its own login tab. It cannot replace the tab
+        # that an operator needs to restore the session after an export fails.
         login_retained = any(
-            _is_plain_backend_login_redirect(existing.url, target_url) for existing in existing_pages
+            _is_plain_backend_login_redirect(existing.url, target_url)
+            and _can_reuse_page(existing, probe_target)
+            for existing in existing_pages
         )
         owned_pages = [page, *popups] if created else popups
         for owned in owned_pages:
@@ -337,31 +361,23 @@ def export_workbook_via_browser(
             context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
             with managed_backend_aweme_page(context, target_url) as page:
                 completed_download: dict[str, str] = {}
-                observed_responses: list[dict[str, Any]] = []
                 from apps.worker.browser_exports.backend_aweme_proof import BackendExportTask, EXPORT_START_PATH
                 task = BackendExportTask()
                 capture_active = False
 
                 def capture_export_response(response: Any) -> None:
-                    response_url = str(response.url)
-                    if is_relevant_export_response(response_url):
-                        item = {"url": redact_url(response_url), "status": getattr(response, "status", None)}
-                        try:
-                            payload = response.json()
-                        except Exception:
-                            payload = None
-                        if payload is not None:
-                            item["response_keys"] = list(payload)[:30] if isinstance(payload, dict) else []
-                        observed_responses.append(item)
-                        del observed_responses[:-30]
-
                     if not capture_active:
+                        return
+                    response_url = str(response.url)
+                    path = urlparse(response_url).path
+                    # Reading a body crosses the browser boundary. Only decode
+                    # the two task responses, never the page or its other assets.
+                    if path != EXPORT_START_PATH and path.rstrip("/") != "/life/gate/v3/download/mget":
                         return
                     try:
                         payload = response.json()
                     except Exception:
                         return
-                    path = urlparse(response_url).path
                     if path == EXPORT_START_PATH:
                         try:
                             request_json = response.request.post_data_json
@@ -369,7 +385,7 @@ def export_workbook_via_browser(
                             request_json = None
                         task.observe_start(method=response.request.method, url=response_url,
                                            request_json=request_json, response=payload)
-                    elif path.rstrip("/") == "/life/gate/v3/download/mget":
+                    else:
                         task.observe_poll(payload)
                         info = task.file_info()
                         if info:
@@ -608,6 +624,8 @@ def wait_for_completed_download(page: Any, completed_download: dict[str, str], *
     while time.monotonic() < deadline:
         if completed_download.get("file_url"):
             return completed_download
+        if is_login_required(page.url, ""):
+            raise BrowserExportError(LOGIN_REQUIRED_ERROR)
         page.wait_for_timeout(500)
     raise BrowserExportError("Timed out waiting for backend aweme workbook file URL.")
 

@@ -20,7 +20,10 @@ BROWSER_OBSERVATION_TIMEOUT_SECONDS = 2 * DEFAULT_DOCKER_REQUEST_TIMEOUT_SECONDS
 BROWSER_HEALTH_MAX_AGE_SECONDS = 90
 _CONTAINER_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _OBSERVED_CONTAINER_ID = re.compile(r"^[a-f0-9]{64}$")
-_DOCKER_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$")
+_DOCKER_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+    re.ASCII,
+)
 
 
 class GuardrailViolation(RuntimeError):
@@ -70,12 +73,12 @@ def _docker_timestamp(value: object) -> datetime:
     if not isinstance(value, str) or not _DOCKER_TIMESTAMP.fullmatch(value):
         raise DockerAPIError("browser observation has an invalid timestamp")
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    except (ValueError, OverflowError) as exc:
         raise DockerAPIError("browser observation has an invalid timestamp") from exc
     if parsed.year <= 1:
         raise DockerAPIError("browser observation has an unset timestamp")
-    return parsed.astimezone(UTC)
+    return parsed
 
 
 class _UnixSocketConnection(http.client.HTTPConnection):

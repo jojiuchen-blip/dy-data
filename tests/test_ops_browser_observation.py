@@ -1,6 +1,6 @@
 """A real, labelled browser observation must supply the missing restart signal."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 import json
 import os
 import socket
@@ -75,7 +75,21 @@ def test_browser_inspect_exports_only_real_sanitized_facts():
     assert transport.requests[-1][1] == f"/v1.45/containers/{CONTAINER_ID}/json"
 
 
+def test_docker_local_health_timestamps_are_compared_in_utc():
+    payload = _inspect()
+    payload["State"]["Health"]["Log"][0].update(
+        Start="2026-10-31T02:29:57.000000001-05:30",
+        End="2026-10-31T15:59:58.844450034+08:00",
+    )
+    observed = _api(Transport(payload)).observe_browser()
+    assert observed.health_checked_at == (NOW - timedelta(seconds=2)).replace(microsecond=844450)
+
+
 @pytest.mark.parametrize("mutate", [
+    lambda p: p["State"].update(StartedAt="2026-10-31T15:59:40+07:60"),
+    lambda p: p["State"].update(StartedAt="2026-10-31T07:59:40"),
+    lambda p: p["State"].update(StartedAt="9999-12-31T23:59:59-01:00"),
+    lambda p: p["State"]["Health"]["Log"][0].update(End="2026-10-31T15:57:58+08:00"),
     lambda p: p.update(Id="other-container"),
     lambda p: p["Config"]["Labels"].update({"com.docker.compose.project": "other"}),
     lambda p: p["Config"]["Labels"].update({"com.docker.compose.service": "worker"}),
@@ -428,6 +442,8 @@ def _valid_reply():
 
 def test_fixed_child_reply_is_accepted_only_after_successful_exit(monkeypatch):
     reply=_valid_reply()
+    reply["started_at_raw"] = datetime.fromisoformat(reply["started_at"]).astimezone(
+        timezone(timedelta(hours=8))).isoformat()
     children=_child_program(monkeypatch,"print("+repr(json.dumps(reply))+")")
     result=_process_agent()._observe_browser_subprocess(2)
     assert result is not None and result.container_id==CONTAINER_ID

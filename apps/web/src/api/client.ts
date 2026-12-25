@@ -2550,6 +2550,18 @@ export async function fetchAdminOperationsOverview(
   };
 }
 
+export async function openMerchantDesktop() {
+  const path = "/admin/operations/desktop";
+  const url = new URL(apiUrl(path));
+  if (url.origin !== window.location.origin || url.protocol !== "https:") {
+    throw new ApiRequestError(403);
+  }
+  const { data } = await sendJson<{ duration_seconds: number }>(path);
+  url.protocol = "wss:";
+  url.pathname += "/connect";
+  return { url: url.toString(), duration: data.duration_seconds };
+}
+
 export async function fetchAdminOperationJob(
   jobId: string,
   signal?: AbortSignal,

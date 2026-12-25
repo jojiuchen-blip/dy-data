@@ -24,6 +24,17 @@ def browser_page(monkeypatch):
     return page
 
 
+def test_download_wait_stops_on_login_redirect(browser_page):
+    def redirect(_):
+        browser_page.url = "https://life.douyin.com/p/login"
+
+    browser_page.wait_for_timeout.side_effect = redirect
+    with pytest.raises(backend_aweme.BrowserExportError, match="^douyin_backend_login_required$"):
+        backend_aweme.wait_for_completed_download(browser_page, {}, timeout_ms=3000)
+    browser_page.wait_for_timeout.assert_called_once_with(500)
+    browser_page.content.assert_not_called()
+
+
 def test_initial_login_failure_stays_short_and_does_not_try_fallback(browser_page, monkeypatch, tmp_path):
     browser_page.url = "https://life.douyin.com/p/login"
     fallback = Mock()

@@ -212,11 +212,65 @@ python scripts/refresh_store_scores.py --lookback-days 30 --min-samples 20 --dry
 - `GET /api/v1/admin/clue-allocation/store-scores`
 - `POST /api/v1/admin/clue-allocation/store-scores/refresh`
 
-## 6. noVNC 浏览器
+## 6. 来客登录、应急入口与监控
 
-通过看板同域名访问 `/browser/`。Nginx 使用 `auth_request` 调用 `/api/v1/auth/me`，因此 noVNC 入口必须先完成后台管理员登录。
+使用环境配置的最高管理员登录看板，在[数据同步管理](https://dy-business-engine.com/admin/sync)的「组件机房」点击「登录抖音来客」。只在来客页面按提示扫码，关闭弹窗即断开。授权限同源的当前网页会话，票据 30 秒内单次使用，连接最长 5 分钟。退出看板、会话过期或正式导出占用浏览器时会断开。普通全店管理员和门店账号没有桌面权限。
 
-浏览器容器使用 Docker volume 保存 Chromium profile 和下载目录。这些 volume 可能包含抖音登录态和导出文件，禁止复制进仓库或通过静态文件服务暴露。
+应急入口 `/browser/` 和 `/websockify` 由外层网关独立验证。桌面仍需原 VNC 口令。不得将凭据写入前端、URL、告警、代码或日志。保留采集用 Chromium 的配置卷、下载卷和活动标记卷，禁止将其复制进仓库或通过静态服务公开。
+
+### 发布与防回退
+
+- 默认 `DY_DESKTOP_ACCESS=0`。在已授权的单进程 API、HTTPS 同源看板且 `DY_SESSION_COOKIE_SECURE=true` 的环境中，使用生产环境文件持久设置 `DY_DESKTOP_ACCESS=1`。主 Compose 同时配置 API 和浏览器。独立卷只由浏览器写入、API 只读挂载，不发布新端口。
+- 以渲染后的 Compose 配置验证开关、HTTPS、专卷读写和挂载范围。替换服务前确认空闲、导出未占用且桌面连接已断开。发布须保留 Worker 登录检查、发布进程的日批查询以及 Ops Agent 浏览器时间解析。部署脚本在写入成功回执前核对依赖、私有套接字，并沿当前首页实际加载的脚本验证同步页与 noVNC，匿名申请和 WebSocket 升级分别应返回 401、403。
+- 在生产主机用 `python3 scripts/ops/verify_laike_access.py --url http://127.0.0.1:8080` 单独复核门户。此检查不使用登录凭据，不申请有效桌面票据。仅当业务域名和代理口径与生产一致时启用下方通知。若前端仍无按钮，先看接口返回的 `can_open_desktop`，再查网页身份、配置开关、版本及实际静态入口。
+- 紧急停用时将环境文件开关改为 0，按同一变更范围重建 API 和浏览器，停掉监控服务的桌面专项检查。保留应急网关和 VNC 认证。如需整组退回，使用发布前保存的镜像、环境、代理和监控配置，先核对没有后续发布、导出或用户连接。无需数据库回退。
+
+### 业务健康检查与可选的群通知
+
+在生产 Compose 主机以可读取备份目录并能运行 Docker 的运维身份执行 `python3 scripts/ops/health_watch.py`。默认仅检查，输出中的 `true` 表示风险。程序将只读探测代码通过标准输入交给看板发布服务，要求该镜像已包含 `priority_day_states`。它不会创建任务、续租、重启服务或接触业务密码。备份检查只看非空文件和时效，恢复能力仍须独立验证。退出码 0 表示本轮没有检测到风险，1 表示发现异常，2 表示执行或投递失败。本机离线时需外部存活探针。
+
+采集心跳只读取运行中 `dy-dashboard-worker-1` 的主机名所对应的 PID 1 资源监视器，排除一次性维护容器和任务子进程。该部署使用默认容器主机名、调度器作为 PID 1 且资源保护已开启。重启后资源保护要先连续观察，默认先观察 180 秒，再观察 600 秒，期间可能显示 `draining`。此时先跟踪资源状态和心跳时间，避免重复重启。若修改容器名、启动器或监视器策略，需同步调整探针并验证。
+
+调度器重启后默认经历 3 分钟资源观察及 10 分钟稳定期。仅当启动不足 15 分钟、心跳新鲜、资源采样明确处于正常恢复等待时，`worker=null` 表示暂不改变原告警。过期、采样缺失、再次承压或超时仍按异常处理。
+
+名册分三项检查。`roster` 观察最近两小时的采集任务。`daily_roster` 检查每日成功且完整的身份观测是否关联非空快照。`month_roster` 检查上月冻结版本、观测、快照及策略是否对应。按北京时间零点后预留两小时，期间按上一天检查。完整内容摘要由结算逻辑验证，探针只读元数据。近 35 天内失败的日批都会告警，前天或更早的日期缺失、等待恢复、恢复未结束也保留告警。昨天尚在等待时不提前报警。
+
+通知默认关闭。确认开发群机器人后，将完整 Webhook 存在主机专用、仅运维账号可读的环境文件内，键名 `DYDATA_WECOM_WEBHOOK`。不得放入仓库、共享 Compose 环境或命令参数。以主机定时服务注入变量，使用权限 0700 的私有状态目录，运行 `python3 scripts/ops/health_watch.py --notify --state /var/lib/dydata-health/state.json`。建议每 5 分钟一次，定时服务把 0 和 1 视为正常执行。只接受企业微信官方 HTTPS 群机器人地址，禁止跳转。首次异常、持续 6 小时和恢复时合并发一条。接口确认成功才写状态，探测失败保留未知项。下次执行会重试未确认的事件。
+
+#### 主动检查采集浏览器的来客登录
+
+加上 `--check-login` 后，主机通过 `dy-dashboard-worker-1` 在采集浏览器的原会话内打开临时后台页。需要配套发布 [检查模块](../apps/worker/browser_exports/login_probe.py) 和导出选页逻辑。若浏览器把隐藏目标识别为 `other`，检测先关闭自建的空白目标，再创建普通后台标签页。该页可能短暂出现在标签栏，管理员应在自己的页面扫码。检查结束只关闭本轮目标。页面会正常加载管理页及绑定列表，不点击导出，不复制登录态，不写业务库。已打开的本机网页、远程桌面连接和浏览器心跳均不能证明采集端已登录。
+
+先运行 `python3 scripts/ops/health_watch.py --check-login` 查看脱敏结果。两个字段分别表示登录风险和检测本身的风险。
+
+| `laike_login` | `laike_probe` | 处置 |
+| --- | --- | --- |
+| `true` | `false` | P1。确认登录页或持续出现登录失效提示。最高管理员从「数据同步管理 → 组件机房 → 登录抖音来客」扫码，按提示选择商家。应急时使用 `/browser/`。 |
+| `false` | `false` | 管理页已加载有效的绑定列表且导出控件可见。核对下一轮正式采集与每日名册，不能据此认定名册已补齐。 |
+| `null` | `true` | P2。检查浏览器连接、网络、安全验证、页面变更和 Worker 版本。保留既有掉线告警。 |
+| `null` | `null` | 正式导出或另一次检测占用，本轮跳过。连续跳过需核实任务和活动标记，不手工删除标记。 |
+
+[systemd 服务](../deploy/tencent/dydata-health.service)和[定时器](../deploy/tencent/dydata-health.timer)仅为可选配置，常规部署不会启用。确认主机路径、Docker 权限、同名定时任务及发布范围后，将二者按 0644 安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now dydata-health.timer`。每 5 分钟检查一次。通过 `journalctl -u dydata-health.service` 查看结果，默认不发消息。停用时执行 `systemctl disable --now dydata-health.timer`，保留通知状态文件。
+
+获准启用群通知后，为该服务设置下列 systemd 覆盖项。环境文件权限为 0600。覆盖项对所有健康项生效，沿用原有去重和投递确认机制，避免另起一套重复通知。
+
+```ini
+[Service]
+EnvironmentFile=/opt/dy-dashboard/env/health-watch.env
+# 仅在已启用私有桌面的主机上添加以下两行
+Environment=DY_DESKTOP_ACCESS=1
+TimeoutStartSec=155
+ExecStart=
+ExecStart=/usr/bin/python3 scripts/ops/health_watch.py --check-login --notify --state /var/lib/dydata-health/state.json
+```
+
+12 月 14 日生产已启用上述全部健康通知。检查当前脚本位置用 `systemctl show dydata-health.service -p WorkingDirectory`，检查下一轮时间用 `systemctl list-timers dydata-health.timer`。正式通知状态只有企业微信响应成功后才会更新。检测异常期间保留掉线告警。检测能力恢复但页面仍需登录时，会提示“仍需重新登录”。
+
+主机独立发布目录内必须配对保留 `scripts/ops/health_watch.py` 与 `apps/worker/browser_exports/login_probe.py`。主机将探针源码通过标准输入送入业务 Worker，Worker 保留浏览器连接配置、共享活动标记和导出选页保护。不要只拷贝主机脚本或在旧 Worker 上跳过配套校验。管理页最长观察 20 秒。若首次返回未知且耗时在 10 至 16 秒之间，剩余预算允许再检查一次。用尽完整观察窗口、导出占用、容器故障时不会本轮重复导航。
+
+下次整包发布先确认新 Worker 保留后台页兼容及选页保护。若切回仓库路径，先核对脚本和镜像版本，再更新工作目录覆盖项。仅停发消息时撤下通知覆盖项并执行 `systemctl daemon-reload`，保留计时器、私有配置和去重状态。若要回退到缺少选页保护的 Worker，先停用定时器并等正在运行的检查退出，详见[来客登录发布边界](devlog/20261225_laike_desktop_restore.md)。
+
+启用登录检查且在监控服务设置 `DY_DESKTOP_ACCESS=1` 后，每轮同时检查 API 私有通道和线上入口。主机目录需同版保留 `scripts/ops/verify_laike_access.py`。可用 `DY_DESKTOP_HEALTH_URL` 覆盖默认回环地址。告警中 `desktop` 表示登录入口异常，`laike_probe` 表示当前无法判断登录态，只有 `laike_login=true` 表示确认需要登录。若入口也异常，通知引导至应急入口。发版验收使用不带 `--notify` 的命令，保留正常定时器的去重状态。
 
 ## 7. v2 / 诊断脚本
 
