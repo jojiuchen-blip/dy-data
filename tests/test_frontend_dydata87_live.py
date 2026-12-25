@@ -34,7 +34,7 @@ def live_admin_fastapi_base_url(tmp_path_factory):
                                              product_scope="all", product_type="all"))
         session.add(SettlementStatement(
             statement_id="r87-bill", store_id="r87-store", statement_month="2026-08",
-            version_no=1, is_current=True, statement_status=1,
+            version_no=1, is_current=True, statement_status=2,
             promotion_original_fee_cent=10600, promotion_adjustment_fee_cent=0,
             promotion_net_fee_cent=10600, management_original_fee_cent=10600,
             management_adjustment_fee_cent=0, management_net_fee_cent=10600,
@@ -71,7 +71,7 @@ def live_admin_fastapi_base_url(tmp_path_factory):
             os.environ["DY_API_CORS_ORIGINS"] = previous
 
 
-def test_confirm_register_conflict_and_query_context(browser, vite_live_admin_api_base_url,
+def test_direct_register_conflict_and_query_context(browser, vite_live_admin_api_base_url,
                                                     live_admin_fastapi_base_url):
     context = browser.new_context(viewport={"width": 1440, "height": 1000})
     page = context.new_page()
@@ -83,18 +83,12 @@ def test_confirm_register_conflict_and_query_context(browser, vite_live_admin_ap
         assert filters.json()["meta"]["publication"]["module"] == "settlement"
         assert filters.json()["meta"]["publication"]["id"]
         page.goto(f"{vite_live_admin_api_base_url}/settlement?storeId=r87-store&month=2026-08")
-        confirm = page.get_by_role("button", name="确认推广服务费", exact=True)
-        expect(confirm).to_be_enabled(timeout=20000)
-        confirm.click()
-        with page.expect_response(lambda response: response.request.method == "POST"
-                                  and "/confirmations" in response.url) as confirmation:
-            page.get_by_role("button", name="确认提交", exact=True).click()
-        assert confirmation.value.status == 200, confirmation.value.text()
+        expect(page.get_by_role("button", name="确认推广服务费", exact=True)).to_have_count(0)
         page.get_by_role("link", name="进入推广费开票").click()
         expect(page.get_by_label("填写人电话")).to_be_visible(timeout=15000)
         expect(page.locator(".store-finance-invoice-info")).to_contain_text("106.00", timeout=15000)
         page.get_by_label("填写人电话").fill("13800000000")
-        page.get_by_label("开票日期").fill("2026-08-08")
+        page.get_by_label("开票日期").fill("2026-10-20")
         page.get_by_label("20 位数电专票号码").fill("12345678901234567890")
 
         # Trigger a genuine server version conflict, not a fabricated response.

@@ -11,9 +11,9 @@ from ..models import (
 from . import finance as publication
 
 
-def invoice_query(publication_id, *, month, fee_direction, metric_scope="MONTH",
+def invoice_query(session, publication_id, *, month, fee_direction, metric_scope="MONTH",
                   store_id=None, q=None, invoice_status=None, include_history=False,
-                  scope_store_ids=None):
+                  scope_store_ids=None, summary_only=False):
     """Filter and paginate live document heads before materializing display rows."""
     frozen = publication.invoices
     conditions = [frozen.c.publication_id == publication_id,
@@ -45,7 +45,23 @@ def invoice_query(publication_id, *, month, fee_direction, metric_scope="MONTH",
             invoice_conditions.append(invoice.is_current.is_(True))
         joined = joined.outerjoin(invoice, and_(*invoice_conditions))
         allocation_id = literal(None)
-    query = select(*base.c,
+    # Restrict the carry-forward calculation to the same version and store scope.
+    from ..routes import dashboard as source
+
+    ready = literal(False)
+    if not summary_only or invoice_status == 1:
+        bills = publication.statements
+        visible = select(bills.c.statement_id).where(
+            bills.c.publication_id == publication_id, bills.c.fee_direction == fee_direction,
+            *publication._scope(bills, scope_store_ids),
+        )
+        if store_id is not None:
+            visible = visible.where(bills.c.store_id == store_id)
+        payable = source._invoiceable_ids(
+            session, fee_direction, month=month, statement_ids=visible,
+        )
+        ready = base.c.statement_id.in_(payable)
+    query = select(*base.c, ready.label("invoice_ready"),
         invoice.invoice_id.label("live_invoice_id"),
         invoice.invoice_status.label("live_status"),
         invoice.invoice_number.label("live_invoice_number"),
@@ -55,12 +71,12 @@ def invoice_query(publication_id, *, month, fee_direction, metric_scope="MONTH",
     ).select_from(joined)
     if invoice_status is not None:
         query = query.where(base.c.is_projection.is_(False))
-        if direction == 1:
-            query = query.where(or_(invoice.invoice_id.is_(None), invoice.invoice_status.in_((1, 4)))
-                if invoice_status == 1 else invoice.invoice_status == invoice_status)
+        if invoice_status == 1:
+            query = query.where(ready)
+        elif direction == 1:
+            query = query.where(invoice.invoice_status == invoice_status)
         else:
-            query = query.where(and_(invoice.invoice_id.is_(None), confirmation.confirmation_id.is_not(None))
-                if invoice_status == 1 else invoice.invoice_id.is_not(None))
+            query = query.where(invoice.invoice_id.is_not(None))
     if (q or "").strip():
         term = q.strip().lower()
         current_saps = select(StoreFinanceProfile.store_id).where(
@@ -117,7 +133,8 @@ def _invoice_items_batch(session, rows, fee_direction):
                 confirmed_amount_cent=row["live_confirmed_cent"])
         item = publication._formal_invoice_item(source, fee_direction,
             current_invoices.get(row["live_invoice_id"]),
-            allocations.get(row["live_allocation_id"]), statement, confirmations, context)
+            allocations.get(row["live_allocation_id"]), statement, confirmations, context,
+            invoice_ready=row["invoice_ready"])
         items.append(publication._json_value(item))
     return items
 
@@ -136,7 +153,7 @@ def summary_metrics(session, publication_id, *, month, fee_direction, metric_sco
     universe = select(frozen).where(*universe_conditions).subquery("published_finance_statements")
     filters = dict(month=month, fee_direction=fee_direction, metric_scope=metric_scope,
         store_id=store_id, q=q, invoice_status=invoice_status, scope_store_ids=scope_store_ids)
-    displayed = invoice_query(publication_id, **filters).order_by(None).subquery("live_finance_rows")
+    displayed = invoice_query(session, publication_id, summary_only=True, **filters).order_by(None).subquery("live_finance_rows")
     row_filters = bool((q or "").strip()) or invoice_status is not None or scope_store_ids is not None
     selected = [publication._period(universe.c.month, month, metric_scope)]
     matching = select(displayed.c.statement_id).where(displayed.c.statement_id.is_not(None))

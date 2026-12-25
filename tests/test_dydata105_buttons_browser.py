@@ -256,7 +256,7 @@ def test_dydata105_store_confirm_invoice_lifecycle_and_replacement_real_readback
         session.add(DimStore(store_id=key, store_name="合成开票闭环" + suffix, is_active=True))
         session.add(SettlementStatement(
             statement_id=key, store_id=key, statement_month="2026-09", version_no=1,
-            is_current=True, statement_status=1, promotion_original_fee_cent=12345,
+            is_current=True, statement_status=2, promotion_original_fee_cent=12345,
             promotion_net_fee_cent=12345, promotion_adjustment_fee_cent=0,
             management_original_fee_cent=6789, management_net_fee_cent=6789,
             management_adjustment_fee_cent=0, store_name_snapshot="合成开票闭环" + suffix,
@@ -274,8 +274,7 @@ def test_dydata105_store_confirm_invoice_lifecycle_and_replacement_real_readback
             management_adjustment_fee_cent=0, management_net_fee_cent=6789,
             projection_run_id=f"{key}-projection",
         ))
-        # UI confirmation protects this bill for subsequent module tests. Its
-        # immutable lines/entries must already explain the unchanged header.
+        # Immutable lines and entries explain the published bill before invoicing.
         for direction, amount in ((1, 12345), (2, 6789)):
             source_id = f"{key}-fee-{direction}"
             line_id = f"{key}-line-{direction}"
@@ -328,22 +327,11 @@ def test_dydata105_store_confirm_invoice_lifecycle_and_replacement_real_readback
             assert {"2026-09", previous_month} <= set(choices)
         page.goto(vite_live_admin_api_base_url + f"/settlement?storeId={key}&month=2026-09")
         for direction in ("推广服务费", "管理服务费"):
-            page.get_by_role("button", name="确认" + direction, exact=True).click()
-            dialog = page.get_by_role("dialog")
-            dialog.get_by_role("button", name="返回查看", exact=True).click()
-            expect(page.get_by_role("dialog")).to_have_count(0)
-            with factory() as session:
-                direction_code = 1 if direction == "推广服务费" else 2
-                assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation).where(
-                    SettlementStatementConfirmation.statement_id == key,
-                    SettlementStatementConfirmation.fee_direction == direction_code)) == 0
-            page.get_by_role("button", name="确认" + direction, exact=True).click()
-            with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/confirmations")) as pending:
-                page.get_by_role("dialog").get_by_role("button", name="确认提交", exact=True).click()
-            assert pending.value.status == 200, pending.value.text()
+            expect(page.get_by_role("button", name="确认" + direction, exact=True)).to_have_count(0)
+        expect(page.get_by_role("link", name="进入推广费开票", exact=True)).to_be_visible()
         with factory() as session:
-            confirmations = list(session.scalars(select(SettlementStatementConfirmation).where(SettlementStatementConfirmation.statement_id == key)))
-            assert {row.confirmed_amount_cent for row in confirmations} == {12345, 6789}
+            assert not session.scalar(select(SettlementStatementConfirmation).where(
+                SettlementStatementConfirmation.statement_id == key))
         for tab in ("管理费明细", "推广费明细"):
             page.get_by_role("tab", name=tab, exact=True).click()
             expect(page.get_by_role("tab", name=tab, exact=True)).to_have_attribute("aria-selected", "true")
@@ -377,7 +365,7 @@ def test_dydata105_store_confirm_invoice_lifecycle_and_replacement_real_readback
         metadata_request = page.expect_request(lambda request: request.url.endswith("/api/v1/meta/filters")) if delay_metadata else nullcontext()
         with metadata_request:
             page.get_by_role("link", name="进入推广费开票", exact=True).click()
-        expect(page.get_by_role("heading", name="开票确认", exact=True, level=1)).to_be_visible()
+        expect(page.get_by_role("heading", name="推广费发票登记", exact=True, level=1)).to_be_visible()
         invoice_info = page.locator(".store-finance-invoice-info")
         if delay_metadata:
             assert not early_bill_requests
@@ -455,7 +443,7 @@ def test_dydata105_store_confirm_invoice_lifecycle_and_replacement_real_readback
                 page.get_by_role("button", name=event_label, exact=True).click()
         assert lifecycle.value.status == 200, lifecycle.value.text()
         page.remove_listener("dialog", accept_native)
-        expect(page.get_by_role("heading", name="开票确认", exact=True, level=1)).to_be_visible()
+        expect(page.get_by_role("heading", name="推广费发票登记", exact=True, level=1)).to_be_visible()
         page.get_by_role("button", name="重新加载释放账期", exact=True).click()
         if delay_metadata:
             release_invoice_metadata()

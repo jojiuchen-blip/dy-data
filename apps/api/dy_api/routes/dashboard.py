@@ -70,6 +70,8 @@ from apps.api.dy_api.finance_dispute_detection import (
     finance_dispute_detection_item,
     run_finance_dispute_detection_job,
 )
+from apps.api.dy_api.invoice_basis import invoice_basis
+from src.dy_data.billing_dates import settlement_processing_month
 from apps.api.dy_api.models import (
     DimSkuProductRule,
     DimStore,
@@ -330,8 +332,8 @@ FINANCE_ORDER_DETAIL_DEFINITIONS.update(
         "rejectionReason": {"source": "invoice_status_event.result_reason", "description": "推广服务费厂端不通过原因。"},
         "importedAt": {"source": "invoice_record.registered_at", "description": "管理服务费结果导入系统的时间。"},
         "settlementStatus": {
-            "source": "settlement_statement_confirmation.confirmed_amount_cent + invoice_record.factory_deduction_amount_cent",
-            "description": "管理服务费仅在厂家扣减金额与已确认应扣金额全额匹配时为已结算。",
+            "source": "invoice_record.invoice_amount_cent + invoice_record.factory_deduction_amount_cent",
+            "description": "管理服务费在厂端扣减金额与有效账单应扣金额全额匹配时为已结算。",
         },
         "factoryDeductionDate": {"source": "invoice_record.factory_deduction_date", "description": "管理服务费厂家扣款日期。"},
         "factoryDeductionAmountCent": {"source": "invoice_record.factory_deduction_amount_cent", "description": "管理服务费厂家扣款金额，单位为分。"},
@@ -987,76 +989,12 @@ def confirm_store_settlement(
     store=Depends(get_data_store),
 ):
     session = _billing_session(store, request)
-    statement = _get_billing_statement(session, statement_id, request, for_update=True)
+    statement = _get_billing_statement(session, statement_id, request)
     _require_billing_store_scope(current_user, statement.store_id, request)
-    parsed = _parse_confirmation_payload(payload, request)
-    key_hash = _billing_idempotency_key_hash(idempotency_key, request)
-    payload_hash = _canonical_billing_sha256(parsed)
-    replay = session.scalar(
-        select(SettlementStatementConfirmation).where(
-            SettlementStatementConfirmation.idempotency_key_hash == key_hash
-        )
+    _raise_reporting_error(
+        request, status.HTTP_410_GONE, "STATEMENT_CONFIRMATION_RETIRED",
+        "门店无需确认账单。正式出账后可直接登记推广服务费发票。",
     )
-    if replay is not None:
-        if replay.statement_id != statement.statement_id or replay.request_payload_sha256 != payload_hash:
-            _raise_reporting_error(
-                request,
-                status.HTTP_409_CONFLICT,
-                "IDEMPOTENCY_KEY_REUSED",
-                "Idempotency-Key 已用于不同请求",
-            )
-        return _reporting_success(request, _confirmation_item(replay, statement))
-
-    if not statement.is_current or statement.version_no != parsed["read_version"]:
-        _raise_statement_version_conflict(request, statement)
-    direction = parsed["fee_direction"]
-    expected_amount = _statement_confirmable_amounts(session, statement)[direction]
-    if parsed["confirmed_amount_cent"] != expected_amount:
-        _raise_reporting_error(
-            request,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "VALIDATION_FAILED",
-            "确认金额必须等于当前账单净额",
-            field="confirmedAmountCent",
-        )
-    existing = session.scalar(
-        select(SettlementStatementConfirmation).where(
-            SettlementStatementConfirmation.statement_id == statement.statement_id,
-            SettlementStatementConfirmation.fee_direction
-            == CONFIRMATION_DIRECTION_TO_DB[direction],
-        )
-    )
-    if existing is not None:
-        _raise_reporting_error(
-            request,
-            status.HTTP_409_CONFLICT,
-            "CONFIRMATION_ALREADY_RECORDED",
-            "该费用方向已确认",
-        )
-    now = utcnow()
-    confirmation = SettlementStatementConfirmation(
-        confirmation_id=f"confirmation-{uuid4().hex}",
-        statement_id=statement.statement_id,
-        fee_direction=CONFIRMATION_DIRECTION_TO_DB[direction],
-        confirmation_status=1,
-        confirmed_amount_cent=expected_amount,
-        confirmed_by=current_user.username,
-        confirmed_at=now,
-        idempotency_key_hash=key_hash,
-        request_payload_sha256=payload_hash,
-    )
-    session.add(confirmation)
-    try:
-        session.commit()
-    except IntegrityError:
-        session.rollback()
-        _raise_reporting_error(
-            request,
-            status.HTTP_409_CONFLICT,
-            "CONFIRMATION_ALREADY_RECORDED",
-            "该费用方向已确认或幂等键已被使用",
-        )
-    return _reporting_success(request, _confirmation_item(confirmation, statement))
 
 
 @router.get("/store-settlements/{statement_id}/disputes")
@@ -3674,6 +3612,7 @@ def get_promotion_invoice_detail(
                     "statement_id": row.statement_id,
                     "statement_month": row.statement_month,
                     "settlement_batch_month": row.settlement_batch_month,
+                    "settlement_processing_month": settlement_processing_month(row.settlement_batch_month),
                     "allocated_amount_cent": row.allocated_amount_cent,
                     "is_current": row.is_current,
                 }
@@ -3989,18 +3928,6 @@ def register_promotion_invoice(
         )
         list(
             session.scalars(
-                select(SettlementStatementConfirmation)
-                .where(
-                    SettlementStatementConfirmation.statement_id.in_(
-                        selected_statement_ids_for_lock
-                    ),
-                    SettlementStatementConfirmation.fee_direction == 1,
-                )
-                .with_for_update()
-            )
-        )
-        list(
-            session.scalars(
                 select(PromotionInvoiceAllocation)
                 .where(
                     PromotionInvoiceAllocation.store_id == parsed["store_id"],
@@ -4053,21 +3980,12 @@ def register_promotion_invoice(
                 or statement.statement_month != item["statement_month"]
                 or statement.version_no != item["read_version"]):
             _raise_statement_version_conflict(request, statement)
-        confirmed = session.scalar(select(SettlementStatementConfirmation).where(
-            SettlementStatementConfirmation.statement_id == statement.statement_id,
-            SettlementStatementConfirmation.fee_direction == 1,
-            SettlementStatementConfirmation.confirmation_status == 1,
-        ))
-        if confirmed is None:
-            _raise_reporting_error(request, status.HTTP_422_UNPROCESSABLE_ENTITY, "VALIDATION_FAILED", "每个账期必须有当前有效推广费确认", field="allocations")
+        visibility = session.get(SettlementStatementVisibility, statement.statement_id)
         invoice_date_floor_candidates = [
-            value
-            for value in (
-                confirmed.confirmed_at,
-                statement.confirmed_at,
+            value for value in (
                 statement.locked_at,
-            )
-            if value is not None
+                visibility.first_visible_at if visibility and not statement.locked_at else None,
+            ) if value is not None
         ]
         if invoice_date_floor_candidates:
             invoice_date_floor = max(
@@ -4079,7 +3997,7 @@ def register_promotion_invoice(
                     request,
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     "VALIDATION_FAILED",
-                    "开票日期不得早于账单确认或锁账日期",
+                    "开票日期不得早于账单锁定或正式发布日",
                     field="invoiceDate",
                 )
         occupied = session.scalar(select(PromotionInvoiceAllocation).where(
@@ -4541,9 +4459,9 @@ def export_admin_finance_invoices(
             "effective_sap_code",
             "statement_id",
             "statement_month",
-            "settlement_batch_month",
+            "settlement_processing_month" if chinese_download(request) else "settlement_batch_month",
             "statement_amount_cent",
-            "confirmed_amount_cent",
+            *([] if chinese_download(request) else ["confirmed_amount_cent"]),
             "invoice_number",
             "invoice_date",
             "invoice_amount_cent",
@@ -5866,7 +5784,7 @@ def export_admin_finance_stores(
             "effective_sap_updated_by",
             "effective_sap_updated_at",
             "statement_total_cent",
-            "confirmed_amount_cent",
+            *([] if chinese_download(request) else ["confirmed_amount_cent"]),
             "pending_invoice_amount_cent",
             "issued_amount_cent",
             "settled_or_deducted_amount_cent",
@@ -5877,7 +5795,8 @@ def export_admin_finance_stores(
             "finance_imported_sap_code": "财务导入SAP编码", "effective_sap_code": "有效SAP编码",
             "effective_sap_version": "有效SAP版本", "effective_sap_updated_by": "最近操作人",
             "effective_sap_updated_at": "最近更新时间", "statement_total_cent": "账单总额（分）",
-            "confirmed_amount_cent": "已确认金额（分）", "pending_invoice_amount_cent": "待开票金额（分）",
+            "confirmed_amount_cent": "已确认金额（分）",
+            "pending_invoice_amount_cent": "待开票金额（分）",
             "issued_amount_cent": "已开票金额（分）", "settled_or_deducted_amount_cent": "已结算或扣款金额（分）",
         },
     )
@@ -6698,10 +6617,7 @@ def _promotion_invoice_carryforward_projection(
         .exists()
     )
     conditions = [
-        SettlementStatement.is_current.is_(True),
-        SettlementStatement.statement_month >= FORMAL_PERIOD_START_MONTH,
-        SettlementStatementConfirmation.fee_direction == 1,
-        SettlementStatementConfirmation.confirmation_status == 1,
+        _visible_billing_statement_condition(),
         ~effective_period_allocation_exists,
     ]
     if store_id is not None:
@@ -6710,29 +6626,10 @@ def _promotion_invoice_carryforward_projection(
         conditions.append(SettlementStatement.store_id.in_(store_ids))
     if statement_ids is not None:
         conditions.append(SettlementStatement.statement_id.in_(statement_ids))
-    rows = list(
-        session.execute(
-            select(SettlementStatement, SettlementStatementConfirmation, SettlementStatementBalance)
-            .join(
-                SettlementStatementConfirmation,
-                SettlementStatementConfirmation.statement_id
-                == SettlementStatement.statement_id,
-            )
-            .outerjoin(SettlementStatementBalance, and_(
-                SettlementStatementBalance.statement_id == SettlementStatement.statement_id,
-                SettlementStatementBalance.fee_direction == 1,
-            ))
-            .where(*conditions)
-            .order_by(
-                SettlementStatement.store_id,
-                SettlementStatement.statement_month,
-                SettlementStatement.statement_id,
-            )
-        ).all()
-    )
+    rows = invoice_basis(session, 1, conditions)
     rows_by_store: dict[
         str,
-        list[tuple[SettlementStatement, SettlementStatementConfirmation]],
+        list[tuple[SettlementStatement, int]],
     ] = {}
 
     projection: dict[str, dict] = {}
@@ -6740,7 +6637,7 @@ def _promotion_invoice_carryforward_projection(
 
     def add_group(
         member_rows: list[
-            tuple[SettlementStatement, SettlementStatementConfirmation]
+            tuple[SettlementStatement, int]
         ],
         *,
         invoiceable_amount_cent: int,
@@ -6757,10 +6654,10 @@ def _promotion_invoice_carryforward_projection(
             {
                 "statementId": statement.statement_id,
                 "statementVersion": statement.version_no,
-                "confirmationId": confirmation.confirmation_id,
-                "confirmationStatus": confirmation.confirmation_status,
+                "amountCent": amount,
+                "openingBalanceCent": balance.opening_balance_cent if balance else None,
             }
-            for statement, confirmation in ordered_members
+            for statement, amount in ordered_members
         ]
         digest = sha256(
             json.dumps(
@@ -6785,61 +6682,60 @@ def _promotion_invoice_carryforward_projection(
             "required_statement_ids": required_statement_ids,
             "invoiceable_amount_cent": invoiceable_amount_cent,
             "positive_amount_cent": max(balance.period_net_fee_cent, 0) if balance else sum(
-                max(confirmation.confirmed_amount_cent, 0)
-                for _, confirmation in ordered_members
+                max(amount, 0)
+                for _, amount in ordered_members
             ),
             "negative_amount_cent": balance.opening_balance_cent + min(balance.period_net_fee_cent, 0) if balance else sum(
-                min(confirmation.confirmed_amount_cent, 0)
-                for _, confirmation in ordered_members
+                min(amount, 0)
+                for _, amount in ordered_members
             ),
             "closing_month": closing_month,
         }
         groups.append(group)
         chronological_total = 0
-        for statement, confirmation in ordered_members:
-            chronological_total += confirmation.confirmed_amount_cent
+        for statement, amount in ordered_members:
+            chronological_total += amount
             projection[statement.statement_id] = {
                 **group,
                 "statement_id": statement.statement_id,
                 "statement_month": statement.statement_month,
                 "statement_version": statement.version_no,
-                "confirmation_id": confirmation.confirmation_id,
-                "confirmed_amount_cent": confirmation.confirmed_amount_cent,
-                "allocated_amount_cent": invoiceable_amount_cent if balance else confirmation.confirmed_amount_cent,
+                "statement_amount_cent": amount,
+                "allocated_amount_cent": invoiceable_amount_cent if balance else amount,
                 "carryforward_balance_cent": balance.closing_balance_cent if balance else min(chronological_total, 0),
             }
 
-    for statement, confirmation, balance in rows:
+    for statement, amount, balance in rows:
         if balance is None:
-            rows_by_store.setdefault(statement.store_id, []).append((statement, confirmation))
+            rows_by_store.setdefault(statement.store_id, []).append((statement, amount))
         else:
-            if confirmation.confirmed_amount_cent != balance.period_net_fee_cent:
+            if amount != balance.period_net_fee_cent:
                 continue
-            add_group([(statement, confirmation)], invoiceable_amount_cent=max(balance.net_due_cent, 0),
+            add_group([(statement, amount)], invoiceable_amount_cent=max(balance.net_due_cent, 0),
                       balance=balance)
 
     for store_rows in rows_by_store.values():
         negative_rows = [
-            row for row in store_rows if row[1].confirmed_amount_cent < 0
+            row for row in store_rows if row[1] < 0
         ]
         positive_rows = [
-            row for row in store_rows if row[1].confirmed_amount_cent > 0
+            row for row in store_rows if row[1] > 0
         ]
         pending_rows: list[
-            tuple[SettlementStatement, SettlementStatementConfirmation]
+            tuple[SettlementStatement, int]
         ] = []
         running_balance = 0
-        for statement, confirmation in negative_rows:
-            pending_rows.append((statement, confirmation))
-            running_balance += confirmation.confirmed_amount_cent
+        for statement, amount in negative_rows:
+            pending_rows.append((statement, amount))
+            running_balance += amount
 
         positive_index = 0
         if pending_rows:
             while positive_index < len(positive_rows):
-                statement, confirmation = positive_rows[positive_index]
+                statement, amount = positive_rows[positive_index]
                 positive_index += 1
-                pending_rows.append((statement, confirmation))
-                running_balance += confirmation.confirmed_amount_cent
+                pending_rows.append((statement, amount))
+                running_balance += amount
                 if running_balance > 0:
                     add_group(
                         pending_rows,
@@ -6854,10 +6750,10 @@ def _promotion_invoice_carryforward_projection(
                     invoiceable_amount_cent=0,
                 )
 
-        for statement, confirmation in positive_rows[positive_index:]:
+        for statement, amount in positive_rows[positive_index:]:
             add_group(
-                [(statement, confirmation)],
-                invoiceable_amount_cent=confirmation.confirmed_amount_cent,
+                [(statement, amount)],
+                invoiceable_amount_cent=amount,
             )
 
     return projection, groups
@@ -7782,8 +7678,8 @@ def _append_management_amount_errors(
                 business_key,
                 "businessKey",
                 business_key,
-                "未找到当前账期有效的管理服务费确认",
-                "先完成对应账期管理服务费确认",
+                "该账期暂无可开票的管理服务费账单",
+                "请核对正式发布、异议和暂缓状态",
             )
         )
     elif projected_period is not None and projected_period["invoice_id"] is not None:
@@ -8506,12 +8402,6 @@ def _commit_management_factory_result_row(
             "管理服务费账期不存在当前账单",
             field="businessKey",
         )
-    list(session.scalars(
-        select(SettlementStatementConfirmation).where(
-            SettlementStatementConfirmation.statement_id == statement.statement_id,
-            SettlementStatementConfirmation.fee_direction == 2,
-        ).with_for_update().execution_options(populate_existing=True)
-    ))
     _revalidate_finance_import_row(session, batch=batch, row=row, request=request)
     _, carryforward_applications = _management_invoiceable_projection(
         session,
@@ -9010,7 +8900,7 @@ def _finance_invoice_search_condition(q: str, invoice_number_column):
 
 
 def _promotion_finance_collection_query(
-    *, month: str, metric_scope: str, store_id: str | None,
+    session, *, month: str, metric_scope: str, store_id: str | None,
     q: str | None, invoice_status: int | None,
     scope_store_ids: tuple[str, ...] | None = None,
 ):
@@ -9025,10 +8915,9 @@ def _promotion_finance_collection_query(
     if scope_store_ids is not None:
         conditions.append(SettlementStatement.store_id.in_(scope_store_ids))
     if invoice_status == 1:
-        conditions.append(or_(
-            PromotionInvoice.invoice_id.is_(None),
-            PromotionInvoice.invoice_status.in_((1, 4)),
-        ))
+        conditions.append(SettlementStatement.statement_id.in_(_invoiceable_ids(
+            session, "PROMOTION", month=month, store_id=store_id, store_ids=scope_store_ids,
+        )))
     elif invoice_status is not None:
         conditions.append(PromotionInvoice.invoice_status == invoice_status)
     if q and q.strip():
@@ -9049,7 +8938,7 @@ def _promotion_finance_collection_query(
 
 
 def _management_invoice_collection_query(
-    *,
+    session, *,
     month: str,
     metric_scope: str,
     store_id: str | None,
@@ -9058,7 +8947,7 @@ def _management_invoice_collection_query(
     include_history: bool,
     scope_store_ids: tuple[str, ...] | None = None,
 ):
-    """Select computed management statements, with optional confirmation/invoice."""
+    """Include current bills and restrict pending to invoiceable management balances."""
 
     invoice_join = [
         InvoiceRecord.statement_id == SettlementStatement.statement_id,
@@ -9080,9 +8969,9 @@ def _management_invoice_collection_query(
     if scope_store_ids is not None:
         conditions.append(SettlementStatement.store_id.in_(scope_store_ids))
     if invoice_status == 1:
-        conditions.append(InvoiceRecord.invoice_id.is_(None))
-        # An unconfirmed statement is visible in All, but is not invoice-ready.
-        conditions.append(SettlementStatementConfirmation.confirmation_status == 1)
+        conditions.append(SettlementStatement.statement_id.in_(_invoiceable_ids(
+            session, "MANAGEMENT", month=month, store_id=store_id, store_ids=scope_store_ids,
+        )))
     elif invoice_status is not None:
         conditions.append(InvoiceRecord.invoice_id.is_not(None))
     normalized_q = (q or "").strip()
@@ -9095,20 +8984,12 @@ def _management_invoice_collection_query(
     return (
         select(InvoiceRecord, SettlementStatement)
         .select_from(SettlementStatement)
-        .outerjoin(
-            SettlementStatementConfirmation,
-            and_(
-                SettlementStatementConfirmation.statement_id == SettlementStatement.statement_id,
-                SettlementStatementConfirmation.fee_direction == 2,
-                SettlementStatementConfirmation.confirmation_status == 1,
-            ),
-        )
         .outerjoin(InvoiceRecord, and_(*invoice_join))
         .where(*conditions)
         .order_by(
             func.coalesce(
                 InvoiceRecord.registered_at,
-                SettlementStatementConfirmation.confirmed_at,
+                SettlementStatement.created_at,
             ).desc(),
             SettlementStatement.statement_id,
             InvoiceRecord.invoice_id,
@@ -9133,12 +9014,12 @@ def _finance_summary_filtered_statement_ids(
     if not (q or "").strip() and invoice_status is None and scope_store_ids is None:
         return None
     if fee_direction == "PROMOTION":
-        query = _promotion_finance_collection_query(
+        query = _promotion_finance_collection_query(session,
             month=month, metric_scope=metric_scope, store_id=store_id,
             q=q, invoice_status=invoice_status, scope_store_ids=scope_store_ids,
         )
     else:
-        query = _management_invoice_collection_query(
+        query = _management_invoice_collection_query(session,
             month=month, metric_scope=metric_scope, store_id=store_id,
             q=q, invoice_status=invoice_status, include_history=False,
             scope_store_ids=scope_store_ids,
@@ -9172,6 +9053,16 @@ def _finance_statement_conditions(
     return conditions
 
 
+def _invoiceable_ids(session, direction, *, month=None, store_id=None, store_ids=None, statement_ids=None):
+    """Use the same eligible period groups for pending filters and registration."""
+    options = dict(store_id=store_id, store_ids=store_ids, statement_ids=statement_ids)
+    if direction == "PROMOTION":
+        projection, _ = _promotion_invoice_carryforward_projection(session, **options)
+        return {key for key, row in projection.items() if row["invoiceable_amount_cent"] > 0}
+    periods, _ = _management_invoiceable_projection(session, through_month=month, **options)
+    return {row["statement_id"] for row in periods if row["invoiceable_amount_cent"] > 0}
+
+
 def _management_invoiceable_projection(
     session,
     *,
@@ -9183,17 +9074,14 @@ def _management_invoiceable_projection(
 ) -> tuple[list[dict], list[dict]]:
     """Project management invoiceable periods and signed carry-forward applications.
 
-    Current confirmed management amounts are evaluated per store in business-month
+    Published management amounts are evaluated per store in business-month
     order. Current completed management invoices lock their own period out of the
     candidate pool; negative periods then offset the earliest still-uninvoiced
     positive balance, while any remainder is carried to future positive periods.
     """
 
     conditions = [
-        SettlementStatement.is_current.is_(True),
-        SettlementStatement.statement_month >= FORMAL_PERIOD_START_MONTH,
-        SettlementStatementConfirmation.fee_direction == 2,
-        SettlementStatementConfirmation.confirmation_status == 1,
+        _visible_billing_statement_condition(),
     ]
     if store_id is not None:
         conditions.append(SettlementStatement.store_id == store_id)
@@ -9203,26 +9091,7 @@ def _management_invoiceable_projection(
         conditions.append(SettlementStatement.statement_month <= through_month)
     if statement_ids is not None:
         conditions.append(SettlementStatement.statement_id.in_(statement_ids))
-    statement_rows = list(
-        session.execute(
-            select(SettlementStatement, SettlementStatementConfirmation, SettlementStatementBalance)
-            .join(
-                SettlementStatementConfirmation,
-                SettlementStatementConfirmation.statement_id
-                == SettlementStatement.statement_id,
-            )
-            .outerjoin(SettlementStatementBalance, and_(
-                SettlementStatementBalance.statement_id == SettlementStatement.statement_id,
-                SettlementStatementBalance.fee_direction == 2,
-            ))
-            .where(*conditions)
-            .order_by(
-                SettlementStatement.store_id,
-                SettlementStatement.statement_month,
-                SettlementStatement.statement_id,
-            )
-        ).all()
-    )
+    statement_rows = invoice_basis(session, 2, conditions)
     if not statement_rows:
         return [], []
 
@@ -9286,13 +9155,13 @@ def _management_invoiceable_projection(
     pending_positives: list[dict] = []
     pending_negatives: list[dict] = []
 
-    for statement, confirmation, balance in statement_rows:
+    for statement, period_amount, balance in statement_rows:
         if statement.store_id != current_store_id:
             current_store_id = statement.store_id
             pending_positives = []
             pending_negatives = []
 
-        confirmed_amount = int(confirmation.confirmed_amount_cent or 0)
+        confirmed_amount = int(period_amount)
         current_invoice = invoices_by_statement.get(statement.statement_id)
         period = {
             "store_id": statement.store_id,
@@ -9515,15 +9384,6 @@ def _finance_summary_metrics(
         ),
         direction_code=direction_code,
     )
-    pending_confirmation_total = (
-        monthly_confirmation_total
-        if metric_scope == "MONTH"
-        else _finance_confirmation_total(
-            session,
-            statement_conditions=statement_conditions,
-            direction_code=direction_code,
-        )
-    )
     # Row filters select displayed statements, not the prior-period inputs
     # needed to calculate their balance. Keep history within selected stores.
     carry_store_ids = None if statement_ids is None else tuple(session.scalars(
@@ -9656,7 +9516,6 @@ def _finance_summary_metrics(
         )
 
     confirmed_amount = int(monthly_confirmation_total or 0)
-    pending_confirmation_amount = int(pending_confirmation_total or 0)
     issued_amount = int(issued_total or 0)
     return {
         "statement_total_cent": int(statement_total or 0),
@@ -10080,42 +9939,6 @@ def _statement_line_item(line: SettlementStatementLine) -> dict:
     }
 
 
-def _parse_confirmation_payload(payload: dict, request: Request) -> dict:
-    fee_direction = payload.get("feeDirection")
-    confirmed_amount = payload.get("confirmedAmountCent")
-    read_version = payload.get("readVersion")
-    if not isinstance(fee_direction, str):
-        _raise_reporting_error(
-            request,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "VALIDATION_FAILED",
-            "feeDirection 为必填项",
-            field="feeDirection",
-        )
-    direction = _normalize_billing_direction(fee_direction, request)
-    if isinstance(confirmed_amount, bool) or not isinstance(confirmed_amount, int):
-        _raise_reporting_error(
-            request,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "VALIDATION_FAILED",
-            "confirmedAmountCent 必须为整数",
-            field="confirmedAmountCent",
-        )
-    if isinstance(read_version, bool) or not isinstance(read_version, int) or read_version < 1:
-        _raise_reporting_error(
-            request,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "VALIDATION_FAILED",
-            "readVersion 必须为正整数",
-            field="readVersion",
-        )
-    return {
-        "fee_direction": direction,
-        "confirmed_amount_cent": confirmed_amount,
-        "read_version": read_version,
-    }
-
-
 def _billing_idempotency_key_hash(value: str | None, request: Request) -> str:
     normalized = (value or "").strip()
     if not 16 <= len(normalized) <= 128:
@@ -10135,20 +9958,6 @@ def _canonical_billing_sha256(value: dict) -> str:
             "utf-8"
         )
     ).hexdigest()
-
-
-def _confirmation_item(
-    confirmation: SettlementStatementConfirmation, statement: SettlementStatement
-) -> dict:
-    return {
-        "confirmation_id": confirmation.confirmation_id,
-        "status": CONFIRMATION_STATUS_NAMES[confirmation.confirmation_status],
-        "confirmed_amount_cent": confirmation.confirmed_amount_cent,
-        "confirmed_at": confirmation.confirmed_at,
-        "statement_id": statement.statement_id,
-        "version_no": statement.version_no,
-        "is_current": statement.is_current,
-    }
 
 
 def _lock_dispute_mutation(session, dispute: SettlementDispute, request: Request) -> SettlementDispute:
@@ -10535,11 +10344,6 @@ def _create_dispute_statement_version(
 
     new_statement_id = f"statement-{uuid4().hex}"
     operated_at = utcnow()
-    from src.dy_data.billing_dates import confirmation_due_at
-
-    # Historical bills stay overdue even when corrected on the first six days
-    # of a later month. The boundary belongs to the bill's Shanghai month.
-    should_auto_confirm = operated_at >= confirmation_due_at(current_statement.statement_month)
     current_statement.is_current = False
     session.flush()
     new_statement = SettlementStatement(
@@ -10549,7 +10353,7 @@ def _create_dispute_statement_version(
         version_no=current_statement.version_no + 1,
         is_current=True,
         supersedes_statement_id=current_statement.statement_id,
-        statement_status=3 if should_auto_confirm else 2,
+        statement_status=2,
         promotion_original_fee_cent=current_statement.promotion_original_fee_cent,
         promotion_adjustment_fee_cent=(
             current_statement.promotion_adjustment_fee_cent
@@ -10568,8 +10372,6 @@ def _create_dispute_statement_version(
             current_statement.management_net_fee_cent
             + (adjustment_amount_cent if dispute.fee_direction == 2 else 0)
         ),
-        confirmed_by="system:auto-confirmation" if should_auto_confirm else None,
-        confirmed_at=operated_at if should_auto_confirm else None,
         locked_by=None,
         locked_at=None,
         lock_version=uuid4().hex,
@@ -10795,28 +10597,6 @@ def _create_dispute_statement_version(
             "STATEMENT_SNAPSHOT_INCONSISTENT",
             "调整后的账单头与汇总行金额不一致",
         )
-    if should_auto_confirm:
-        session.add(
-            SettlementStatementConfirmation(
-                confirmation_id=f"confirmation-dispute-{uuid4().hex}",
-                statement_id=new_statement_id,
-                fee_direction=dispute.fee_direction,
-                confirmation_status=1,
-                confirmed_amount_cent=expected_total,
-                confirmed_by="system:auto-confirmation",
-                confirmed_at=operated_at,
-                idempotency_key_hash=sha256(
-                    f"dispute-auto-confirmation-{dispute.dispute_id}".encode("utf-8")
-                ).hexdigest(),
-                request_payload_sha256=_canonical_billing_sha256(
-                    {
-                        "disputeId": dispute.dispute_id,
-                        "resolutionNote": resolution_note,
-                        "versionNo": new_statement.version_no,
-                    }
-                ),
-            )
-        )
     return new_statement
 
 
@@ -10861,6 +10641,7 @@ def _promotion_invoice_item(
         "statement_id": allocation.statement_id,
         "statement_month": allocation.statement_month,
         "settlement_batch_month": allocation.settlement_batch_month,
+        "settlement_processing_month": settlement_processing_month(allocation.settlement_batch_month),
         "allocated_amount_cent": allocation.allocated_amount_cent,
     }
 
@@ -11467,7 +11248,9 @@ def _admin_promotion_invoice_item(
         **invoice_item,
         "processing_status": (
             "SUBMITTED" if invoice is not None else
-            "PENDING_SUBMISSION" if confirmed else "PENDING_CONFIRMATION"
+            "PENDING_SUBMISSION" if statement.statement_id in _invoiceable_ids(
+                session, "MANAGEMENT", store_id=statement.store_id, month=statement.statement_month,
+            ) else "NOT_INVOICEABLE"
         ),
         "store_name": statement.store_name_snapshot,
         "effective_sap_code": sap_state["effective_sap_code"],
@@ -11516,7 +11299,9 @@ def _admin_management_invoice_item(
         **invoice_item,
         "processing_status": (
             "SUBMITTED" if invoice is not None else
-            "PENDING_SUBMISSION" if confirmed else "PENDING_CONFIRMATION"
+            "PENDING_SUBMISSION" if statement.statement_id in _invoiceable_ids(
+                session, "PROMOTION", store_id=statement.store_id,
+            ) else "NOT_INVOICEABLE"
         ),
         "store_name": statement.store_name_snapshot,
         "effective_sap_code": sap_state["effective_sap_code"],
@@ -11563,6 +11348,9 @@ def _store_promotion_invoice_status_item(
     item["settlement_batch_month"] = "、".join(
         sorted({row.settlement_batch_month for row in allocations})
     )
+    item["settlement_processing_month"] = "、".join(
+        sorted({settlement_processing_month(row.settlement_batch_month) for row in allocations})
+    )
     item["allocated_amount_cent"] = sum(
         row.allocated_amount_cent for row in allocations
     )
@@ -11602,6 +11390,7 @@ def _promotion_invoice_header_item(session, invoice: PromotionInvoice) -> dict:
             "statement_id": allocation.statement_id,
             "statement_month": allocation.statement_month,
             "settlement_batch_month": allocation.settlement_batch_month,
+            "settlement_processing_month": settlement_processing_month(allocation.settlement_batch_month),
             "allocated_amount_cent": allocation.allocated_amount_cent,
         } for allocation in allocations],
     }
@@ -11968,19 +11757,11 @@ def _finance_order_details_query(filters: dict):
         .correlate(PromotionInvoice)
         .scalar_subquery()
     )
-    management_confirmed_amount = (
-        select(SettlementStatementConfirmation.confirmed_amount_cent)
-        .where(
-            SettlementStatementConfirmation.statement_id
-            == SettlementStatement.statement_id,
-            SettlementStatementConfirmation.fee_direction
-            == CONFIRMATION_DIRECTION_TO_DB["MANAGEMENT"],
-            SettlementStatementConfirmation.confirmation_status == 1,
-        )
-        .correlate(SettlementStatement)
-        .scalar_subquery()
-    )
+    # An accepted factory invoice carries the amount validated at import,
+    # including any negative carry-forward. Historical confirmations are audit only.
+    management_confirmed_amount = InvoiceRecord.invoice_amount_cent
     management_fully_deducted = and_(
+        InvoiceRecord.invoice_status == 3,
         management_confirmed_amount.is_not(None),
         InvoiceRecord.factory_deduction_amount_cent.is_not(None),
         InvoiceRecord.factory_deduction_amount_cent
@@ -12137,7 +11918,8 @@ def _finance_order_detail_item(row, direction: str) -> dict:
     management_confirmed_amount = values["management_confirmed_amount_cent"]
     management_deduction_amount = values["factory_deduction_amount_cent"]
     management_is_settled = (
-        management_confirmed_amount is not None
+        management_status == 3
+        and management_confirmed_amount is not None
         and management_deduction_amount is not None
         and management_confirmed_amount == management_deduction_amount
     )
@@ -12304,12 +12086,14 @@ def _normalize_invoice_status(
     request: Request,
     *,
     fee_direction: str,
+    submitted_only: bool = False,
 ) -> int | None:
     if value is None:
         return None
     normalized = value.upper()
     allowed = (
         {
+            "PENDING_INVOICE",
             "SUBMITTED_PENDING_FACTORY_REVIEW",
             "APPROVED_SETTLED",
             "REJECTED_REUPLOAD",
@@ -12317,6 +12101,8 @@ def _normalize_invoice_status(
         if fee_direction == "PROMOTION"
         else {"PENDING_INVOICE", "APPROVED_SETTLED"}
     )
+    if submitted_only:
+        allowed.discard("PENDING_INVOICE")
     _validate_enum(normalized, allowed, "invoiceStatus", request)
     return _invoice_status_db(normalized)
 
@@ -12342,7 +12128,7 @@ def _promotion_invoice_settlement_batch_month(value: datetime) -> str:
 
 
 def _promotion_invoice_amounts(total_cent: int) -> dict[str, int]:
-    """Split confirmed tax-inclusive cents at 6%, rounding net half up once."""
+    """Split eligible tax-inclusive cents at 6%, rounding net half up once."""
     denominator = 100 + PROMOTION_INVOICE_TAX_RATE_PERCENT
     net_cent = (total_cent * 100 + denominator // 2) // denominator
     return {

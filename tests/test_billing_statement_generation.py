@@ -7,7 +7,6 @@ import os
 import re
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -269,7 +268,7 @@ def test_empty_captured_slot_replaces_pending_bill_with_zero(db_session):
 
 
 @pytest.mark.parametrize("operation", ["confirmations", "disputes"])
-def test_confirmation_api_locks_and_refreshes_statement_before_writing(db_session, monkeypatch, operation):
+def test_only_dispute_path_locks_and_refreshes_before_writing(db_session, monkeypatch, operation):
     sources = _seed(db_session)
     _module().generate_pending_statements(db_session, generation_id="billing-g1", sources=sources)
     db_session.commit()
@@ -298,8 +297,13 @@ def test_confirmation_api_locks_and_refreshes_statement_before_writing(db_sessio
             response = client.post(f"/api/v1/store-settlements/{statement.statement_id}/{operation}",
                                    json=payload,
                                    headers={"Idempotency-Key": "billing-confirmation-lock-test"})
-        assert response.status_code == 200, response.text
-        assert locked_reads and all(locked_reads), "confirmation must lock and refresh the immutable statement version"
+        if operation == "confirmations":
+            assert response.status_code == 410, response.text
+            assert locked_reads == []
+            assert not db_session.scalar(select(SettlementStatementConfirmation))
+        else:
+            assert response.status_code == 200, response.text
+            assert locked_reads and all(locked_reads), "disputes must lock and refresh the immutable version"
     finally:
         event.remove(db_session, "do_orm_execute", capture)
 
@@ -318,10 +322,11 @@ def test_confirmation_key_cannot_replay_another_statement(db_session):
         current_user=AuthContext(user_id="test", username="test", display_name="Test", role="store",
             store_ids=("billing-store",), auth_type="user", store_scope_mode="assigned"),
         store=DashboardDataStore(db_session))
-    confirm_store_settlement(statement_id=bill.statement_id, **args)
-    with pytest.raises(HTTPException) as error:
-        confirm_store_settlement(statement_id="other-bill", **args)
-    assert error.value.status_code == 409
+    for statement_id in (bill.statement_id, "other-bill", bill.statement_id):
+        with pytest.raises(HTTPException) as error:
+            confirm_store_settlement(statement_id=statement_id, **args)
+        assert error.value.status_code == 410
+    assert not db_session.scalar(select(SettlementStatementConfirmation))
 
 
 @pytest.mark.parametrize("operation", ["withdraw", "transition"])
@@ -445,7 +450,7 @@ def billing_pg():
 
 
 @pytest.mark.parametrize("winner", ["generation", "confirmation"])
-def test_pg_confirmation_and_pending_generation_serialize(billing_pg, winner):
+def test_pg_retired_confirmation_never_changes_generation(billing_pg, winner):
     factory = billing_pg
     with factory() as session:
         sources = _seed(session)
@@ -453,21 +458,9 @@ def test_pg_confirmation_and_pending_generation_serialize(billing_pg, winner):
         session.commit()
         old_id = session.scalar(select(SettlementStatement.statement_id))
         changed = _publish_changed(session, sources)
-    reached = Event()
-    release = Event()
 
     def confirm():
         with factory() as session:
-            def on_query(state):
-                if getattr(state.statement, "_for_update_arg", None) is not None:
-                    reached.set()
-            def before_commit(_session):
-                reached.set()
-                assert release.wait(5)
-            if winner == "generation":
-                event.listen(session, "do_orm_execute", on_query)
-            else:
-                event.listen(session, "before_commit", before_commit, once=True)
             try:
                 confirm_store_settlement(
                     statement_id=old_id,
@@ -490,19 +483,14 @@ def test_pg_confirmation_and_pending_generation_serialize(billing_pg, winner):
             with factory() as session:
                 result = _module().generate_pending_statements(session, generation_id="billing-g2", sources=changed)
                 pending_confirmation = executor.submit(confirm)
-                assert reached.wait(5)
+                assert pending_confirmation.result(timeout=5) == 410
                 session.commit()
-            assert pending_confirmation.result(timeout=10) == 409
             assert result["generated"] == 1
         else:
-            pending_confirmation = executor.submit(confirm)
-            assert reached.wait(5)
-            pending_generation = executor.submit(generate)
-            release.set()
-            assert pending_confirmation.result(timeout=10) == 200
-            assert pending_generation.result(timeout=10)["protected"] == 1
+            assert executor.submit(confirm).result(timeout=5) == 410
+            assert executor.submit(generate).result(timeout=10)["generated"] == 1
     with factory() as session:
         current = session.scalar(select(SettlementStatement).where(SettlementStatement.is_current.is_(True)))
         confirmations = session.scalar(select(func.count()).select_from(SettlementStatementConfirmation))
-        assert current.version_no == (2 if winner == "generation" else 1)
-        assert confirmations == (0 if winner == "generation" else 1)
+        assert current.version_no == 2
+        assert confirmations == 0

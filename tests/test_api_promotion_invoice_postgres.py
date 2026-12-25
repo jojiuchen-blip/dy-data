@@ -5,6 +5,12 @@ from __future__ import annotations
 import pytest
 
 from test_dashboard_publication_finance_postgres import POSTGRES_URL, postgres_session
+from test_direct_promotion_invoicing import (
+    CUTOFF_CASES,
+    test_chinese_export_distinguishes_processing_from_business_month as _assert_processing_export,
+    test_direct_invoice_cutoff_preserves_period_and_amount_in_all_views as _assert_direct_cutoff,
+    test_registration_and_finance_respect_direction_hold_release_and_original_table as _assert_direct_hold,
+)
 from test_api_store_billing import (
     client,
     simple_invoice_context,
@@ -40,3 +46,16 @@ def test_legacy_registration_replay(client, db_session, simple_invoice_context):
 ])
 def test_preview_and_registration_rounding(client, db_session, monkeypatch, amounts, expected):
     _assert_rounding(client, db_session, monkeypatch, amounts, expected)
+
+
+@pytest.mark.parametrize("instant,batch,processing", CUTOFF_CASES)
+def test_direct_invoice_cutoff(client, db_session, monkeypatch, instant, batch, processing):
+    _assert_direct_cutoff(client, db_session, monkeypatch, instant, batch, processing)
+
+
+def test_direct_invoice_hold_and_historical_exclusion(client, db_session, monkeypatch):
+    _assert_direct_hold(client, db_session, monkeypatch)
+
+
+def test_direct_invoice_export_processing_month(client, db_session):
+    _assert_processing_export(client, db_session)

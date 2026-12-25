@@ -277,12 +277,24 @@ def test_finance_shows_computed_unconfirmed_statements_without_creating_facts(
     assert row["statementId"] == "visible-computed"
     assert row["invoiceId"] is None
     assert row["confirmedAmountCent"] is None
-    assert row["processingStatus"] == "PENDING_CONFIRMATION"
+    assert row["processingStatus"] == "NOT_INVOICEABLE"
     assert row["statementAmountCent"] == (2400 if direction == "PROMOTION" else 1200)
     summary = client.get("/api/v1/admin/finance/summary", params=params)
     assert summary.status_code == 200
     assert summary.json()["data"]["metrics"]["statementTotalCent"] == row["statementAmountCent"]
-    export = client.get("/api/v1/admin/finance/invoices/export", params=params)
+    assert summary.json()["data"]["metrics"]["pendingInvoiceAmountCent"] == 0
+    pending = {**params, "invoiceStatus": "PENDING_INVOICE"}
+    assert client.get("/api/v1/admin/finance/invoices", params=pending).json()["data"]["total"] == 0
+    # Eligibility is live, even when the finance publication pre-dates first visibility.
+    from apps.api.dy_api.models import SettlementStatementVisibility
+    db_session.add(SettlementStatementVisibility(statement_id=statement.statement_id,
+        publication_id="settlement-live", first_visible_at=datetime(2026, 9, 1, tzinfo=timezone.utc)))
+    db_session.commit()
+    eligible = client.get("/api/v1/admin/finance/invoices", params=pending).json()["data"]["list"]
+    assert len(eligible) == 1 and eligible[0]["processingStatus"] == "PENDING_SUBMISSION"
+    summary = client.get("/api/v1/admin/finance/summary", params=pending)
+    assert summary.json()["data"]["metrics"]["pendingInvoiceAmountCent"] == row["statementAmountCent"]
+    export = client.get("/api/v1/admin/finance/invoices/export", params=pending)
     assert export.status_code == 200
     assert "visible-computed" in export.text
     assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0

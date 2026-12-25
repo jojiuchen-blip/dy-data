@@ -188,7 +188,7 @@ def test_computed_promotion_list_keeps_one_row_and_respects_scope(
     assert listed.json()["data"]["total"] == 1
     row = listed.json()["data"]["list"][0]
     assert row["invoiceId"] == (None if tombstoned else invoice.invoice_id)
-    assert row["processingStatus"] == ("PENDING_CONFIRMATION" if tombstoned else "SUBMITTED")
+    assert row["processingStatus"] == ("PENDING_SUBMISSION" if tombstoned else "SUBMITTED")
     summary = client.get("/api/v1/admin/finance/summary", params=params)
     assert summary.json()["data"]["metrics"]["statementTotalCent"] == 1000
     exported = client.get("/api/v1/admin/finance/invoices/export", params=params)
@@ -337,10 +337,12 @@ def test_promotion_summary_has_exactly_five_cards_and_rejected_amount_is_pending
         "/api/v1/admin/finance/invoices/export",
     ],
 )
-def test_promotion_invoice_detail_contract_rejects_pending_invoice_filter(
-    path: str,
+def test_promotion_invoice_detail_filters_only_invoiceable_bills(
+    path: str, db_session: Session,
     client: TestClient,
 ) -> None:
+    _seed_store_and_statement(db_session)
+    publish_fixture(db_session, "finance")
     _login(client)
     response = client.get(
         path,
@@ -352,8 +354,13 @@ def test_promotion_invoice_detail_contract_rejects_pending_invoice_filter(
         },
     )
 
-    assert response.status_code == 422
-    assert response.json()["detail"]["errors"][0]["field"] == "invoiceStatus"
+    assert response.status_code == 200, response.text
+    if path.endswith("summary"):
+        assert response.json()["data"]["metrics"]["pendingInvoiceAmountCent"] == 1000
+    elif path.endswith("export"):
+        assert "PENDING_SUBMISSION" in response.text
+    else:
+        assert response.json()["data"]["total"] == 1
 
 
 @pytest.mark.parametrize(
@@ -789,7 +796,7 @@ def test_fee_summary_list_and_export_apply_one_shared_filter_contract(
     assert "g5-other-filter-invoice" not in exported_text
 
 
-def test_management_confirmed_statement_without_invoice_is_pending_in_list_export_and_summary(
+def test_management_published_statement_without_invoice_is_pending_in_list_export_and_summary(
     client: TestClient,
     db_session: Session,
 ) -> None:
@@ -841,15 +848,17 @@ def test_management_confirmed_statement_without_invoice_is_pending_in_list_expor
 
     assert summary.status_code == 200
     assert summary.json()["data"]["metrics"] == {
-        "statementTotalCent": 2300,
+        "statementTotalCent": 3000,
         "confirmedAmountCent": 2300,
-        "pendingInvoiceAmountCent": 2300,
+        "pendingInvoiceAmountCent": 3000,
         "issuedAmountCent": 0,
         "settledOrDeductedAmountCent": 0,
     }
     assert listed.status_code == 200
-    assert listed.json()["data"]["total"] == 1
-    row = listed.json()["data"]["list"][0]
+    rows = {row["storeId"]: row for row in listed.json()["data"]["list"]}
+    assert set(rows) == {confirmed.store_id, unconfirmed.store_id}
+    assert rows[unconfirmed.store_id]["processingStatus"] == "PENDING_SUBMISSION"
+    row = rows[confirmed.store_id]
     assert row["statementId"] == confirmed.statement_id
     assert row["storeId"] == confirmed.store_id
     assert row["status"] == "PENDING_INVOICE"
@@ -863,7 +872,7 @@ def test_management_confirmed_statement_without_invoice_is_pending_in_list_expor
     assert exported.status_code == 200
     exported_text = exported.content.decode("utf-8-sig")
     assert confirmed.statement_id in exported_text
-    assert unconfirmed.statement_id not in exported_text
+    assert unconfirmed.statement_id in exported_text
     assert "PENDING_INVOICE" in exported_text
 
 

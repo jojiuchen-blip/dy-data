@@ -514,7 +514,8 @@ def _search_text(context, statement, item):
         *context["search_saps"].get(statement.store_id, [])))
 
 
-def _formal_invoice_item(source, direction, invoice, allocation, statement, confirmations, context):
+def _formal_invoice_item(source, direction, invoice, allocation, statement, confirmations, context,
+                         *, invoice_ready=False):
     code = 1 if direction == "PROMOTION" else 2
     confirmation = confirmations.get((statement.statement_id, code))
     confirmed = confirmation is not None
@@ -531,7 +532,7 @@ def _formal_invoice_item(source, direction, invoice, allocation, statement, conf
             "source_type": None, "import_batch_id": None, "factory_deduction_date": None,
             "factory_deduction_amount_cent": None, "settled_at": None})
     item.update(processing_status="SUBMITTED" if invoice is not None else
-        "PENDING_SUBMISSION" if confirmed else "PENDING_CONFIRMATION",
+        "PENDING_SUBMISSION" if invoice_ready else "NOT_INVOICEABLE",
         store_name=statement.store_name_snapshot,
         effective_sap_code=context["effective_saps"].get(statement.store_id),
         statement_amount_cent=getattr(statement, f"{direction.lower()}_net_fee_cent"),
@@ -641,10 +642,10 @@ def build_finance(session: Session, publication_id: str, cutoff: datetime) -> di
         # Cumulative excludes test history, while an explicit monthly lookup
         # retains its existing pre-formal statement contract.
         periods = [("CUMULATIVE", final_month), *[("MONTH", month) for month in months if month < FORMAL_START]]
-        queries = [(False, source._promotion_finance_collection_query(month=month,
+        queries = [(False, source._promotion_finance_collection_query(session, month=month,
             metric_scope=metric_scope, store_id=None, q=None, invoice_status=None))
             for metric_scope, month in periods] if direction == "PROMOTION" else [
-                (history, source._management_invoice_collection_query(month=month,
+                (history, source._management_invoice_collection_query(session, month=month,
                     metric_scope=metric_scope, store_id=None, q=None, invoice_status=None,
                     include_history=history)) for history in (False, True) for metric_scope, month in periods]
         for history, query in queries:
@@ -1009,7 +1010,7 @@ def read_finance_invoices(session: Session, publication_id: str, *, page: int = 
     _require_period(session, publication_id, filters["month"],
         cumulative=filters.get("metric_scope", "MONTH") == "CUMULATIVE",
         store_id=filters.get("store_id"), scope_store_ids=filters.get("scope_store_ids"))
-    query = invoice_query(publication_id, **filters)
+    query = invoice_query(session, publication_id, **filters)
     total = session.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     rows = session.execute(query.offset((page - 1) * page_size).limit(page_size)).mappings()
     items = invoice_items(session, list(rows), filters["fee_direction"])
@@ -1023,7 +1024,7 @@ def export_finance_invoices(session: Session, publication_id: str, *,
     _require_period(session, publication_id, filters["month"],
         cumulative=filters.get("metric_scope", "MONTH") == "CUMULATIVE",
         store_id=filters.get("store_id"), scope_store_ids=filters.get("scope_store_ids"))
-    query = invoice_query(publication_id, **filters)
+    query = invoice_query(session, publication_id, **filters)
     if limit is not None:
         query = query.limit(limit)
     return invoice_items(session, list(session.execute(query).mappings()), filters["fee_direction"])

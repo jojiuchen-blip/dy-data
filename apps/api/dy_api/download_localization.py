@@ -20,6 +20,7 @@ FIELD_LABELS = {
     "invoice_id": "发票记录ID", "store_id": "门店ID", "store_name": "门店名称",
     "effective_sap_code": "有效SAP编码", "statement_id": "账单ID", "statement_month": "账期",
     "settlement_batch_month": "结算批次账期", "statement_amount_cent": "账单金额（元）",
+    "settlement_processing_month": "结算办理月",
     "confirmed_amount_cent": "已确认金额（元）", "invoice_number": "发票号码", "invoice_date": "开票日期",
     "invoice_amount_cent": "发票金额（元）", "status": "开票状态", "rejection_reason": "驳回原因",
     "registered_at": "登记时间", "factory_deduction_date": "厂家扣款日期",
@@ -70,7 +71,7 @@ VALUE_LABELS = {
     "PENDING_INVOICE": "待开票", "SUBMITTED_PENDING_FACTORY_REVIEW": "已提交待厂家审核",
     "APPROVED_SETTLED": "审核通过已结算", "REJECTED_REUPLOAD": "已驳回待重传",
     "PROMOTION": "推广服务费", "MANAGEMENT": "管理服务费", "GENERATING": "生成中",
-    "PENDING_CONFIRMATION": "待确认", "CONFIRMED": "已确认", "LOCKED": "已锁账",
+    "PENDING_CONFIRMATION": "暂不可开票", "NOT_INVOICEABLE": "暂不可开票", "CONFIRMED": "已确认", "LOCKED": "已锁账",
     "REVOKED": "已撤销", "PREVIEW": "预览", "SETTLED": "已结算", "UNSETTLED": "未结算",
     "ORIGINAL": "原始费用", "ADJUSTMENT": "调整费用", "REFUND": "退款调整",
     "CANCEL": "取消调整", "CANCELLATION": "取消调整", "CORRECTION": "更正调整",
@@ -215,7 +216,9 @@ def localized_csv(
     writer.writerow([localized_header(field, context=context, label=(header_labels or {}).get(field)) for field in fields])
     for row in rows:
         writer.writerow([
-            localized_value(field, row.get(field), context=context, direction=row.get("fee_direction"))
+            localized_value(field, "NOT_INVOICEABLE" if field == "status"
+                            and row.get("processing_status") == "NOT_INVOICEABLE" else row.get(field),
+                            context=context, direction=row.get("fee_direction"))
             for field in fields
         ])
     return output.getvalue()

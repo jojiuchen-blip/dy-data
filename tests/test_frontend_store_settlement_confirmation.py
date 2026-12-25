@@ -8,25 +8,21 @@ def read_source(relative_path: str) -> str:
     return (WEB_SRC / relative_path).read_text(encoding="utf-8")
 
 
-def test_store_settlement_confirmation_uses_the_versioned_idempotent_contract() -> None:
+def test_store_invoice_registration_is_independent_of_confirmation() -> None:
     client = read_source("api/client.ts")
-    types = read_source("types/dashboard.ts")
-
-    assert "export interface StoreBillingConfirmationPayload" in types
-    assert "export interface StoreBillingConfirmationResult" in types
-    assert "promotionConfirmableAmountCent: number" in types
-    assert "managementConfirmableAmountCent: number" in types
-    assert "export function confirmStoreBillingStatement" in client
-
-    confirmation_client = client.split("export function confirmStoreBillingStatement", 1)[1]
-    assert "sendJson<StoreBillingConfirmationResult>" in confirmation_client
-    assert "`/store-settlements/${encodeURIComponent(statementId)}/confirmations`" in confirmation_client
-    assert 'headers: { "Idempotency-Key": idempotencyKey }' in confirmation_client
+    invoice = read_source("pages/StoreInvoicePage.tsx")
+    timeline = read_source("components/StoreFinanceTimeline.tsx")
+    assert "confirmStoreBillingStatement" not in client
+    assert "/confirmations" not in client
+    assert "promotionConfirmation" not in invoice
+    assert "statement.promotionInvoiceGroupId" in invoice
+    assert "statement.promotionInvoiceableAmountCent > 0" in invoice
+    assert "10 日（含当天）" in invoice and "11 日起" in invoice
+    assert "账单确认" not in timeline and "自动确认" not in timeline
 
 
-def test_store_settlement_page_loads_and_refreshes_real_direction_confirmations() -> None:
+def test_store_settlement_exposes_current_bill_and_invoice_without_confirmation() -> None:
     page = read_source("pages/StoreSettlementPage.tsx")
-
     assert "fetchStoreBillingStatements" in page
     assert 'metricScope: "MONTH"' in page
     assert "const statementCandidate = billingResource.data?.data.list[0]" in page
@@ -36,24 +32,14 @@ def test_store_settlement_page_loads_and_refreshes_real_direction_confirmations(
     assert "!billingResource.refreshing" in page
     assert "!billingError" in page
     assert "statementCandidateKey !== invalidatedStatementKey" in page
-    assert "promotionConfirmation" in page
-    assert "managementConfirmation" in page
-    assert "confirmStoreBillingStatement" in page
-    assert "feeDirection: direction" in page
-    assert "confirmedAmountCent: amount" in page
-    assert "readVersion: statement.versionNo" in page
-    assert "statement.promotionConfirmableAmountCent" in page
-    assert "statement.managementConfirmableAmountCent" in page
-    assert "statement.promotionAmountCent" not in page
-    assert "statement.managementAmountCent" not in page
-    assert "confirmationRequest.current.forRequest(statement.statementId, payload)" in page
-    assert "await billingResource.reload()" in page
-    assert "error instanceof ApiRequestError && error.status === 409" in page
-    assert "setInvalidatedStatementKey" in page
-    assert "setConfirmationDirection(null)" in page
-    assert "pendingDirection === direction" in page
-    assert 'useState<"idle" | "success" | "error">("idle")' in page
-    assert 'role={confirmationState === "error" ? "alert" : "status"}' in page
+    assert "confirmStoreBillingStatement" not in page
+    assert "promotionConfirmation" not in page
+    assert "managementConfirmation" not in page
+    assert "statement?.promotionAmountCent" in page
+    assert "statement?.managementAmountCent" in page
+    assert "进入推广费开票" in page
+    assert "10 日（含当天）" in page and "11 日起" in page
+    assert "当前账单确认" not in page and "自动确认" not in page
 
 
 def test_store_settlement_page_exposes_collapsed_dispute_intake_without_fake_submission() -> None:

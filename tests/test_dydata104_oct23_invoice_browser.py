@@ -44,7 +44,7 @@ def invoice_api(tmp_path, monkeypatch):
                                              product_scope="all", product_type="all"))
         session.add(SettlementStatement(
             statement_id="oct23-bill", store_id="oct23-store", statement_month="2026-09",
-            version_no=1, is_current=True, statement_status=1,
+            version_no=1, is_current=True, statement_status=2,
             promotion_original_fee_cent=10601, promotion_adjustment_fee_cent=0,
             promotion_net_fee_cent=10601, management_original_fee_cent=10601,
             management_adjustment_fee_cent=0, management_net_fee_cent=10601,
@@ -97,25 +97,21 @@ def invoice_web(invoice_api, tmp_path):
             stop_process_tree(process)
 
 
-def confirm_and_open(page, web):
-    # The confirmation action depends on the live bill, which loads after the
-    # publication metadata. Await that response before checking its UI action.
+def open_published_invoice(page, web):
     with page.expect_response(lambda response: response.request.method == "GET"
             and "/store-settlements?" in response.url and "month=2026-09" in response.url) as loaded:
         page.goto(f"{web}/settlement?storeId=oct23-store&month=2026-09")
     assert loaded.value.status == 200, loaded.value.text()
     assert any(row["statementId"] == "oct23-bill" for row in loaded.value.json()["data"]["list"])
-    button = page.get_by_role("button", name="确认推广服务费", exact=True)
-    expect(button).to_be_enabled()
-    button.click()
-    with page.expect_response(lambda response: response.request.method == "POST" and "/confirmations" in response.url) as confirmed:
-        page.get_by_role("button", name="确认提交", exact=True).click()
-    assert confirmed.value.status == 200, confirmed.value.text()
+    row = loaded.value.json()["data"]["list"][0]
+    assert row["promotionConfirmation"] is None and row["promotionInvoiceableAmountCent"] == 10601
+    expect(page.get_by_role("button", name="确认推广服务费", exact=True)).to_have_count(0)
+    expect(page.get_by_text("11 日起提交，顺延至下月", exact=False)).to_be_visible()
     page.get_by_role("link", name="进入推广费开票").click()
     assert urlsplit(page.url).path == "/settlement/invoice"
     assert parse_qs(urlsplit(page.url).query)["month"] == ["2026-09"]
     expect(page).to_have_title("抖音经营数据引擎")
-    expect(page.get_by_role("heading", name="开票确认", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="推广费发票登记", exact=True)).to_be_visible()
     info = page.locator(".store-finance-invoice-info")
     expect(info).to_contain_text("106.01")
     return info
@@ -139,7 +135,7 @@ def _invoice_statement_response(response, api_url):
 def _open_invoice_with_statement_data(page, web, api_url):
     # Bind to the invoice page's real request for the selected promotion bill.
     with page.expect_response(lambda response: _invoice_statement_response(response, api_url)) as loaded:
-        info = confirm_and_open(page, web)
+        info = open_published_invoice(page, web)
     response = loaded.value
     assert response.status == 200, response.text()
     return info, response.json()["data"]
@@ -236,7 +232,7 @@ def test_invalid_ascii_numbers_and_real_submit_failures_never_show_success(
     posts = []
     page.on("request", lambda request: posts.append(request) if request.method == "POST" and request.url.endswith("/promotion-invoices") else None)
     try:
-        confirm_and_open(page, invoice_web)
+        open_published_invoice(page, invoice_web)
         fill_registration(page)
         number = page.get_by_label("20 位数电专票号码", exact=True)
         button = page.get_by_role("button", name="校验并登记发票", exact=True)

@@ -19,7 +19,7 @@ type UatRoute =
 const routes: Array<{ label: string; path: UatRoute }> = [
   { label: "全国门店榜单", path: "/ranking" },
   { label: "单店分账", path: "/settlement" },
-  { label: "开票确认", path: "/settlement/invoice" },
+  { label: "发票登记", path: "/settlement/invoice" },
   { label: "发票状态查看", path: "/settlement/invoice/status" },
 ];
 
@@ -58,7 +58,6 @@ const settlementMetrics = [
 
 const statusMetrics = [
   "账单总额",
-  "已确认金额",
   "已开票金额",
   "审核通过/已结算金额",
   "待开票金额",
@@ -67,8 +66,6 @@ const statusMetrics = [
 type InvoiceRhythmStep =
   | "month-end"
   | "system-check"
-  | "bill-confirmation"
-  | "auto-confirmation"
   | "invoice-submission"
   | "factory-review"
   | "settled";
@@ -79,10 +76,8 @@ const invoiceRhythm: Array<{
   label: string;
 }> = [
   { description: "每月最后一日", id: "month-end", label: "月度结束" },
-  { description: "次月1日", id: "system-check", label: "系统核查" },
-  { description: "次月1—6日", id: "bill-confirmation", label: "账单确认" },
-  { description: "次月6日24:00", id: "auto-confirmation", label: "自动确认" },
-  { description: "当月10日前", id: "invoice-submission", label: "发票提交" },
+  { description: "月结核对通过后", id: "system-check", label: "正式出账" },
+  { description: "每月10日（含当天）截止", id: "invoice-submission", label: "提交推广费发票" },
   { description: "以厂端结果为准", id: "factory-review", label: "厂端审核" },
   { description: "以实际结算为准", id: "settled", label: "审核通过/已结算" },
 ];
@@ -230,12 +225,12 @@ function SettlementPage() {
         />
       </ReadOnlyFilters>
       <MetricRail labels={settlementMetrics} />
-      <section aria-label="当前账单确认" className="uat-confirmation-grid">
-        <ConfirmationPanel
+      <section aria-label="当前账单" className="uat-confirmation-grid">
+        <FeePanel
           action="进入推广费开票"
-          title="推广服务费确认"
+          title="推广服务费"
         />
-        <ConfirmationPanel title="管理服务费确认" />
+        <FeePanel title="管理服务费" />
       </section>
       <FeeDetails activeTab={feeDirection} onActiveTabChange={setFeeDirection} />
       <DisputeSection feeDirection={feeDirection} />
@@ -447,7 +442,7 @@ function DisputeSection({ feeDirection }: { feeDirection: FeeDetailTab }) {
   );
 }
 
-function ConfirmationPanel({
+function FeePanel({
   action,
   title,
 }: {
@@ -505,10 +500,10 @@ function InvoicePage() {
 
   return (
     <>
-      <PageHeading title="开票确认" />
+      <PageHeading title="推广费发票登记" />
       <section className="uat-invoice-notice" aria-label="开票提醒">
         <p>门店前往开票系统开具数电专票，再将发票信息上传系统，否则将无法收款。</p>
-        <p>当月10号前开票提交，当月结算；10号后开票提交将在下月结算。</p>
+        <p>每月 10 日（含当天）前在系统提交成功，进入当月结算批次。11 日起提交，顺延至下月。</p>
       </section>
       <InvoiceRhythm currentStep="invoice-submission" />
       <section className="uat-invoice-grid">

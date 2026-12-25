@@ -41,6 +41,7 @@ from apps.api.dy_api.models import (  # noqa: E402
     SettlementFeeResult,
     SettlementStatement,
     SettlementStatementConfirmation,
+    SettlementStatementVisibility,
     SettlementStatementEntry,
     SettlementStatementLine,
     DimSkuProductRule,
@@ -96,7 +97,7 @@ def _seed_statements(db_session: Session) -> None:
                 version_no=2,
                 is_current=True,
                 supersedes_statement_id="statement-1-v1",
-                statement_status=4,
+                statement_status=2,
                 promotion_original_fee_cent=1100,
                 promotion_adjustment_fee_cent=0,
                 promotion_net_fee_cent=1100,
@@ -129,7 +130,7 @@ def _seed_statements(db_session: Session) -> None:
                 statement_month="2026-09",
                 version_no=1,
                 is_current=True,
-                statement_status=4,
+                statement_status=2,
                 promotion_original_fee_cent=1300,
                 promotion_adjustment_fee_cent=0,
                 promotion_net_fee_cent=1300,
@@ -140,6 +141,18 @@ def _seed_statements(db_session: Session) -> None:
         ]
     )
     db_session.commit()
+
+
+def _publish_bills(session, *ids, visible_at=None):
+    """Certify exact test versions without recording any store approval."""
+    for key in ids or ("statement-1-v2",):
+        bill = session.scalar(select(SettlementStatement).filter_by(statement_id=key))
+        bill.monthly_close_input_sha256 = "a" * 64
+        session.add(SettlementStatementVisibility(
+            statement_id=key, publication_id="certified-test-version",
+            first_visible_at=visible_at or datetime(2026, 8, 3, tzinfo=timezone.utc),
+        ))
+    session.commit()
 
 
 def _login(client: TestClient) -> None:
@@ -320,6 +333,7 @@ def test_store_invoice_status_excludes_management_pending_rows_from_status_page(
 def test_store_invoice_status_exposes_rejection_reason_and_released_amount_as_pending(
     client: TestClient, db_session: Session
 ) -> None:
+    _publish_bills(db_session)
     _login(client)
     _act_as_store(client)
     db_session.add(
@@ -551,8 +565,6 @@ def _seed_frozen_monthly_report_sources(session: Session) -> None:
 
 
 def test_monthly_report_references_current_statement_not_historical_version(client: TestClient, db_session: Session) -> None:
-    from src.dy_data.billing_dates import confirmation_due_at
-
     _seed_frozen_monthly_report_sources(db_session)
     _login(client)
     publication = publish_fixture(db_session, "settlement")
@@ -561,9 +573,7 @@ def test_monthly_report_references_current_statement_not_historical_version(clie
     statement = response.json()["data"]["statement"]
     assert statement["statementId"] == "statement-1-v2"
     assert datetime.fromisoformat(statement["firstVisibleAt"]) == publication.published_at
-    assert datetime.fromisoformat(statement["confirmationDueAt"]) == confirmation_due_at(
-        "2026-08", first_visible_at=publication.published_at,
-    )
+    assert statement["confirmationDueAt"] is None
     current_detail = client.get("/api/v1/store-settlements/statement-1-v2")
     assert current_detail.status_code == 200, current_detail.text
     assert current_detail.json()["data"]["confirmationDueAt"] == statement["confirmationDueAt"]
@@ -579,6 +589,7 @@ def test_store_to_finance_both_directions_complete_api_flow(
     monkeypatch.setattr(dashboard_routes, "utcnow", lambda: datetime(2026, 9, 10, 2, tzinfo=timezone.utc))
     _seed_frozen_monthly_report_sources(db_session)
     _login(client)
+    _publish_bills(db_session)
     _act_as_store(client)
     initial = client.get("/api/v1/store-settlements/statement-1-v2")
     assert initial.status_code == 200, initial.text
@@ -587,20 +598,10 @@ def test_store_to_finance_both_directions_complete_api_flow(
     assert datetime.fromisoformat(original["createdAt"]).replace(tzinfo=timezone.utc) == datetime(2026, 8, 3, tzinfo=timezone.utc)
     frozen_keys = ("statementId", "month", "createdAt", "versionNo", "promotionAmountCent", "managementAmountCent", "lines")
     frozen_bill = {key: original[key] for key in frozen_keys}
-    for direction, amount in (("PROMOTION", 1100), ("MANAGEMENT", 2200)):
-        body = {"feeDirection": direction, "confirmedAmountCent": amount, "readVersion": 2}
-        headers = {"Idempotency-Key": f"flow-confirm-{direction}"}
-        response = client.post("/api/v1/store-settlements/statement-1-v2/confirmations", json=body, headers=headers)
-        assert response.status_code == 200, response.text
-        replay = client.post("/api/v1/store-settlements/statement-1-v2/confirmations", json=body, headers=headers)
-        assert replay.json()["data"] == response.json()["data"]
-        confirmed = client.get("/api/v1/store-settlements/statement-1-v2")
-        assert confirmed.status_code == 200, confirmed.text
-        confirmed_bill = confirmed.json()["data"]
-        assert {key: confirmed_bill[key] for key in frozen_keys} == frozen_bill
-        confirmation = confirmed_bill[f"{direction.lower()}Confirmation"]
-        assert confirmation["confirmedAmountCent"] == amount
-        assert confirmation["confirmedAt"]
+    assert original["promotionConfirmation"] is None
+    assert original["managementConfirmation"] is None
+    assert original["promotionInvoiceableAmountCent"] == 1100
+    assert original["confirmationDueAt"] is None
     invoice_number = "82345678901234567890"
     invoice_payload = {
         "storeId": "store-1", "buyerName": "比亚迪汽车销售有限公司", "taxRatePercent": 6,
@@ -661,7 +662,7 @@ def test_store_to_finance_both_directions_complete_api_flow(
     assert readback.status_code == 200, readback.text
     assert readback.json()["data"]["promotionInvoices"][0]["status"] == "APPROVED_SETTLED"
     assert readback.json()["data"]["managementInvoices"][0]["invoiceAmountCent"] == 2200
-    assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 2
+    assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
     settled = client.get("/api/v1/store-settlements/statement-1-v2")
     assert settled.status_code == 200, settled.text
     settled_bill = settled.json()["data"]
@@ -679,8 +680,9 @@ def test_store_to_finance_both_directions_complete_api_flow(
             assert len(rows) == 1
             assert rows[0]["promotionAmountCent"] == 1100
             assert rows[0]["managementAmountCent"] == 2200
-            assert rows[0]["promotionConfirmation"]["confirmedAt"]
-            assert rows[0]["managementConfirmation"]["confirmedAt"]
+            assert rows[0]["promotionConfirmation"] is None
+            assert rows[0]["managementConfirmation"] is None
+    assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
     denied = client.get("/api/v1/store-settlements/statement-2-v1")
     assert denied.status_code == 403
 
@@ -694,11 +696,7 @@ def test_management_import_invalid_second_row_keeps_entire_batch_unwritten(
 ) -> None:
     """Partial amount or duplicate store-month cannot write even the valid first row."""
     _login(client)
-    for statement_id, amount, version in (("statement-1-v2", 2200, 2), ("statement-2-v1", 800, 1)):
-        confirmed = client.post(f"/api/v1/store-settlements/{statement_id}/confirmations",
-                                json={"feeDirection": "MANAGEMENT", "confirmedAmountCent": amount, "readVersion": version},
-                                headers={"Idempotency-Key": f"atomic-confirm-{statement_id}"})
-        assert confirmed.status_code == 200, confirmed.text
+    _publish_bills(db_session)
     content = ("storeId,statementMonth,storeName,invoiceNumber,invoiceDate,deductionDate,deductionAmountCent\n"
                "store-1,2026-08,Store One,62345678901234567890,2026-09-10,2026-09-10,2200\n" + invalid_row)
     uploaded = client.post("/api/v1/admin/finance-imports",
@@ -716,7 +714,7 @@ def test_management_import_invalid_second_row_keeps_entire_batch_unwritten(
     assert db_session.scalar(select(func.count()).select_from(InvoiceStatusEvent)) == 0
 
 
-def test_store_confirmation_rechecks_current_version_and_replays_idempotently(
+def test_store_confirmation_is_retired_without_writing_even_on_replay(
     client: TestClient, db_session: Session
 ) -> None:
     _login(client)
@@ -737,24 +735,18 @@ def test_store_confirmation_rechecks_current_version_and_replays_idempotently(
         json=body,
         headers=headers,
     )
-    assert first.status_code == second.status_code == 200
-    assert first.json()["data"] == second.json()["data"]
-    assert first.json()["data"]["status"] == "CONFIRMED"
-    assert first.json()["data"]["confirmedAmountCent"] == 1100
-    assert first.json()["data"]["versionNo"] == 2
-    assert db_session.scalar(
-        select(SettlementStatementConfirmation).where(
-            SettlementStatementConfirmation.statement_id == "statement-1-v2"
-        )
-    ) is not None
+    assert first.status_code == second.status_code == 410
+    assert first.json()["detail"]["code"] == "STATEMENT_CONFIRMATION_RETIRED"
+    assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
 
     stale = client.post(
         "/api/v1/store-settlements/statement-1-v2/confirmations",
         json={**body, "readVersion": 1},
         headers={"Idempotency-Key": "store-confirmation-key-0002"},
     )
-    assert stale.status_code == 409
-    assert stale.json()["detail"]["code"] == "STATEMENT_VERSION_CONFLICT"
+    assert stale.status_code == 410
+    _act_as_store(client, "store-2")
+    assert client.post("/api/v1/store-settlements/statement-1-v2/confirmations", json=body).status_code == 403
 
 
 def test_store_settlement_rejects_store_outside_account_scope(
@@ -789,20 +781,7 @@ def test_promotion_invoice_registers_multiple_complete_period_allocations(
         lambda: datetime(2026, 10, 10, 15, 59, 59, tzinfo=timezone.utc),
     )
     _login(client)
-    for statement_id, amount, version, key in (
-        ("statement-1-v2", 1100, 2, "promotion-confirmation-key-01"),
-        ("statement-1-sep-v1", 1300, 1, "promotion-confirmation-key-02"),
-    ):
-        response = client.post(
-            f"/api/v1/store-settlements/{statement_id}/confirmations",
-            json={
-                "feeDirection": "PROMOTION",
-                "confirmedAmountCent": amount,
-                "readVersion": version,
-            },
-            headers={"Idempotency-Key": key},
-        )
-        assert response.status_code == 200
+    _publish_bills(db_session, "statement-1-v2", "statement-1-sep-v1")
     _act_as_store(client)
     registered = client.post(
         "/api/v1/promotion-invoices",
@@ -850,6 +829,7 @@ def test_promotion_invoice_registers_multiple_complete_period_allocations(
         allocation["settlementBatchMonth"]
         for allocation in registered_data["allocations"]
     } == {"2026-09"}
+    assert {a["settlementProcessingMonth"] for a in registered_data["allocations"]} == {"2026-10"}
 
     persisted_invoice = db_session.scalar(select(PromotionInvoice))
     assert persisted_invoice is not None
@@ -875,10 +855,12 @@ def test_promotion_invoice_registers_multiple_complete_period_allocations(
     assert listed_row["netAmountCent"] == 2264
     assert listed_row["taxAmountCent"] == 136
     assert listed_row["settlementBatchMonth"] == "2026-09"
+    assert listed_row["settlementProcessingMonth"] == "2026-10"
 
 
 def test_promotion_invoice_uses_current_settlement_batch_from_beijing_day_11(
     client: TestClient,
+    db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -886,16 +868,7 @@ def test_promotion_invoice_uses_current_settlement_batch_from_beijing_day_11(
         lambda: datetime(2026, 10, 10, 16, 0, 0, tzinfo=timezone.utc),
     )
     _login(client)
-    confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": "promotion-day-11-confirmation-key"},
-    )
-    assert confirmation.status_code == 200
+    _publish_bills(db_session)
 
     _act_as_store(client)
     registered = client.post(
@@ -905,7 +878,7 @@ def test_promotion_invoice_uses_current_settlement_batch_from_beijing_day_11(
             "buyerName": "比亚迪汽车销售有限公司",
             "taxRatePercent": 6,
             "invoiceNumber": "22345678901234567890",
-            "invoiceDate": "2026-10-11",
+            "invoiceDate": "2026-10-09",
             "invoiceAmountCent": 1100,
             **_manual_invoice_fields(1100),
             "allocations": _with_current_promotion_group_ids(
@@ -928,6 +901,7 @@ def test_promotion_invoice_uses_current_settlement_batch_from_beijing_day_11(
     data = registered.json()["data"]
     assert data["registeredAt"] == "2026-10-11T00:00:00+08:00"
     assert data["allocations"][0]["settlementBatchMonth"] == "2026-10"
+    assert data["allocations"][0]["settlementProcessingMonth"] == "2026-11"
 
 
 @pytest.mark.parametrize(
@@ -941,6 +915,7 @@ def test_promotion_invoice_uses_current_settlement_batch_from_beijing_day_11(
 )
 def test_promotion_invoice_ignores_legacy_fixed_billing_fields(
     client: TestClient,
+    db_session: Session,
     case_id: str,
     field: str,
     value: object,
@@ -948,16 +923,7 @@ def test_promotion_invoice_ignores_legacy_fixed_billing_fields(
 ) -> None:
     monkeypatch.setattr(dashboard_routes, "utcnow", lambda: datetime(2026, 10, 11, 4, tzinfo=timezone.utc))
     _login(client)
-    confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": f"promotion-fixed-fact-confirmation-{case_id}"},
-    )
-    assert confirmation.status_code == 200
+    _publish_bills(db_session)
     payload = {
         "storeId": "store-1",
         "buyerName": "比亚迪汽车销售有限公司",
@@ -1006,20 +972,12 @@ def test_promotion_invoice_ignores_legacy_fixed_billing_fields(
 )
 def test_promotion_invoice_requires_manual_registration_fields(
     client: TestClient,
+    db_session: Session,
     field: str,
     value: object,
 ) -> None:
     _login(client)
-    confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": f"invoice-manual-field-confirm-{field}-{value}"},
-    )
-    assert confirmation.status_code == 200
+    _publish_bills(db_session)
     payload = {
         "storeId": "store-1",
         "buyerName": "比亚迪汽车销售有限公司",
@@ -1055,6 +1013,7 @@ def test_promotion_invoice_requires_manual_registration_fields(
 
 def test_promotion_invoice_ignores_client_amounts_including_idempotent_replay(
     client: TestClient,
+    db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -1062,16 +1021,7 @@ def test_promotion_invoice_ignores_client_amounts_including_idempotent_replay(
         lambda: datetime(2026, 10, 11, 4, 0, 0, tzinfo=timezone.utc),
     )
     _login(client)
-    confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": "invoice-identity-confirm"},
-    )
-    assert confirmation.status_code == 200
+    _publish_bills(db_session)
     allocations = _with_current_promotion_group_ids(
         client,
         store_id="store-1",
@@ -1116,7 +1066,7 @@ def test_promotion_invoice_ignores_client_amounts_including_idempotent_replay(
     assert replay.json()["data"] == accepted.json()["data"]
 
 
-def test_promotion_confirmation_preserves_signed_negative_amount(
+def test_promotion_preserves_signed_negative_amount_without_confirmation(
     client: TestClient,
     db_session: Session,
 ) -> None:
@@ -1139,18 +1089,12 @@ def test_promotion_confirmation_preserves_signed_negative_amount(
     db_session.commit()
     _login(client)
 
-    response = client.post(
-        "/api/v1/store-settlements/statement-negative-confirmation/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": -150,
-            "readVersion": 1,
-        },
-        headers={"Idempotency-Key": "negative-confirmation-key-0001"},
-    )
-
+    response = client.get("/api/v1/store-settlements/statement-negative-confirmation")
     assert response.status_code == 200
-    assert response.json()["data"]["confirmedAmountCent"] == -150
+    data = response.json()["data"]
+    assert data["promotionAmountCent"] == -150
+    assert data["promotionInvoiceableAmountCent"] == 0
+    assert data["promotionConfirmation"] is None
 
 
 def test_promotion_carryforward_projection_offsets_late_negative_against_earliest_positive(
@@ -1915,20 +1859,7 @@ def test_rejected_promotion_invoice_can_be_terminated_then_replaced(
             "readVersion": 1,
         },
     ]
-    for statement_id, amount, version, key in (
-        ("statement-1-v2", 1100, 2, "reupload-confirmation-key-01"),
-        ("statement-1-sep-v1", 1300, 1, "reupload-confirmation-key-02"),
-    ):
-        response = client.post(
-            f"/api/v1/store-settlements/{statement_id}/confirmations",
-            json={
-                "feeDirection": "PROMOTION",
-                "confirmedAmountCent": amount,
-                "readVersion": version,
-            },
-            headers={"Idempotency-Key": key},
-        )
-        assert response.status_code == 200
+    _publish_bills(db_session, "statement-1-v2", "statement-1-sep-v1")
 
     allocations = _with_current_promotion_group_ids(
         client,
@@ -2087,7 +2018,7 @@ def test_store_records_external_void_and_replaces_all_released_periods(
             confirmed_at=datetime(2026, 8, 5, tzinfo=timezone.utc),
         ),
     ])
-    db_session.commit()
+    _publish_bills(db_session)
     client.app.dependency_overrides[get_current_user] = lambda: AuthContext(
         user_id="store-user", username="store-user", display_name="Store User",
         role="store", store_ids=("store-1",), auth_type="user",
@@ -2245,6 +2176,7 @@ def test_store_records_external_void_and_replaces_all_released_periods(
 
 def test_admin_with_global_scope_can_register_promotion_invoice(
     client: TestClient,
+    db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -2253,16 +2185,7 @@ def test_admin_with_global_scope_can_register_promotion_invoice(
         lambda: datetime(2026, 8, 28, tzinfo=timezone.utc),
     )
     _login(client)
-    confirmed = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": "admin-register-confirmation-0001"},
-    )
-    assert confirmed.status_code == 200
+    _publish_bills(db_session)
     allocations = _with_current_promotion_group_ids(
         client,
         store_id="store-1",
@@ -2338,12 +2261,13 @@ def test_promotion_invoice_number_filter_is_exact_and_applied_before_pagination(
 @pytest.mark.parametrize(
     ("invoice_date", "expected_message"),
     [
-        ("2026-08-27", "不得早于账单确认或锁账日期"),
+        ("2026-08-27", "不得早于账单锁定或正式发布日"),
         ("2026-08-29", "不得晚于服务器当前日期"),
     ],
 )
 def test_promotion_invoice_date_respects_statement_and_server_date_boundaries(
     client: TestClient,
+    db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     invoice_date: str,
     expected_message: str,
@@ -2353,16 +2277,7 @@ def test_promotion_invoice_date_respects_statement_and_server_date_boundaries(
         lambda: datetime(2026, 8, 28, 4, 0, tzinfo=timezone.utc),
     )
     _login(client)
-    confirmed = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": 1100,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": f"invoice-date-confirm-{invoice_date}"},
-    )
-    assert confirmed.status_code == 200
+    _publish_bills(db_session, visible_at=datetime(2026, 8, 28, tzinfo=timezone.utc))
     allocations = _with_current_promotion_group_ids(
         client,
         store_id="store-1",
@@ -2668,7 +2583,9 @@ def test_admin_finance_queries_read_current_invoices_orders_and_stores(
         params={"month": "2026-08", "feeDirection": "MANAGEMENT"},
     )
     assert management_invoices.status_code == 200
-    management_row = management_invoices.json()["data"]["list"][0]
+    management_rows = {row["storeId"]: row for row in management_invoices.json()["data"]["list"]}
+    assert management_rows["store-2"]["invoiceId"] is None
+    management_row = management_rows["store-1"]
     assert management_row["invoiceId"] == "management-invoice-current"
     assert management_row["invoiceAmountCent"] == 2200
     assert management_row["settledAt"] == "2026-10-05T00:00:00+00:00"
@@ -2703,6 +2620,7 @@ def test_admin_finance_queries_read_current_invoices_orders_and_stores(
 def test_admin_finance_summary_keeps_confirmations_monthly_and_pending_nonnegative(
     client: TestClient, db_session: Session
 ) -> None:
+    _publish_bills(db_session, "statement-1-sep-v1")
     _login(client)
     _seed_finance_query_facts(db_session)
     db_session.add_all(
@@ -2864,7 +2782,8 @@ def test_store_submits_and_reads_a_direction_scoped_dispute(
             fee_rate_snapshot=Decimal("0.100000"),
         )
     )
-    db_session.commit()
+    _publish_bills(db_session)
+    assert dashboard_routes._invoiceable_ids(db_session, "PROMOTION", store_id="store-1") == {"statement-1-v2"}
 
     submitted = client.post(
         "/api/v1/store-settlements/statement-1-v2/disputes",
@@ -2892,6 +2811,8 @@ def test_store_submits_and_reads_a_direction_scoped_dispute(
     assert submitted.json()["data"]["feeDirection"] == "PROMOTION"
     assert submitted.json()["data"]["contactPhoneMasked"] == "138****5678"
     assert submitted.json()["data"]["evidence"] == []
+    assert not dashboard_routes._invoiceable_ids(db_session, "PROMOTION", store_id="store-1")
+    assert dashboard_routes._invoiceable_ids(db_session, "MANAGEMENT", store_id="store-1") == {"statement-1-v2"}
     replay = client.post(
         "/api/v1/store-settlements/statement-1-v2/disputes",
         json={
@@ -2924,28 +2845,9 @@ def test_store_submits_and_reads_a_direction_scoped_dispute(
     assert statement["promotionConfirmableAmountCent"] == 1000
     assert statement["managementConfirmableAmountCent"] == 2200
 
-    promotion_confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "PROMOTION",
-            "confirmedAmountCent": statement["promotionConfirmableAmountCent"],
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": "store-dispute-promotion-confirm-0001"},
-    )
-    assert promotion_confirmation.status_code == 200
-    assert promotion_confirmation.json()["data"]["confirmedAmountCent"] == 1000
-    management_confirmation = client.post(
-        "/api/v1/store-settlements/statement-1-v2/confirmations",
-        json={
-            "feeDirection": "MANAGEMENT",
-            "confirmedAmountCent": 2200,
-            "readVersion": 2,
-        },
-        headers={"Idempotency-Key": "store-dispute-management-confirm-0001"},
-    )
-    assert management_confirmation.status_code == 200
-    assert management_confirmation.json()["data"]["confirmedAmountCent"] == 2200
+    assert not dashboard_routes._promotion_invoice_carryforward_projection(db_session, store_id="store-1")[0]
+    management, _ = dashboard_routes._management_invoiceable_projection(db_session, store_id="store-1")
+    assert management[0]["invoiceable_amount_cent"] == 2200
     dispute = db_session.scalar(select(SettlementDispute))
     assert dispute is not None
     assert dispute.contact_phone_ciphertext != "13812345678"
@@ -3438,9 +3340,7 @@ def test_admin_accepts_dispute_by_creating_a_new_immutable_statement_version(
             SettlementStatementConfirmation.fee_direction == 1,
         )
     )
-    assert new_confirmation is not None
-    assert new_confirmation.confirmed_amount_cent == 1000
-    assert new_confirmation.confirmed_by == "system:auto-confirmation"
+    assert new_confirmation is None
     dispute = db_session.scalar(
         select(SettlementDispute).where(SettlementDispute.dispute_id == dispute_id)
     )
@@ -3848,6 +3748,7 @@ def test_finance_import_correction_rejects_stale_competing_preview(
 def test_management_invoice_xlsx_and_factory_deduction_are_versioned_in_full(
     client: TestClient, db_session: Session
 ) -> None:
+    _publish_bills(db_session)
     _login(client)
     invoice_number = "52345678901234567890"
     db_session.add(
@@ -4367,7 +4268,7 @@ def test_admin_finance_queries_and_order_export_share_scope(
     assert promotion_summary.json()["data"]["metrics"] == {
         "statementTotalCent": 2000,
         "confirmedAmountCent": 0,
-        "pendingInvoiceAmountCent": 0,
+        "pendingInvoiceAmountCent": 900,
         "issuedAmountCent": 1100,
         "settledOrDeductedAmountCent": 1100,
     }
@@ -4957,7 +4858,7 @@ def test_simple_invoice_derives_facts_and_preserves_leading_zero_replay_audit(cl
     assert db_session.scalar(select(func.count()).select_from(PromotionInvoice)) == 1
 
 
-@pytest.mark.parametrize("case", ["scope", "cross-store", "unconfirmed", "old-version", "not-current"])
+@pytest.mark.parametrize("case", ["scope", "cross-store", "unpublished", "old-version", "not-current"])
 def test_simple_invoice_preserves_authority_and_version_guards(client, db_session, simple_invoice_context, case):
     payload = simple_invoice_context
     if case == "scope":
@@ -4965,8 +4866,10 @@ def test_simple_invoice_preserves_authority_and_version_guards(client, db_sessio
     elif case == "cross-store":
         payload["allocations"][0]["statementId"] = "statement-2-v1"
         payload["allocations"][0]["statementMonth"] = "2026-08"
-    elif case == "unconfirmed":
-        db_session.query(SettlementStatementConfirmation).filter_by(statement_id="simple-confirmed").delete()
+    elif case == "unpublished":
+        db_session.query(SettlementStatement).filter_by(statement_id="simple-confirmed").update(
+            {"statement_status": 2, "monthly_close_input_sha256": "e" * 64}
+        )
         db_session.commit()
     elif case == "old-version":
         payload["allocations"][0]["readVersion"] = 2

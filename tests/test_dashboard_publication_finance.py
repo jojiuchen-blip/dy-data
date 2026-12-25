@@ -165,11 +165,11 @@ def _legacy_invoices(session, *, include_history=False, **filters):
     items = [source._finance_unbilled_projection_item(session, row, filters["fee_direction"])
              for row in rows]
     if filters["fee_direction"] == "PROMOTION":
-        query = source._promotion_finance_collection_query(
+        query = source._promotion_finance_collection_query(session,
             **{key: value for key, value in filters.items() if key != "fee_direction"})
         items.extend(source._admin_promotion_invoice_item(session, *row) for row in session.execute(query))
     else:
-        query = source._management_invoice_collection_query(include_history=include_history,
+        query = source._management_invoice_collection_query(session, include_history=include_history,
             **{key: value for key, value in filters.items() if key != "fee_direction"})
         items.extend(source._admin_management_invoice_item(session, *row) for row in session.execute(query))
     return publication._json_value(items)

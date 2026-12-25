@@ -16,7 +16,7 @@ def test_finance_computed_statements_show_processing_status() -> None:
     assert "row.processingStatus" in page
     assert "displayFinanceProcessingStatus" in page
     labels = source("utils/userFacingLabels.ts")
-    assert "待确认" in labels and "待提交" in labels
+    assert "暂不可开票" in labels and "待提交" in labels
     assert "门店提交成功后进入列表" not in page
     assert "processingStatus" in source("types/dashboard.ts")
 
@@ -36,19 +36,19 @@ def test_fee_pages_follow_the_frozen_module_order_and_headers() -> None:
         assert action in page
     assert "downloadFinanceImportTemplate" in page + client
     assert "downloadFinanceInvoices" in page + client
-    assert render.index("finance-metric-grid") < render.index("<FinanceImportActionPanel")
+    assert render.index("<MetricStrip") < render.index("<FinanceImportActionPanel")
     assert render.index("<FinanceImportActionPanel") < render.index("推广费发票明细")
 
     for metric in [
         "推广费总额",
-        "已确认金额",
         "待开票金额",
         "已开票金额",
         "审核通过已结算金额",
         "管理费总额",
     ]:
         assert metric in page
-    assert "finance-metric-grid--four" in page
+    assert 'columns={feeDirection === "MANAGEMENT" ? 3 : 4}' in page
+    assert "已确认金额" not in page
     assert "metrics?.statementTotalCent ?? 0" not in page
 
     for header in [
@@ -57,10 +57,9 @@ def test_fee_pages_follow_the_frozen_module_order_and_headers() -> None:
         "账期",
         "推广费总额",
         "管理费总额",
-        "已确认金额",
         "数电专票号码",
         "提交成功时间",
-        "结算归属月",
+        "结算办理月",
         "发票审核状态",
         "审核原因",
         "发票金额",
@@ -72,7 +71,7 @@ def test_fee_pages_follow_the_frozen_module_order_and_headers() -> None:
     assert "/finance/orders/management" in page
 
     management_options = re.search(
-        r'const statusOptions = feeDirection === "PROMOTION"\s*\?\s*promotionInvoiceStatusOptions\s*:\s*\[(.*?)\];',
+        r'const statusOptions = feeDirection === "PROMOTION"\s*\?\s*\[\.\.\.promotionInvoiceStatusOptions,.*?\]\s*:\s*\[(.*?)\];',
         page,
         re.DOTALL,
     )
@@ -319,7 +318,7 @@ def test_management_pending_rows_keep_nullable_fields_and_locate_live_current() 
     assert 'row.invoiceDate ?? "—"' in fees
     assert "row.effectiveSapCode" in fees
     assert "row.statementAmountCent" in fees
-    assert "row.settlementBatchMonth" in fees
+    assert "row.settlementProcessingMonth" in fees
     assert 'feeDirection === "MANAGEMENT" && row.storeId && row.statementMonth ? "更正" : undefined' in fees
     assert "!row.invoiceId" in fees
     assert "!row.isCurrent" in fees

@@ -236,11 +236,12 @@ def test_dydata104_store_page_displays_published_bill_window(browser, dy104_web)
         assert response.ok, response.text()
         statement = response.json()["data"]["list"][0]
         first = datetime.fromisoformat(statement["firstVisibleAt"])
-        due = datetime.fromisoformat(statement["confirmationDueAt"])
+        assert statement["confirmationDueAt"] is None
         shanghai = ZoneInfo("Asia/Shanghai")
         window = page.get_by_text("版本 1 ·", exact=False)
-        expect(window).to_contain_text(first.astimezone(shanghai).strftime("%Y-%m-%d %H:%M") + " 起可核对")
-        expect(window).to_contain_text("最早 " + due.astimezone(shanghai).strftime("%Y-%m-%d %H:%M") + " 自动确认")
+        expect(window).to_contain_text("发布时间 " + first.astimezone(shanghai).strftime("%Y-%m-%d %H:%M"))
+        expect(page.get_by_text("11 日起提交，顺延至下月", exact=False)).to_be_visible()
+        expect(page.get_by_text("自动确认", exact=False)).to_have_count(0)
         page.get_by_role("button", name="账期", exact=True).click()
         with page.expect_response(lambda response: "/store-settlements?" in response.url
                                   and "month=2026-08" in response.url):

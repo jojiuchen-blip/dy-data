@@ -180,14 +180,15 @@ def test_each_commit_changes_only_its_fact_family_and_replays_once(client, db_se
         assert (invoice.invoice_status, invoice.invoice_amount_cent, invoice.factory_deduction_amount_cent) == (3, 2500, 2500)
 
 
-@pytest.mark.parametrize("mutation", ("confirmation", "invoice", "store"))
+@pytest.mark.parametrize("mutation", ("bill", "invoice", "store"))
 def test_management_commit_revalidates_target_after_preview_without_partial_results(client, db_session, mutation):
     _login(client)
     _seed(db_session)
     batch = _upload(client, "MANAGEMENT_FACTORY_RESULT", CONTENTS["MANAGEMENT_FACTORY_RESULT"]).json()["data"]
-    if mutation == "confirmation":
-        confirmation = db_session.scalar(select(SettlementStatementConfirmation).where(SettlementStatementConfirmation.confirmation_id == "matrix-store-1-2026-08-2"))
-        confirmation.confirmed_amount_cent = 2499
+    if mutation == "bill":
+        bill = db_session.scalar(select(SettlementStatement).where(
+            SettlementStatement.statement_id == "matrix-store-1-2026-08"))
+        bill.management_original_fee_cent = bill.management_net_fee_cent = 2499
     elif mutation == "invoice":
         db_session.add(InvoiceRecord(
             invoice_id="competing-management", store_id="store-1", statement_month="2026-08",
@@ -275,10 +276,9 @@ def test_management_later_row_failure_rolls_back_earlier_invoice_and_deduction(c
     content = CONTENTS["MANAGEMENT_FACTORY_RESULT"] + "store-2,2026-08,Store Two,32345678901234567890,2026-08-20,2026-08-21,2500\n"
     preview = _upload(client, "MANAGEMENT_FACTORY_RESULT", content)
     assert preview.json()["data"]["scenario"] == "FIRST_IMPORT_READY", preview.text
-    confirmation = db_session.scalar(select(SettlementStatementConfirmation).where(
-        SettlementStatementConfirmation.confirmation_id == "matrix-store-2-2026-08-2"
-    ))
-    confirmation.confirmed_amount_cent = 2499
+    bill = db_session.scalar(select(SettlementStatement).where(
+        SettlementStatement.statement_id == "matrix-store-2-2026-08"))
+    bill.management_original_fee_cent = bill.management_net_fee_cent = 2499
     db_session.commit()
     before = _facts(db_session)
     response = _commit(client, preview.json()["data"], "matrix-second-row-failure")

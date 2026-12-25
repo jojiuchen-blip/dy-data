@@ -5,6 +5,7 @@ from collections import defaultdict
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import and_, func, or_, select
 
+from src.dy_data.billing_dates import settlement_processing_month
 from dy_api.auth import AuthContext, get_current_user
 from dy_api.routes._data import get_data_store
 from dy_api.routes.dashboard import (
@@ -44,7 +45,7 @@ def _submitted_query(request, current_user, *, month, q, invoice_status):
             allocation.is_current.is_(True),
             allocation.statement_month == month,
         ).exists())
-    status = _normalize_invoice_status(invoice_status, request, fee_direction="PROMOTION")
+    status = _normalize_invoice_status(invoice_status, request, fee_direction="PROMOTION", submitted_only=True)
     if status is not None:
         conditions.append(invoice.invoice_status == status)
     if q and (term := q.strip().lower()):
@@ -90,6 +91,9 @@ def _submitted_items(session, invoices):
                 "invoice_amount_cent": invoice.invoice_amount_cent,
                 "statement_months": sorted(periods[invoice.invoice_id]),
                 "settlement_batch_months": sorted(settlement_periods[invoice.invoice_id]),
+                "settlement_processing_months": sorted(
+                    settlement_processing_month(period) for period in settlement_periods[invoice.invoice_id]
+                ),
                 "registered_at": _promotion_invoice_beijing_datetime(invoice.registered_at),
                 "status": INVOICE_STATUS_NAMES[invoice.invoice_status],
                 "rejection_reason": context["rejections"].get(invoice.invoice_id) if invoice.invoice_status == 4 else None,
@@ -140,11 +144,12 @@ def export_submitted_promotion_invoices(
     for item in items:
         item["statement_months"] = "、".join(item["statement_months"])
         item["settlement_batch_months"] = "、".join(item["settlement_batch_months"])
+        item["settlement_processing_months"] = "、".join(item["settlement_processing_months"])
     fields = {
         "invoice_id": "发票记录ID", "store_id": "门店ID", "store_name": "门店",
         "effective_sap_code": "有效SAP", "invoice_number": "数电专票号码",
         "invoice_amount_cent": "发票金额（元）", "statement_months": "原账期",
-        "registered_at": "提交时间", "settlement_batch_months": "结算归属月",
+        "registered_at": "提交时间", "settlement_processing_months": "结算办理月",
         "status": "发票审核状态", "rejection_reason": "审核原因",
     }
     return _finance_csv_download(request=request, filename_prefix="finance-promotion-submitted-invoices",

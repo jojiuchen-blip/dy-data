@@ -1982,18 +1982,6 @@ export interface BillingConfirmationSummary {
   confirmedAt: string | null;
 }
 
-export interface StoreBillingConfirmationPayload {
-  feeDirection: FeeDirection;
-  confirmedAmountCent: number;
-  readVersion: number;
-}
-
-export interface StoreBillingConfirmationResult extends BillingConfirmationSummary {
-  statementId: string;
-  versionNo: number;
-  isCurrent: boolean;
-}
-
 export type StoreSettlementDisputeType =
   | "RATE_ERROR"
   | "DATA_MISSING"
@@ -2119,6 +2107,7 @@ export interface PromotionInvoiceRow {
   statementId: string;
   statementMonth: string;
   settlementBatchMonth: string;
+  settlementProcessingMonth?: string;
   allocatedAmountCent: number;
 }
 
@@ -2272,6 +2261,7 @@ export interface PromotionInvoiceRegistrationResult extends PromotionInvoiceHead
     statementId: string;
     statementMonth: string;
     settlementBatchMonth: string;
+    settlementProcessingMonth?: string;
     allocatedAmountCent: number;
   }>;
 }
@@ -2314,6 +2304,7 @@ export interface PromotionInvoiceDetail extends PromotionInvoiceHeader {
     statementId: string;
     statementMonth: string;
     settlementBatchMonth: string;
+    settlementProcessingMonth?: string;
     allocatedAmountCent: number;
     isCurrent: boolean;
   }>;
@@ -2340,7 +2331,7 @@ export interface FinanceSummaryData {
 }
 
 export interface FinanceInvoiceRow {
-  processingStatus?: "PENDING_STATEMENT" | "PENDING_CONFIRMATION" | "PENDING_SUBMISSION" | "SUBMITTED";
+  processingStatus?: "PENDING_STATEMENT" | "PENDING_CONFIRMATION" | "NOT_INVOICEABLE" | "PENDING_SUBMISSION" | "SUBMITTED";
   invoiceId: string | null;
   storeId: string;
   storeName: string | null;
@@ -2360,6 +2351,7 @@ export interface FinanceInvoiceRow {
   importBatchId: string | null;
   registeredAt: string | null;
   settlementBatchMonth: string | null;
+  settlementProcessingMonth?: string | null;
   rejectionReason: string | null;
   factoryDeductionDate?: string | null;
   factoryDeductionAmountCent?: number | null;
@@ -2376,6 +2368,7 @@ export interface SubmittedPromotionInvoiceRow {
   invoiceAmountCent: number;
   statementMonths: string[];
   settlementBatchMonths: string[];
+  settlementProcessingMonths?: string[];
   registeredAt: string;
   status: string;
   rejectionReason: string | null;

@@ -2077,7 +2077,7 @@ def install_settlement_user_route(page: Page, role: str) -> None:
 @pytest.mark.parametrize(
     ("name", "url_path", "expected_text", "ready_target"),
     [
-        ("store-invoice", "/settlement/invoice?storeId=store_001&month=2026-08", "开票确认", "heading"),
+        ("store-invoice", "/settlement/invoice?storeId=store_001&month=2026-08", "推广费发票登记", "heading"),
         ("finance-promotion", "/finance/promotion?month=2026-08", "推广服务费", "heading"),
         ("finance-management", "/finance/management?month=2026-08", "管理服务费", "heading"),
         ("finance-orders-promotion", "/finance/orders/promotion?month=2026-08", "推广服务费订单明细", "heading"),
@@ -2104,7 +2104,7 @@ def install_settlement_user_route(page: Page, role: str) -> None:
         ("clue-details", "/clues/details", "线索跟进列表", "text"),
         ("settlement", "/settlement", "单店分账", "heading"),
         ("order-details", "/details", "推广费订单明细", "heading"),
-        ("invoice", "/invoice", "开票确认", "heading"),
+        ("invoice", "/invoice", "推广费发票登记", "heading"),
         ("admin-home", "/admin", "抖音经营中枢后台", "heading"),
         ("admin-accounts", "/admin/accounts", "账号管理", "heading"),
         ("admin-rules", "/admin/rules", "商品分账规则管理", "heading"),
@@ -2245,7 +2245,7 @@ def test_settlement_desktop_subnav_keeps_every_item_visible(
         assert links.all_text_contents() == [
             "全国门店榜单",
             "单店分账",
-            "开票确认",
+            "发票登记",
             "发票状态查看",
         ]
         for index in range(links.count()):
@@ -2519,11 +2519,8 @@ def test_settlement_mock_filter_and_statement_use_the_same_store(
             "上海浦东体验中心",
             timeout=10000,
         )
-        page.get_by_role(
-            "button",
-            name="确认管理服务费",
-            exact=True,
-        ).wait_for(timeout=10000)
+        expect(page.get_by_role("button", name="发起账单异议", exact=True)).to_be_enabled()
+        expect(page.get_by_role("button", name="确认管理服务费", exact=True)).to_have_count(0)
     finally:
         context.close()
 
@@ -2659,7 +2656,7 @@ def test_settlement_does_not_offer_stale_statement_while_filter_refresh_is_pendi
             f"{vite_real_api_base_url}/settlement?storeId=store_001&month=2026-08",
             wait_until="domcontentloaded",
         )
-        page.get_by_role("button", name="确认管理服务费", exact=True).wait_for(timeout=10000)
+        expect(page.get_by_role("button", name="发起账单异议", exact=True)).to_be_enabled()
 
         if filter_kind == "store":
             store_filter = page.get_by_role("combobox", name="门店")
@@ -2672,22 +2669,23 @@ def test_settlement_does_not_offer_stale_statement_while_filter_refresh_is_pendi
         page.wait_for_timeout(100)
         assert len(pending_billing_routes) == 1
 
-        assert page.get_by_role("button", name="确认管理服务费", exact=True).count() == 0
+        expect(page.get_by_role("button", name="发起账单异议", exact=True)).to_be_disabled()
     finally:
         for pending_route in pending_billing_routes:
             pending_route.abort()
         context.close()
 
 
-def test_settlement_version_conflict_closes_dialog_and_refreshes_statement(
+def test_settlement_refreshed_version_replaces_amount_without_approval_calls(
     browser: Browser,
     vite_real_api_base_url: str,
 ) -> None:
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
     billing_requests = 0
-    conflict_seen = False
-    pending_billing_routes: list[object] = []
+    obsolete_calls = []
+    page.on("request", lambda request: obsolete_calls.append(request.url)
+            if request.url.endswith("/confirmations") else None)
     try:
         install_settlement_user_route(page, "admin")
         page.route(
@@ -2729,10 +2727,7 @@ def test_settlement_version_conflict_closes_dialog_and_refreshes_statement(
                 )
                 return
             billing_requests += 1
-            if conflict_seen:
-                pending_billing_routes.append(route)
-                return
-            version = 3 if conflict_seen else 2
+            version = 3 if billing_requests > 1 else 2
             amount = 9000 if version == 2 else 9500
             route.fulfill(
                 status=200,
@@ -2754,69 +2749,19 @@ def test_settlement_version_conflict_closes_dialog_and_refreshes_statement(
 
         page.route("**/api/v1/store-settlements?*", fulfill_billing)
 
-        def reject_confirmation(route) -> None:
-            nonlocal conflict_seen
-            conflict_seen = True
-            route.fulfill(
-                status=409,
-                content_type="application/json",
-                body=json.dumps({
-                    "detail": {
-                        "code": "VERSION_CONFLICT",
-                        "message": "账单版本已变化",
-                        "requestId": "req-confirm-409",
-                    }
-                }, ensure_ascii=False),
-            )
-
-        page.route(
-            "**/api/v1/store-settlements/*/confirmations",
-            reject_confirmation,
-        )
         page.goto(
             f"{vite_real_api_base_url}/settlement?storeId=store_001&month=2026-08",
             wait_until="domcontentloaded",
         )
-        page.get_by_role("button", name="确认管理服务费", exact=True).click()
-        requests_before_confirmation = billing_requests
-        dialog = page.get_by_role("dialog", name="确认管理服务费")
-        with page.expect_response(
-            lambda response: response.url.endswith("/confirmations"),
-            timeout=10000,
-        ) as conflict_response:
-            dialog.get_by_role("button", name="确认提交", exact=True).click()
-
-        assert conflict_response.value.status == 409
-        expect(dialog).to_be_hidden(timeout=10000)
-        page.wait_for_timeout(100)
-        assert len(pending_billing_routes) == 1
-        assert page.get_by_role("button", name="确认管理服务费", exact=True).count() == 0
-
-        pending_billing_routes.pop().fulfill(
-            status=200,
-            content_type="application/json",
-            body=api_payload({
-                "list": [billing_statement_data(
-                    "store_001",
-                    "上海浦东体验中心",
-                    version=3,
-                    management_amount_cent=9500,
-                )],
-                "total": 1,
-                "page": 1,
-                "pageSize": 1,
-                "metricScope": "MONTH",
-                "metrics": {"month": {"promotionAmountCent": 38000, "managementAmountCent": 9500}},
-            }),
-        )
-        management_card = page.locator("article").filter(has_text="管理服务费确认")
-        expect(management_card.get_by_text("¥95.00", exact=True)).to_be_visible(
-            timeout=10000,
-        )
-        assert billing_requests > requests_before_confirmation
+        card = page.locator(".store-finance-direction-card").filter(has_text="管理服务费")
+        expect(card).to_contain_text("90.00")
+        expect(card).to_contain_text("厂端开票")
+        expect(card.get_by_role("button")).to_have_count(0)
+        page.reload(wait_until="domcontentloaded")
+        expect(card).to_contain_text("95.00")
+        expect(page.get_by_role("button", name="发起账单异议", exact=True)).to_be_enabled()
+        assert not obsolete_calls
     finally:
-        for pending_route in pending_billing_routes:
-            pending_route.abort()
         context.close()
 
 

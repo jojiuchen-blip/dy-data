@@ -809,14 +809,11 @@ def _process_queued_jobs(factory, *, resident_priority: bool = False) -> bool:
 def _process_settlement_and_finance_queue(
     factory, *, discover_month_close: bool, allow_automatic_month_close: bool = True,
 ) -> bool:
-    from apps.worker.billing_auto_confirmation import process_due_auto_confirmations
     from apps.ops_agent.resources import ResourceAction
     from apps.worker.resource_monitor import current_resource_decision
 
     if current_resource_decision().action is not ResourceAction.ALLOW:
         return False
-    if process_due_auto_confirmations(factory):
-        return True
     if discover_month_close:
         from apps.worker.monthly_ledger_collection import advance_monthly_coupon_ledgers
 

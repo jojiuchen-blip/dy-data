@@ -20,7 +20,7 @@ def test_invoice_status_is_a_stable_b02_route_in_the_existing_settlement_shell()
 
     assert '"/settlement/invoice/status"' in shell
     assert '{ href: "/settlement/invoice/status", label: "发票状态查看", pageKey: "B02" }' in shell
-    assert '{ href: "/settlement/invoice", label: "开票确认", pageKey: "B02" }' in shell
+    assert '{ href: "/settlement/invoice", label: "发票登记", pageKey: "B02" }' in shell
     assert 'icon: "chart"' in shell
 
     # The store-only change must not rewrite the protected finance navigation.
@@ -55,10 +55,8 @@ def test_store_finance_pages_share_the_business_timeline_without_demo_copy() -> 
 
     for required_step in [
         "月度结束",
-        "系统核查",
-        "账单确认",
-        "自动确认",
-        "发票提交",
+        "正式出账",
+        "提交推广费发票",
         "厂端审核",
         "审核通过/已结算",
     ]:
@@ -66,14 +64,13 @@ def test_store_finance_pages_share_the_business_timeline_without_demo_copy() -> 
 
     for required_deadline in [
         'meta: "每月最后一日"',
-        'meta: "次月1日"',
-        'meta: "次月1—6日"',
-        'meta: "次月6日24:00"',
-        'meta: "当月10日前"',
+        'meta: "月结核对通过后"',
+        'meta: "每月10日（含当天）截止"',
     ]:
         assert required_deadline in timeline
 
     for forbidden_deadline in [
+        "账单确认", "自动确认", "次月6日",
         'meta: "完成当月闭环"',
         'meta: "次月 1—5 日"',
         'meta: "次月 8 日 24:00 前"',
@@ -140,8 +137,8 @@ def test_store_invoice_keeps_real_registration_and_adds_formal_invoice_guidance(
     assert "一键复制全部开票信息" in page
     assert 'icon="copy"' in page
     assert "store-finance-registration-reminder" not in page
-    assert "当月10号前开票提交，当月结算；10号后开票提交将在下月结算。" in page
-    assert "当月10日前登记成功进入当月结算批次；10日后登记进入下月结算批次。" in page
+    assert "每月 10 日（含当天）前在系统提交成功，进入当月结算批次。11 日起提交，顺延至下月。" in page
+    assert "promotionConfirmation" not in page
     assert "10日24:00前" not in page
     assert "20 位数电专票号码" in page
     assert "校验并登记发票" in page
@@ -182,7 +179,7 @@ def test_invoice_status_page_filters_backend_rows_and_loads_detail() -> None:
         "发票状态",
         "审核结果",
         "原因",
-        "结算归属",
+        "结算办理月",
         "服务名称",
         "开票日期",
         "差额原因",
@@ -361,7 +358,7 @@ def test_missing_store_finance_metrics_are_not_rendered_as_real_zero_values() ->
     assert 'formatCurrency(originalAmount ?? 0)' not in settlement
 
     assert 'displayInvoiceSummary ? formatCurrency(displayInvoiceSummary.invoiceAmountCent) : invoiceAmountPlaceholder' in invoice
-    for text in ("账单金额读取失败，请重试", "所选账期尚无账单", "账单待确认，尚不可开票", "本期金额为0，无需开票"):
+    for text in ("账单金额读取失败，请重试", "所选账期尚无账单", "当前无可登记金额，请核对发票、异议或结转状态", "本期金额为 0，无需开票"):
         assert text in invoice
     assert 'promotionAmountCent ?? 0)}' not in invoice
 

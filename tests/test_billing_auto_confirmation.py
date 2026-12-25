@@ -1,4 +1,4 @@
-"""Overdue confirmation uses bill month, exact source state and durable holds."""
+"""Legacy previews stay read-only. No scheduler, signed replay or CLI can confirm."""
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
@@ -17,6 +17,18 @@ from apps.api.dy_api.models import (
 )
 from apps.worker import billing_auto_confirmation as service
 from test_billing_statement_generation import _seed, _module
+
+def test_retired_cli_rejects_apply_before_opening_session_or_creating_report(monkeypatch, tmp_path):
+    from scripts.ops import confirm_overdue_statements as cli
+
+    report = tmp_path / "retired.json"
+    monkeypatch.setattr(cli.sys, "argv", ["confirm", "--apply", "--expected-hash", "historic", "--report", str(report)])
+    monkeypatch.setattr(cli, "get_session_factory", lambda: pytest.fail("unexpected database access"))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 2
+    assert not report.exists()
+
 
 NOW = datetime(2026, 10, 30, tzinfo=timezone.utc)
 NORMAL_PUBLICATION = datetime(2026, 9, 1, tzinfo=timezone.utc)
@@ -154,7 +166,7 @@ def seed_frozen_confirmation_store(session, monkeypatch, *, adopt=False, empty=F
     return sessionmaker(bind=session.get_bind(), autoflush=False, expire_on_commit=False)
 
 
-def assert_frozen_store_can_confirm_without_waiting_for_peer(factory):
+def assert_frozen_preview_remains_read_only(factory):
     report = service.preview_auto_confirmation(factory, now=MONTHLY_CONFIRMATION_NOW)
     assert report["counts"] == {"candidate": 2, "blocked": 2}
     assert {(row["store_id"], row["reason"]) for row in report["rows"]} == {
@@ -167,17 +179,20 @@ def assert_frozen_store_can_confirm_without_waiting_for_peer(factory):
             input_fingerprint="other-head", published_at=MONTHLY_CONFIRMATION_NOW))
         session.flush()
         session.get(SettlementProjectionActive, "settlement").generation_id = "other-head"
-    result = service.apply_auto_confirmation(
-        factory, now=MONTHLY_CONFIRMATION_NOW, preview_hash=first["preview_hash"], **options,
-    )
-    assert result["confirmed_count"] == 2
-    assert all(row["source_proof"] for row in result["confirmed"])
+    assert first["counts"] == {"candidate": 2}
+    assert all(row["source_proof"] for row in first["rows"])
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(
+            factory, now=MONTHLY_CONFIRMATION_NOW, preview_hash=first["preview_hash"], **options,
+        )
+    with factory() as session:
+        assert not session.scalar(select(SettlementStatementConfirmation))
 
 
 @pytest.mark.parametrize("adopt", [False, True])
 def test_frozen_confirmation_ignores_unrelated_retries_and_head_changes(db_session, monkeypatch, adopt):
     factory = seed_frozen_confirmation_store(db_session, monkeypatch, adopt=adopt)
-    assert_frozen_store_can_confirm_without_waiting_for_peer(factory)
+    assert_frozen_preview_remains_read_only(factory)
 
 
 @pytest.mark.parametrize("changed,reason", [
@@ -232,31 +247,29 @@ def test_cutoff_rejects_invalid_month(month):
         service.confirmation_due_at(month)
 
 
-def test_dry_run_then_commit_readback_and_no_duplicate(ready_bills):
+def test_legacy_preview_cannot_create_facts_even_on_replay(ready_bills):
     preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     assert preview["counts"] == {"candidate": 2}, preview
     with ready_bills() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
-    result = service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
-    assert result["confirmed_count"] == 2
-    replay = service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
-    assert replay["replayed"] is True and replay["confirmed_count"] == 0 and replay["original_confirmed_count"] == 2
+    for _ in range(2):
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+            service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
     with ready_bills() as session:
-        rows = list(session.scalars(select(SettlementStatementConfirmation)))
-        assert [(row.fee_direction, row.confirmed_amount_cent, row.confirmed_by) for row in rows] == [
-            (1, 1000, "system:auto-confirmation"), (2, 1000, "system:auto-confirmation")]
-        assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
-            FinanceOperationAudit.operation_type == "AUTO_CONFIRM_STATEMENT")) == 2
-    repeated = service.preview_auto_confirmation(ready_bills, now=NOW)
-    assert repeated["counts"] == {"already_confirmed": 2}
-    assert service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=repeated["preview_hash"])["confirmed_count"] == 0
+        assert not session.scalar(select(SettlementStatementConfirmation))
+        assert not session.scalar(select(FinanceOperationAudit).where(
+            FinanceOperationAudit.operation_type.in_(("AUTO_CONFIRM_STATEMENT", "AUTO_CONFIRM_BATCH"))))
+    assert service.preview_auto_confirmation(ready_bills, now=NOW)["counts"] == {"candidate": 2}
 
 
 def assert_replay_read_only_with_commit_hook(factory, mode):
-    """A committed receipt replay must not enter before_commit or change facts."""
+    """A preview replay must not enter before_commit or change historical facts."""
+    with factory.begin() as session:
+        bill = session.scalar(select(SettlementStatement))
+        session.add(SettlementStatementConfirmation(confirmation_id="historical-auto",
+            statement_id=bill.statement_id, fee_direction=1, confirmed_amount_cent=1000,
+            confirmed_by="system:auto-confirmation", confirmed_at=NOW))
     preview = service.preview_auto_confirmation(factory, now=NOW)
-    original = service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
-    assert original["confirmed_count"] == 2
 
     def snapshot():
         with factory() as session:
@@ -288,13 +301,11 @@ def assert_replay_read_only_with_commit_hook(factory, mode):
 
     event.listen(Session, "before_commit", inject)
     try:
-        replay = service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+            service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
     finally:
         event.remove(Session, "before_commit", inject)
     assert attempted == []
-    assert replay["replayed"] is True and replay["confirmed_count"] == 0
-    assert replay["original_confirmed_count"] == original["confirmed_count"]
-    assert set(replay["confirmation_ids"]) == {row["confirmation_id"] for row in original["confirmed"]}
     assert snapshot() == before
 
 
@@ -327,7 +338,7 @@ def seed_negative_adjustments(factory):
                 product_scope="scope", product_type="type", base_amount_cent=0, fee_amount_cent=-2000, rule_version="v1"))
 
 
-def test_negative_management_and_signed_promotion_use_same_manual_contract(ready_bills):
+def test_negative_fees_do_not_generate_confirmations(ready_bills):
     seed_negative_adjustments(ready_bills)
     from dy_api.routes.dashboard import _statement_confirmable_amounts, _statement_header_item
     with ready_bills() as session:
@@ -336,14 +347,13 @@ def test_negative_management_and_signed_promotion_use_same_manual_contract(ready
     preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     assert preview["counts"] == {"candidate": 2}
     assert [(row["amount_cent"], row["statement_amount_cent"]) for row in preview["rows"]] == [(-1000, -1000), (0, -1000)]
-    result = service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
-    assert result["confirmed_count"] == 2
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
     with ready_bills() as session:
         header = _statement_header_item(session, session.scalar(select(SettlementStatement)))
-        assert header["promotion_confirmation"]["confirmed_amount_cent"] == -1000
-        assert header["management_confirmation"]["confirmed_amount_cent"] == 0
-    replay = service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
-    assert replay["replayed"] is True and replay["confirmed_count"] == 0
+        assert header["promotion_confirmation"] is None
+        assert header["management_confirmation"] is None
+        assert not header["promotion_invoiceable_amount_cent"]
 
 
 def test_deadline_before_and_after_normal_cutoff(ready_bills):
@@ -379,14 +389,13 @@ def test_late_bill_starts_window_only_on_publication(ready_bills):
     early = service.preview_auto_confirmation(ready_bills, now=due - timedelta(microseconds=1))
     assert early["counts"] == {"not_due": 2}
     assert {row["due_at"] for row in early["rows"]} == {due.isoformat()}
-    assert service.apply_auto_confirmation(
-        ready_bills, now=due - timedelta(microseconds=1), preview_hash=early["preview_hash"],
-    )["confirmed_count"] == 0
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=due - timedelta(microseconds=1),
+                                        preview_hash=early["preview_hash"])
     eligible = service.preview_auto_confirmation(ready_bills, now=due)
     assert eligible["counts"] == {"candidate": 2}
-    assert service.apply_auto_confirmation(
-        ready_bills, now=due, preview_hash=eligible["preview_hash"],
-    )["confirmed_count"] == 2
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=due, preview_hash=eligible["preview_hash"])
 
 
 def test_failed_and_incomplete_publication_does_not_start_bill_window(db_session, ready_bills, monkeypatch):
@@ -450,9 +459,7 @@ def assert_statement_publication_visibility(db_session, ready_bills, monkeypatch
         bill = session.scalar(select(SettlementStatement).where(SettlementStatement.statement_id == delayed_id))
         header = _statement_header_item(session, bill)
         assert header["first_visible_at"] == second.published_at
-        assert header["confirmation_due_at"] == service.confirmation_due_at(
-            bill.statement_month, first_visible_at=second.published_at,
-        )
+        assert header["confirmation_due_at"] is None
 
 
 def test_incomplete_real_collection_signal_blocks(ready_bills, monkeypatch):
@@ -491,7 +498,8 @@ def test_unsafe_state_has_explicit_refusal_and_zero_confirmation(ready_bills, ch
             session.add(JobRun(job_id="running-rebuild", job_name="settlement_rebuild", status="queued" if change == "queued" else "running"))
     preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     assert {row["reason"] for row in preview["rows"]} == {reason}
-    assert service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])["confirmed_count"] == 0
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
 
 
 def test_one_disputed_direction_does_not_block_other(ready_bills):
@@ -504,7 +512,8 @@ def test_one_disputed_direction_does_not_block_other(ready_bills):
     preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     assert [(row["direction"], row["state"], row["reason"]) for row in preview["rows"]] == [
         (1, "candidate", None), (2, "blocked", "DISPUTE_PROTECTED")]
-    assert service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])["confirmed_count"] == 1
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
 
 
 def test_hold_and_explicit_release_are_durable_audited_and_idempotent(ready_bills):
@@ -532,7 +541,7 @@ def test_manual_confirmation_after_preview_rejects_whole_stale_apply(ready_bills
         session.add(SettlementStatementConfirmation(confirmation_id="synthetic-manual",
             statement_id=bill.statement_id, fee_direction=1, confirmed_amount_cent=1000,
             confirmed_by="manual-user", confirmed_at=NOW))
-    with pytest.raises(service.AutoConfirmationConflict, match="preview changed"):
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
         service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
     with ready_bills() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 1
@@ -548,46 +557,40 @@ def test_hold_change_after_preview_rejects_apply(ready_bills):
         service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
 
 
-def test_scheduler_default_off_and_enabled_compensation_is_observable(ready_bills, monkeypatch):
+def test_scheduler_cannot_resume_from_legacy_environment(ready_bills, monkeypatch):
     monkeypatch.delenv("BILLING_AUTO_CONFIRM_ENABLED", raising=False)
     assert service.process_due_auto_confirmations(object()) is False
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_ENABLED", "true")
     monkeypatch.delenv("BILLING_AUTO_CONFIRM_START_MONTH", raising=False)
     assert service.process_due_auto_confirmations(object()) is False
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_START_MONTH", "2026-08")
-    assert service.process_due_auto_confirmations(ready_bills) is True
+    assert service.auto_confirmation_enabled() is False
     assert service.process_due_auto_confirmations(ready_bills) is False
     with ready_bills() as session:
         job = session.scalar(select(JobRun).where(JobRun.job_name == "billing_auto_confirmation"))
-        assert job.status == "success" and job.metadata_json["confirmed_count"] == 2
+        assert job is None
+        assert not session.scalar(select(SettlementStatementConfirmation))
 
 
-def test_scheduler_failure_is_recorded_and_retried_with_backoff(ready_bills, monkeypatch):
+def test_scheduler_does_not_retry_retired_commands(ready_bills, monkeypatch):
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_ENABLED", "true")
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_START_MONTH", "2026-08")
-    def fail(*args, **kwargs):
-        raise service.AutoConfirmationConflict("synthetic source change")
-    monkeypatch.setattr(service, "apply_auto_confirmation", fail)
-    assert service.process_due_auto_confirmations(ready_bills) is True
-    assert service.process_due_auto_confirmations(ready_bills) is False
-    with ready_bills() as session:
-        job = session.scalar(select(JobRun).where(JobRun.job_name == "billing_auto_confirmation"))
-        assert job.status == "failed" and job.metadata_json["error_type"] == "AutoConfirmationConflict"
-        assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
+    monkeypatch.setattr(service, "apply_auto_confirmation", lambda *a, **kw: pytest.fail("retired worker ran"))
+    for _ in range(2):
+        assert service.process_due_auto_confirmations(ready_bills) is False
 
 
-def test_scheduler_excludes_history_but_explicit_review_can_confirm_it(ready_bills, monkeypatch):
+def test_scheduler_and_explicit_scope_cannot_confirm_history(ready_bills, monkeypatch):
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_ENABLED", "true")
     monkeypatch.setenv("BILLING_AUTO_CONFIRM_START_MONTH", "2026-09")
-    assert service.process_due_auto_confirmations(ready_bills) is True
+    assert service.process_due_auto_confirmations(ready_bills) is False
     with ready_bills() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
     scope = {"months": ("2026-08",), "store_ids": ("billing-store",)}
     preview = service.preview_auto_confirmation(ready_bills, now=NOW, **scope)
     assert preview["counts"] == {"candidate": 2}
-    assert service.apply_auto_confirmation(
-        ready_bills, now=NOW, preview_hash=preview["preview_hash"], **scope,
-    )["confirmed_count"] == 2
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"], **scope)
 
 
 def seed_many_bills(factory, count):
@@ -645,17 +648,16 @@ def test_one_five_fifty_bill_queries_are_bounded_and_authority_is_read_once(read
 
 
 def test_source_row_cap_refuses_before_writing(ready_bills, monkeypatch):
-    preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     monkeypatch.setattr(service, "MAX_BATCH_SOURCE_ROWS", 1)
     with pytest.raises(service.AutoConfirmationConflict, match="row limit"):
-        service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
+        service.preview_auto_confirmation(ready_bills, now=NOW)
     with ready_bills() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
             FinanceOperationAudit.operation_type.in_(("AUTO_CONFIRM_BATCH", "AUTO_CONFIRM_STATEMENT")))) == 0
 
 
-def test_wall_budget_expiring_during_flush_rolls_back_all_directions(ready_bills, monkeypatch):
+def test_retired_apply_does_not_start_flush(ready_bills, monkeypatch):
     preview = service.preview_auto_confirmation(ready_bills, now=NOW)
     clock, inserted = [0.0], []
     monkeypatch.setattr(service, "_wall_clock", lambda: clock[0])
@@ -666,11 +668,11 @@ def test_wall_budget_expiring_during_flush_rolls_back_all_directions(ready_bills
             clock[0] = 31.0
     event.listen(engine, "after_cursor_execute", expire)
     try:
-        with pytest.raises(service.AutoConfirmationConflict, match="wall budget"):
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
             service.apply_auto_confirmation(ready_bills, now=NOW, preview_hash=preview["preview_hash"])
     finally:
         event.remove(engine, "after_cursor_execute", expire)
-    assert inserted
+    assert inserted == []
     with ready_bills() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
@@ -711,7 +713,8 @@ def test_missing_target_overlay_only_becomes_zero_with_exact_empty_generation_ev
     assert [row["amount_cent"] for row in preview["rows"]] == [0, 0]
     if keep_audit:
         assert preview["counts"] == {"candidate": 2}
-        assert service.apply_auto_confirmation(ready_bills, now=NOW, store_ids=("billing-store",),
-            preview_hash=preview["preview_hash"])["confirmed_count"] == 2
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+            service.apply_auto_confirmation(ready_bills, now=NOW, store_ids=("billing-store",),
+                                            preview_hash=preview["preview_hash"])
     else:
         assert {row["reason"] for row in preview["rows"]} == {"BILL_SOURCE_EVIDENCE_MISSING"}

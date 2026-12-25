@@ -60,7 +60,7 @@ def test_invoice_status_has_cross_period_status_contract_and_summary_sections() 
 
     assert "fetchStoreInvoiceStatus" in page
     assert "账单总额" in page
-    assert "已确认金额" in page
+    assert "已确认金额" not in page
     assert "已开票金额" in page
     assert "审核通过/已结算金额" in page
     assert "待开票金额" in page
@@ -77,7 +77,7 @@ def test_store_shell_uses_four_page_uat_navigation_and_keeps_details_as_drilldow
 
     nav_block = shell.split("const settlementNavItems", 1)[1].split("const financeNavItems", 1)[0]
     assert '{ href: "/settlement", label: "单店分账", pageKey: "B02" }' in nav_block
-    assert '{ href: "/settlement/invoice", label: "开票确认", pageKey: "B02" }' in nav_block
+    assert '{ href: "/settlement/invoice", label: "发票登记", pageKey: "B02" }' in nav_block
     assert '{ href: "/settlement/invoice/status", label: "发票状态查看", pageKey: "B02" }' in nav_block
     assert '{ href: "/settlement/details", label: "订单费用明细"' not in nav_block
     assert '{ href: "/details", label: "订单费用明细"' not in nav_block

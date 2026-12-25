@@ -19,7 +19,7 @@ VIEWPORTS = [(390, 844), (768, 1024), (1440, 900)]
 PAGES = [
     ("store-ranking", "/ranking?month=2026-08&sortBy=promotionNetFeeCent", "全国门店月度榜单"),
     ("store-settlement", "/settlement?storeId=store_001&month=2026-08", "单店分账"),
-    ("store-invoice", "/settlement/invoice?storeId=store_001&month=2026-08", "开票确认"),
+    ("store-invoice", "/settlement/invoice?storeId=store_001&month=2026-08", "推广费发票登记"),
     ("invoice-status", "/settlement/invoice/status?storeId=store_001&month=2026-08", "发票状态查看"),
 ]
 
@@ -34,17 +34,12 @@ def install_store_finance_routes(page) -> None:
         "versionNo": 2,
         "isCurrent": True,
         "supersedesStatementId": "STMT-VISUAL-000",
-        "status": "CONFIRMED",
+        "status": "LOCKED",
         "promotionAmountCent": 1024,
         "managementAmountCent": 512,
         "promotionConfirmableAmountCent": 1024,
         "managementConfirmableAmountCent": 512,
-        "promotionConfirmation": {
-            "confirmationId": "CONF-VISUAL-001",
-            "status": "CONFIRMED",
-            "confirmedAmountCent": 1024,
-            "confirmedAt": "2026-08-06T10:00:00+08:00",
-        },
+        "promotionConfirmation": None,
         "managementConfirmation": None,
         "promotionInvoiceStatus": "PENDING_INVOICE",
         "promotionInvoiceableAmountCent": 1024,
@@ -324,7 +319,9 @@ def test_store_finance_pages_render_the_formal_flow_at_supported_widths(
         timeline = page.locator(".store-finance-timeline")
         if name == "store-invoice":
             timeline.wait_for(timeout=10000)
-            assert timeline.locator("li").count() == 7
+            assert timeline.locator("li").count() == 5
+            assert "11 日起提交，顺延至下月" in timeline.inner_text()
+            assert "自动确认" not in timeline.inner_text()
         else:
             assert timeline.count() == 0
         assert page.get_by_text("DYDATA-19 · Mock", exact=True).count() == 0
@@ -431,17 +428,12 @@ def test_invoice_period_is_locked_and_all_billable_periods_are_presented_without
             "versionNo": 1,
             "isCurrent": True,
             "supersedesStatementId": None,
-            "status": "CONFIRMED",
+            "status": "LOCKED",
             "promotionAmountCent": 1024,
             "managementAmountCent": 512,
             "promotionConfirmableAmountCent": 1024,
             "managementConfirmableAmountCent": 512,
-            "promotionConfirmation": {
-                "confirmationId": f"CONF-{month}",
-                "status": "CONFIRMED",
-                "confirmedAmountCent": 1024,
-                "confirmedAt": f"{month}-06T10:00:00+08:00",
-            },
+            "promotionConfirmation": None,
             "managementConfirmation": None,
             "promotionInvoiceStatus": "PENDING_INVOICE" if invoiceable else "APPROVED",
             "promotionInvoiceableAmountCent": 1024 if invoiceable else 0,

@@ -202,7 +202,7 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
     { key: "invoiceStatus", title: "发票状态", render: (row) => displayPromotionInvoiceRecordStatus(row.status) },
     { key: "review", title: "审核结果", minWidth: 180, render: (row) => displayFinanceInvoiceStatus(row.status) },
     { key: "reason", title: "原因", minWidth: 180, render: (row) => row.rejectionReason ?? "暂无数据" },
-    { key: "settlement", title: "结算归属", render: (row) => row.settlementBatchMonth || "暂无数据" },
+    { key: "settlement", title: "结算办理月", render: (row) => row.settlementProcessingMonth || "暂无数据" },
     { key: "action", title: "操作", render: (row) => <Button onClick={() => setSelectedInvoiceId(row.invoiceId)} size="sm" variant={selectedInvoiceId === row.invoiceId ? "soft" : "secondary"}>查看详情</Button> },
   ];
   const replacementColumns: Column<PromotionInvoiceReplacementCandidate>[] = [
@@ -247,7 +247,6 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
 
       <section className="metric-grid store-summary-metrics" aria-label="发票汇总">
         <MetricCard label="账单总额" value={displayAmount(metrics, "statementTotalCent")} />
-        <MetricCard label="已确认金额" value={displayAmount(metrics, "confirmedAmountCent")} />
         <MetricCard label="已开票金额" value={displayAmount(metrics, "issuedAmountCent")} />
         <MetricCard label="审核通过/已结算金额" value={displayAmount(metrics, "approvedAmountCent")} />
         <MetricCard label="待开票金额" value={displayAmount(metrics, "pendingInvoiceAmountCent")} />
@@ -274,7 +273,7 @@ export function StoreInvoiceStatusPage({ currentUser, searchParams }: StoreInvoi
       {selectedInvoiceId ? <section className="content-section store-finance-status-detail" aria-label="发票审核详情">
         <div className="section-title"><div><h2>审核详情</h2><p>发票状态事件和账期分配来自真实接口。</p></div></div>
         {detailResource.loading ? <ResourcePanel>正在加载发票详情…</ResourcePanel> : !detail ? <ResourcePanel>暂无数据</ResourcePanel> : <>
-          <div className="store-finance-status-detail__grid"><dl><div><dt>发票号码</dt><dd>{detail.invoiceNumber}</dd></div><div><dt>审核状态</dt><dd>{displayFinanceInvoiceStatus(detail.status)}</dd></div><div><dt>发票金额</dt><dd>{formatCurrency(detail.invoiceAmountCent)}</dd></div><div><dt>登记时间</dt><dd>{formatDateTime(detail.registeredAt)}</dd></div><div><dt>最近回传</dt><dd>{latestStatus ? formatDateTime(latestStatus.occurredAt) : "暂无数据"}</dd></div><div><dt>审核原因</dt><dd>{detail.status === "REJECTED_REUPLOAD" ? (latestStatus?.resultReason ?? selectedRow?.rejectionReason ?? "暂无数据") : "当前状态无需补充审核原因"}</dd></div></dl><div><h3>结算账期分配</h3>{detail.allocations.length ? <ul>{detail.allocations.map((allocation) => <li key={allocation.allocationId}>{allocation.statementMonth} · {formatCurrency(allocation.allocatedAmountCent)} · 结算归属月 {allocation.settlementBatchMonth}</li>)}</ul> : <p>暂无数据</p>}</div></div>
+          <div className="store-finance-status-detail__grid"><dl><div><dt>发票号码</dt><dd>{detail.invoiceNumber}</dd></div><div><dt>审核状态</dt><dd>{displayFinanceInvoiceStatus(detail.status)}</dd></div><div><dt>发票金额</dt><dd>{formatCurrency(detail.invoiceAmountCent)}</dd></div><div><dt>登记时间</dt><dd>{formatDateTime(detail.registeredAt)}</dd></div><div><dt>最近回传</dt><dd>{latestStatus ? formatDateTime(latestStatus.occurredAt) : "暂无数据"}</dd></div><div><dt>审核原因</dt><dd>{detail.status === "REJECTED_REUPLOAD" ? (latestStatus?.resultReason ?? selectedRow?.rejectionReason ?? "暂无数据") : "当前状态无需补充审核原因"}</dd></div></dl><div><h3>结算账期分配</h3>{detail.allocations.length ? <ul>{detail.allocations.map((allocation) => <li key={allocation.allocationId}>{allocation.statementMonth} · {formatCurrency(allocation.allocatedAmountCent)} · 结算办理月 {allocation.settlementProcessingMonth ?? "暂无数据"}</li>)}</ul> : <p>暂无数据</p>}</div></div>
           {detail.status === "REJECTED_REUPLOAD" ? <div className="store-finance-status-detail__actions">
             <Button disabled={lifecycleInvoiceId === detail.invoiceId} loading={lifecycleInvoiceId === detail.invoiceId} onClick={() => selectedRow && void handleLifecycleEvent(selectedRow, "RED_FLUSHED")} size="sm" variant="secondary">登记红冲</Button>
             <Button disabled={lifecycleInvoiceId === detail.invoiceId} loading={lifecycleInvoiceId === detail.invoiceId} onClick={() => selectedRow && void handleLifecycleEvent(selectedRow, "VOIDED")} size="sm" variant="secondary">登记作废</Button>

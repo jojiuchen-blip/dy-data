@@ -25,3 +25,9 @@ def confirmation_due_at(
         tzinfo=SHANGHAI,
     )
     return max(normal_due, grace_due).astimezone(timezone.utc)
+
+
+def settlement_processing_month(batch_month: str) -> str:
+    """The existing billing batch key names the month preceding processing."""
+    start = date.fromisoformat(f"{batch_month}-01")
+    return (start.replace(day=28) + timedelta(days=4)).strftime("%Y-%m")

@@ -513,7 +513,7 @@ body {
 
 .uat-invoice-rhythm ol {
   display: grid;
-  grid-template-columns: repeat(7, minmax(138px, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   list-style: none;
   margin: 0;
   min-width: 966px;

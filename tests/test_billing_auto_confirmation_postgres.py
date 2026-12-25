@@ -1,10 +1,9 @@
-"""Dedicated-schema PostgreSQL concurrency gate for automatic confirmation."""
+"""Dedicated PostgreSQL gate for concurrent attempts to use retired confirmation paths."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 
 import pytest
 from sqlalchemy import event, func, select, text, insert
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import FinanceOperationAudit, SettlementStatement, SettlementStatementConfirmation
@@ -12,7 +11,7 @@ from apps.worker import billing_auto_confirmation as service
 from test_billing_auto_confirmation import (
     NOW, seed_ready_bills, seed_negative_adjustments, seed_many_bills, seed_zero_bill,
     assert_replay_read_only_with_commit_hook, assert_statement_publication_visibility,
-    seed_frozen_confirmation_store, assert_frozen_store_can_confirm_without_waiting_for_peer,
+    seed_frozen_confirmation_store, assert_frozen_preview_remains_read_only,
 )
 from test_dashboard_publication_finance_postgres import POSTGRES_URL, postgres_session
 
@@ -26,7 +25,7 @@ def test_postgres_visibility_is_atomic_with_publication(postgres_session, monkey
 
 def test_postgres_frozen_store_confirmation_ignores_peer_retry(postgres_session, monkeypatch):
     factory = seed_frozen_confirmation_store(postgres_session, monkeypatch, adopt=True)
-    assert_frozen_store_can_confirm_without_waiting_for_peer(factory)
+    assert_frozen_preview_remains_read_only(factory)
 
 
 @pytest.mark.parametrize("mode", ["orm", "sql"])
@@ -35,7 +34,7 @@ def test_postgres_replay_read_only_never_runs_commit_hooks(postgres_session, mon
     assert_replay_read_only_with_commit_hook(factory, mode)
 
 
-def test_postgres_one_winner_for_same_reviewed_batch(postgres_session, monkeypatch):
+def test_postgres_rejects_both_legacy_writers(postgres_session, monkeypatch):
     factory = seed_ready_bills(postgres_session, monkeypatch)
     preview = service.preview_auto_confirmation(factory, now=NOW)
     assert preview["counts"] == {"candidate": 2}
@@ -51,14 +50,14 @@ def test_postgres_one_winner_for_same_reviewed_batch(postgres_session, monkeypat
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(apply) for _ in range(2)]
         outcomes = [future.result(timeout=15) for future in futures]
-        assert outcomes.count(2) == 1 and all(value in (0, 2, "conflict") for value in outcomes)
+        assert outcomes == ["conflict", "conflict"]
     with factory() as session:
-        assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 2
+        assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
-            FinanceOperationAudit.operation_type == "AUTO_CONFIRM_STATEMENT")) == 2
+            FinanceOperationAudit.operation_type == "AUTO_CONFIRM_STATEMENT")) == 0
 
 
-def test_postgres_manual_confirmation_while_auto_waits_keeps_manual_fact(postgres_session, monkeypatch):
+def test_postgres_retired_apply_never_waits_for_lock_or_overwrites_history(postgres_session, monkeypatch):
     factory = seed_ready_bills(postgres_session, monkeypatch)
     preview = service.preview_auto_confirmation(factory, now=NOW)
     waiting = Event()
@@ -78,10 +77,10 @@ def test_postgres_manual_confirmation_while_auto_waits_keeps_manual_fact(postgre
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(service.apply_auto_confirmation, factory,
                     now=NOW, preview_hash=preview["preview_hash"])
-                assert waiting.wait(timeout=5)
+                with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+                    pending.result(timeout=5)
+                assert not waiting.is_set()
                 manual.commit()
-                with pytest.raises(service.AutoConfirmationConflict, match="preview changed"):
-                    pending.result(timeout=15)
         finally:
             event.remove(engine, "before_cursor_execute", before_cursor)
     with factory() as session:
@@ -99,7 +98,8 @@ def test_postgres_explicit_hold_persists_across_new_sessions(postgres_session, m
             operator="synthetic-admin", request_key="pg-review-hold")
     preview = service.preview_auto_confirmation(factory, now=NOW)
     assert preview["rows"][0]["reason"] == "EXPLICIT_REVIEW_HOLD"
-    assert service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])["confirmed_count"] == 1
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
 
 
 def test_postgres_negative_management_is_zero_and_promotion_stays_signed(postgres_session, monkeypatch):
@@ -108,10 +108,10 @@ def test_postgres_negative_management_is_zero_and_promotion_stays_signed(postgre
     preview = service.preview_auto_confirmation(factory, now=NOW)
     assert preview["counts"] == {"candidate": 2}
     assert [row["amount_cent"] for row in preview["rows"]] == [-1000, 0]
-    service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
     with factory() as session:
-        assert [(row.fee_direction, row.confirmed_amount_cent) for row in session.scalars(
-            select(SettlementStatementConfirmation).order_by(SettlementStatementConfirmation.fee_direction))] == [(1, -1000), (2, 0)]
+        assert not session.scalar(select(SettlementStatementConfirmation))
 
 
 def test_postgres_fifty_bill_batch_has_fixed_data_reads(postgres_session, monkeypatch):
@@ -134,7 +134,7 @@ def test_postgres_fifty_bill_batch_has_fixed_data_reads(postgres_session, monkey
     assert len(set(counts)) == 1 and max(counts) <= 25, counts
 
 
-def test_postgres_wall_budget_after_first_write_rolls_back_every_fact(postgres_session, monkeypatch):
+def test_postgres_retired_apply_never_enters_write_transaction(postgres_session, monkeypatch):
     factory = seed_ready_bills(postgres_session, monkeypatch)
     preview = service.preview_auto_confirmation(factory, now=NOW)
     clock = [0.0]
@@ -145,10 +145,11 @@ def test_postgres_wall_budget_after_first_write_rolls_back_every_fact(postgres_s
             clock[0] = 31.0
     event.listen(engine, "after_cursor_execute", expire)
     try:
-        with pytest.raises(service.AutoConfirmationConflict, match="wall budget"):
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
             service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
     finally:
         event.remove(engine, "after_cursor_execute", expire)
+    assert clock == [0.0]
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
@@ -160,8 +161,9 @@ def test_postgres_empty_generated_slot_amid_other_store_overlay_is_legitimate_ze
     seed_zero_bill(factory)
     preview = service.preview_auto_confirmation(factory, now=NOW, store_ids=("billing-store",))
     assert preview["counts"] == {"candidate": 2} and [row["amount_cent"] for row in preview["rows"]] == [0, 0]
-    assert service.apply_auto_confirmation(factory, now=NOW, store_ids=("billing-store",),
-        preview_hash=preview["preview_hash"])["confirmed_count"] == 2
+    with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
+        service.apply_auto_confirmation(factory, now=NOW, store_ids=("billing-store",),
+                                        preview_hash=preview["preview_hash"])
 
 
 def test_postgres_remaining_budget_clamps_streaming_cursor_without_invalid_set(postgres_session, monkeypatch):
@@ -184,7 +186,7 @@ def test_postgres_remaining_budget_clamps_streaming_cursor_without_invalid_set(p
     assert observed and max(observed) <= 4000
 
 
-def test_postgres_deferred_trigger_runs_inside_remaining_sql_budget_and_rolls_back(postgres_session, monkeypatch):
+def test_postgres_retired_apply_cannot_trigger_deferred_writes(postgres_session, monkeypatch):
     factory = seed_ready_bills(postgres_session, monkeypatch)
     preview = service.preview_auto_confirmation(factory, now=NOW)
     engine = postgres_session.get_bind()
@@ -194,24 +196,17 @@ def test_postgres_deferred_trigger_runs_inside_remaining_sql_budget_and_rolls_ba
         connection.execute(text("CREATE CONSTRAINT TRIGGER billing_confirmation_commit_delay "
             "AFTER INSERT ON settlement_statement_confirmation DEFERRABLE INITIALLY DEFERRED "
             "FOR EACH ROW EXECUTE FUNCTION billing_confirmation_commit_delay()"))
-    clock, forced = [0.0], []
-    monkeypatch.setattr(service, "_wall_clock", lambda: clock[0])
-    def late(_conn, _cursor, sql, _parameters, _context, _many):
-        if sql.lstrip().upper().startswith("INSERT INTO SETTLEMENT_STATEMENT_CONFIRMATION"):
-            clock[0] = 29.95
+    forced = []
     def forcing(_conn, _cursor, sql, _parameters, _context, _many):
         if sql.lstrip().upper() == "SET CONSTRAINTS ALL IMMEDIATE":
             forced.append(sql)
-    event.listen(engine, "after_cursor_execute", late)
     event.listen(engine, "before_cursor_execute", forcing)
     try:
-        with pytest.raises(DBAPIError) as error:
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
             service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
-        assert error.value.orig.sqlstate == "57014"
     finally:
-        event.remove(engine, "after_cursor_execute", late)
         event.remove(engine, "before_cursor_execute", forcing)
-    assert forced == ["SET CONSTRAINTS ALL IMMEDIATE"]
+    assert not forced
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(
@@ -220,7 +215,7 @@ def test_postgres_deferred_trigger_runs_inside_remaining_sql_budget_and_rolls_ba
 
 @pytest.mark.parametrize("hook,mode", [("before_commit", "orm"), ("before_commit", "sql"),
                                        ("after_flush_postexec", "orm")])
-def test_postgres_final_seal_rejects_late_orm_and_sql_hooks(postgres_session, monkeypatch, hook, mode):
+def test_postgres_retired_apply_never_runs_late_orm_or_sql_hooks(postgres_session, monkeypatch, hook, mode):
     factory = seed_ready_bills(postgres_session, monkeypatch)
     preview = service.preview_auto_confirmation(factory, now=NOW)
     injected = []
@@ -238,11 +233,11 @@ def test_postgres_final_seal_rejects_late_orm_and_sql_hooks(postgres_session, mo
             session.execute(insert(FinanceOperationAudit).values(**values))
     event.listen(Session, hook, inject)
     try:
-        with pytest.raises(service.AutoConfirmationConflict, match="seal|pending ORM"):
+        with pytest.raises(service.AutoConfirmationConflict, match="确认已取消"):
             service.apply_auto_confirmation(factory, now=NOW, preview_hash=preview["preview_hash"])
     finally:
         event.remove(Session, hook, inject)
-    assert injected == [mode]
+    assert injected == []
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
         assert session.scalar(select(func.count()).select_from(FinanceOperationAudit).where(

@@ -387,7 +387,7 @@ def test_remaining_status_pagination_and_real_terminated_candidate_recovery(
         page.goto(vite_live_admin_api_base_url + "/settlement/invoice/status?storeId=R105-RESUME&month=2026-09")
         expect(page.get_by_role("heading", name="发票状态查看", exact=True)).to_be_visible()
         page.get_by_role("button", name=re.compile(r"^重新开票")).click()
-        expect(page.get_by_role("heading", name="开票确认", exact=True)).to_be_visible()
+        expect(page.get_by_role("heading", name="推广费发票登记", exact=True)).to_be_visible()
         expect(page.get_by_text("替换原发票 71050000000000000061", exact=False)).to_be_visible()
         with factory() as session:
             assert tuple(session.scalar(select(func.count()).select_from(model)) for model in

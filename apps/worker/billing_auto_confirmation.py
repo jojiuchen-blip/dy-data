@@ -1,18 +1,11 @@
-"""Reviewable, bounded compensation for overdue direction confirmations.
-
-The scheduler is opt-in at rollout. A dry-run is never permission to confirm a
-different version: apply re-reads the same batch under the publication/slot/row
-locks and requires its exact hash. Explicit review holds are append-only finance
-audits, not collection-quality errors, and are never cleared by rebuilding.
-"""
+"""Read-only legacy confirmation audit and durable directional review holds."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
-import logging
 import os
 import time
 from uuid import uuid4
@@ -20,7 +13,7 @@ from uuid import uuid4
 from sqlalchemy import event, func, select, text, tuple_
 from sqlalchemy.orm import Session, sessionmaker
 
-from apps.api.dy_api.dashboard_publications.period_readiness import FORMAL_START, formal_months
+from apps.api.dy_api.dashboard_publications.period_readiness import FORMAL_START
 from apps.api.dy_api.models import (
     AccountQualificationVersion, FinanceOperationAudit, InvoiceRecord, JobRun,
     PromotionInvoiceAllocation, SettlementBillingSourceBundle, SettlementDispute,
@@ -33,18 +26,15 @@ from apps.worker.month_close import MONTHLY_CLOSE_POLICY, published_days_revisio
 from apps.worker.account_qualification import FIRST_MONTH, AccountQualificationError
 from apps.worker.priority_scheduler import _live_heavy_job
 from apps.worker.projection_lineage import LineageError, resolve_projection_partitions
-from apps.worker.repositories import HEAVY_SYNC_CLAIM_LOCK_KEY
 from apps.worker.settlement import _lock_settlement_slot, _sparse_authority_relation
-from src.dy_data.billing_dates import SHANGHAI, confirmation_due_at
+from src.dy_data.billing_dates import confirmation_due_at
+from src.dy_data.billing_holds import HOLD_OPERATION, HOLD_TARGET, hold_target as _hold_target
 from src.dy_data.billing_amounts import statement_confirmable_amounts
 from src.dy_data.settlement_schedule import monthly_settlement_enabled
 
 PROTOCOL = "billing-auto-confirmation-v2"
-HOLD_OPERATION = "BILLING_CONFIRMATION_HOLD"
-HOLD_TARGET = "BILLING_CONFIRMATION_SLOT"
 FREEZE_OPERATION = "FREEZE_MONTHLY_BILLING"
 GENERATION_OPERATION = "GENERATE_PENDING_STATEMENT"
-LOGGER = logging.getLogger(__name__)
 MAX_BATCH_SOURCE_ROWS = 50000
 TRANSACTION_WALL_SECONDS = 30
 STATEMENT_TIMEOUT_MS = 5000
@@ -57,8 +47,8 @@ class AutoConfirmationConflict(ValueError):
 
 
 def auto_confirmation_enabled() -> bool:
-    """Read the explicit rollout switch; an unset setting never writes bills."""
-    return os.getenv("BILLING_AUTO_CONFIRM_ENABLED", "false").strip().lower() in ("true", "1", "yes", "on")
+    """Legacy environment switches cannot restart confirmation writes."""
+    return False
 
 
 def scheduler_start_month() -> str | None:
@@ -80,10 +70,6 @@ def _hash(value: object) -> str:
 
 def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def _hold_target(store_id: str, month: str, direction: int) -> str:
-    return "billing-slot-" + _hash([store_id, month, direction])[:40]
 
 
 def current_confirmation_hold(session: Session, *, store_id: str, month: str, direction: int) -> dict | None:
@@ -111,6 +97,12 @@ def set_confirmation_hold(session: Session, *, store_id: str, month: str, direct
             for value in (store_id, reason, evidence_reference, operator, request_key)):
         raise ValueError("hold requires an exact slot, reason, evidence, operator and request key")
     _lock_settlement_slot(session, store_id, month)
+    # Registration and import both lock the current bill before rechecking eligibility.
+    session.scalar(select(SettlementStatement.statement_id).where(
+        SettlementStatement.store_id == store_id,
+        SettlementStatement.statement_month == month,
+        SettlementStatement.is_current.is_(True),
+    ).with_for_update())
     payload = {"store_id": store_id, "month": month, "direction": direction,
                "active": bool(active), "reason": reason, "evidence_reference": evidence_reference}
     key = _hash([HOLD_OPERATION, request_key])
@@ -197,33 +189,6 @@ def _bounded_rows(session: Session, query, *, limit: int = MAX_BATCH_SOURCE_ROWS
             yield row
     finally:
         result.close()
-
-
-@contextmanager
-def _postcheck_seal(session: Session):
-    """Prevent business SQL or a new ORM flush after the final bounded proof."""
-    connection = None
-
-    def reject_sql(*_args):
-        raise AutoConfirmationConflict("SQL after final confirmation seal")
-
-    def reject_flush(*_args):
-        raise AutoConfirmationConflict("ORM flush after final confirmation seal")
-
-    def seal():
-        nonlocal connection
-        if session.new or session.dirty or session.deleted:
-            raise AutoConfirmationConflict("pending ORM changes after final confirmation proof")
-        connection = session.connection()
-        event.listen(connection, "before_cursor_execute", reject_sql)
-        event.listen(session, "before_flush", reject_flush)
-
-    try:
-        yield seal
-    finally:
-        if connection is not None:
-            event.remove(connection, "before_cursor_execute", reject_sql)
-            event.remove(session, "before_flush", reject_flush)
 
 
 def _batch_dependencies(session: Session, bills: list[SettlementStatement]) -> dict:
@@ -514,8 +479,7 @@ def _batch_frozen_economic_proofs(session: Session, bills: list[SettlementStatem
 
 
 def _preview(session: Session, *, now: datetime, months: tuple[str, ...] = (),
-             store_ids: tuple[str, ...] = (), after_id: int = 0, limit: int = 50,
-             lock: bool = False) -> dict:
+             store_ids: tuple[str, ...] = (), after_id: int = 0, limit: int = 50) -> dict:
     if limit < 1 or limit > 200 or after_id < 0:
         raise ValueError("preview requires 1..200 statements and a nonnegative cursor")
     for month in months:
@@ -528,19 +492,11 @@ def _preview(session: Session, *, now: datetime, months: tuple[str, ...] = (),
     if store_ids:
         conditions.append(SettlementStatement.store_id.in_(store_ids))
     active_query = select(SettlementProjectionActive).where(SettlementProjectionActive.projection_name == "settlement")
-    if lock:
-        active_query = active_query.with_for_update()
     active = session.scalar(active_query.execution_options(populate_existing=True))
     bills = list(session.scalars(select(SettlementStatement).where(*conditions)
         .order_by(SettlementStatement.id).limit(limit + 1)))
     has_more = len(bills) > limit
     bills = bills[:limit]
-    if lock:
-        for bill in sorted(bills, key=lambda row: (row.store_id, row.statement_month)):
-            _lock_settlement_slot(session, bill.store_id, bill.statement_month)
-        ids = [row.statement_id for row in bills]
-        bills = list(session.scalars(select(SettlementStatement).where(SettlementStatement.statement_id.in_(ids))
-            .order_by(SettlementStatement.id).with_for_update().execution_options(populate_existing=True))) if ids else []
     has_legacy = any(bill.monthly_close_input_sha256 is None for bill in bills)
     generation_id = active.generation_id if active and has_legacy else None
     busy = (_live_heavy_job(session, now) or session.scalar(select(JobRun).where(
@@ -651,119 +607,10 @@ def preview_auto_confirmation(factory: sessionmaker, *, now: datetime | None = N
 def apply_auto_confirmation(factory: sessionmaker, *, preview_hash: str,
                             months: tuple[str, ...] = (), store_ids: tuple[str, ...] = (),
                             after_id: int = 0, limit: int = 50, now: datetime | None = None) -> dict:
-    """Confirm only still-eligible directions of the exact reviewed batch, atomically."""
-    if not isinstance(preview_hash, str) or len(preview_hash) != 64 or any(ch not in "0123456789abcdef" for ch in preview_hash):
-        raise ValueError("apply requires an exact lowercase SHA-256 preview hash")
-    now = _utc(now or datetime.now(timezone.utc))
-    scope = {"months": list(months), "store_ids": list(store_ids), "after_id": after_id, "limit": limit}
-    batch_key = _hash(["billing-auto-confirm-batch", preview_hash])
-    with factory.begin() as session, _transaction_budget(session), _postcheck_seal(session) as seal:
-        if session.get_bind().dialect.name == "postgresql":
-            if not session.scalar(select(func.pg_try_advisory_xact_lock(HEAVY_SYNC_CLAIM_LOCK_KEY))):
-                raise AutoConfirmationConflict("source claim lock is busy")
-        replay = session.scalar(select(FinanceOperationAudit).where(
-            FinanceOperationAudit.idempotency_key_hash == batch_key))
-        if replay is not None:
-            if replay.request_payload_sha256 != _hash(scope):
-                raise AutoConfirmationConflict("batch hash was used with a different scope")
-            result = {"protocol": PROTOCOL, "preview_hash": preview_hash, "replayed": True,
-                "confirmed_count": 0, "original_confirmed_count": (replay.after_snapshot or {}).get("confirmed_count", 0),
-                "confirmation_ids": list((replay.after_snapshot or {}).get("confirmation_ids", [])), "confirmed": [], "blocked": []}
-            # A replay is a read, including transaction completion. Do not let
-            # the outer begin context implicitly commit after its budget/seal
-            # guards have exited. Copy the receipt before rollback expires it.
-            session.rollback()
-            return result
-        preview = _preview(session, now=now, months=months, store_ids=store_ids,
-            after_id=after_id, limit=limit, lock=True)
-        if preview["preview_hash"] != preview_hash:
-            raise AutoConfirmationConflict("preview changed; review a fresh dry-run")
-        written = []
-        for row in preview["rows"]:
-            if row["state"] != "candidate":
-                continue
-            identity = [row["statement_id"], row["version"], row["direction"]]
-            key = _hash([PROTOCOL, *identity])
-            confirmation = SettlementStatementConfirmation(confirmation_id="auto-confirmation-" + key[:40],
-                statement_id=row["statement_id"], fee_direction=row["direction"], confirmation_status=1,
-                confirmed_amount_cent=row["amount_cent"], confirmed_by="system:auto-confirmation",
-                confirmed_at=now, idempotency_key_hash=key, request_payload_sha256=_hash(row))
-            session.add(confirmation)
-            audit = FinanceOperationAudit(audit_id="auto-confirmation-audit-" + key[:40],
-                operation_type="AUTO_CONFIRM_STATEMENT", target_type="STATEMENT_CONFIRMATION",
-                target_id=confirmation.confirmation_id, operator_id="system:auto-confirmation", operator_role=1,
-                before_snapshot={"statementId": row["statement_id"], "version": row["version"], "direction": row["direction"]},
-                after_snapshot={"confirmationId": confirmation.confirmation_id, "amountCent": row["amount_cent"],
-                    "sourceProof": row["source_proof"], "previewHash": preview_hash,
-                    "firstPublicationId": row["first_publication_id"], "firstVisibleAt": row["first_visible_at"],
-                    "dueAt": row["due_at"]},
-                result_status=1, request_id="auto-confirm-" + preview_hash[:40], request_payload_sha256=_hash(row))
-            session.add(audit)
-            written.append({**row, "confirmation_id": confirmation.confirmation_id,
-                "audit_id": audit.audit_id, "confirmed_at": now.isoformat()})
-        session.add(FinanceOperationAudit(audit_id="auto-confirm-batch-" + preview_hash[:40],
-            operation_type="AUTO_CONFIRM_BATCH", target_type="AUTO_CONFIRM_BATCH", target_id=preview_hash,
-            operator_id="system:auto-confirmation", operator_role=1,
-            before_snapshot=scope, after_snapshot={"confirmed_count": len(written),
-                "confirmation_ids": [row["confirmation_id"] for row in written]}, result_status=1,
-            request_id="auto-confirm-" + preview_hash[:40], idempotency_key_hash=batch_key,
-            request_payload_sha256=_hash(scope)))
-        session.flush()
-        if session.get_bind().dialect.name == "postgresql":
-            # PostgreSQL's statement_timeout does not bound work deferred until
-            # COMMIT. Force deferred constraints/triggers into an ordinary SQL
-            # statement, where the remaining wall-budget timeout is effective.
-            session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
-        _check_budget(session)
-        seal()
-        result = {"protocol": PROTOCOL, "preview_hash": preview_hash, "replayed": False, "confirmed_count": len(written),
-                "confirmed": written, "blocked": [row for row in preview["rows"] if row["state"] == "blocked"]}
-        session.commit()
-        return result
+    """Reject legacy CLI runs, including old signed previews, without opening a session."""
+    raise AutoConfirmationConflict("门店账单确认已取消，不能再写入自动确认记录")
 
 
 def process_due_auto_confirmations(factory: sessionmaker) -> bool:
-    """Opt-in hourly scan, one bounded batch per tick; late bills remain retryable."""
-    start_month = scheduler_start_month()
-    if not auto_confirmation_enabled() or start_month is None:
-        return False
-    now = datetime.now(timezone.utc)
-    last_complete = (now.astimezone(SHANGHAI).date().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    if start_month > last_complete:
-        return False
-    months = tuple(month for month in formal_months(last_complete) if month >= start_month)
-    hour = now.strftime("%Y%m%d%H")
-    with factory() as session:
-        attempt = session.scalar(select(JobRun).where(JobRun.job_name == "billing_auto_confirmation")
-            .order_by(JobRun.started_at.desc(), JobRun.job_id.desc()).limit(1))
-        if attempt and attempt.status == "failed" and attempt.started_at and _utc(attempt.started_at) > now - timedelta(minutes=5):
-            return False
-        last = session.scalar(select(JobRun).where(JobRun.job_name == "billing_auto_confirmation",
-            JobRun.status == "success", JobRun.job_id.like(f"billing-auto-confirm-{hour}-%"))
-            .order_by(JobRun.finished_at.desc()).limit(1))
-        if last and (last.metadata_json or {}).get("scheduler_start_month") != start_month:
-            last = None
-        if last and not (last.metadata_json or {}).get("has_more"):
-            return False
-        cursor = int((last.metadata_json or {}).get("next_after_id", 0)) if last else 0
-    try:
-        preview = preview_auto_confirmation(factory, now=now, months=months, after_id=cursor)
-        result = apply_auto_confirmation(factory, now=now, months=months,
-            preview_hash=preview["preview_hash"], after_id=cursor)
-        with factory.begin() as session:
-            session.add(JobRun(job_id=f"billing-auto-confirm-{hour}-{uuid4().hex[:12]}",
-                job_name="billing_auto_confirmation", status="success", started_at=now, finished_at=datetime.now(timezone.utc),
-                metadata_json={"protocol": PROTOCOL, "enabled": True,
-                    "scheduler_start_month": start_month, "counts": preview["counts"],
-                    "blocked_reasons": dict(Counter(row["reason"] for row in preview["rows"] if row["state"] == "blocked")),
-                    "confirmed_count": result["confirmed_count"], "preview_hash": preview["preview_hash"],
-                    "next_after_id": preview["next_after_id"], "has_more": preview["has_more"]}))
-    except Exception as exc:
-        LOGGER.exception("billing auto-confirmation scan failed; no reviewed result is assumed complete")
-        with factory.begin() as session:
-            session.add(JobRun(job_id=f"billing-auto-confirm-{hour}-{uuid4().hex[:12]}",
-                job_name="billing_auto_confirmation", status="failed", started_at=now, finished_at=datetime.now(timezone.utc),
-                metadata_json={"protocol": PROTOCOL, "enabled": True, "after_id": cursor,
-                    "error_type": type(exc).__name__}))
-        return True
-    return True
+    """Retired hook kept for callers rolling from an earlier worker."""
+    return False

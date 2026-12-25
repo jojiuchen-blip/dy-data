@@ -118,7 +118,7 @@ const moduleNavItems: ModuleNavItem[] = [
 const settlementNavItems: NavItem[] = [
   { href: "/ranking", label: "全国门店榜单", pageKey: "B01" },
   { href: "/settlement", label: "单店分账", pageKey: "B02" },
-  { href: "/settlement/invoice", label: "开票确认", pageKey: "B02" },
+  { href: "/settlement/invoice", label: "发票登记", pageKey: "B02" },
   { href: "/settlement/invoice/status", label: "发票状态查看", pageKey: "B02" },
 ];
 

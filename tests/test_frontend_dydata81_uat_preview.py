@@ -38,7 +38,7 @@ def test_uat_preview_declares_its_browser_icon() -> None:
 def test_uat_preview_keeps_the_confirmed_four_page_navigation_and_ranking_basis() -> None:
     source = read_uat_sources()
 
-    navigation = ["全国门店榜单", "单店分账", "开票确认", "发票状态查看"]
+    navigation = ["全国门店榜单", "单店分账", "发票登记", "发票状态查看"]
     offsets = [source.index(item) for item in navigation]
     assert offsets == sorted(offsets)
     assert "订单费用明细" not in source
@@ -60,8 +60,8 @@ def test_uat_preview_embeds_fee_details_and_dispute_after_confirmation() -> None
     app_source = UAT_APP.read_text(encoding="utf-8")
 
     for label in (
-        "推广服务费确认",
-        "管理服务费确认",
+        "推广服务费",
+        "管理服务费",
         "推广费明细",
         "管理费明细",
         "账单异议",
@@ -70,7 +70,7 @@ def test_uat_preview_embeds_fee_details_and_dispute_after_confirmation() -> None
         assert label in app_source
 
     assert 'role="tablist"' in app_source
-    assert app_source.index("推广服务费确认") < app_source.index("推广费明细")
+    assert app_source.index("推广服务费") < app_source.index("推广费明细")
     assert app_source.index("推广费明细") < app_source.index("账单异议")
 
 
@@ -112,19 +112,15 @@ def test_uat_preview_uses_confirmed_invoice_reminders_and_rule_rhythm() -> None:
 
     for label in (
         "门店前往开票系统开具数电专票，再将发票信息上传系统，否则将无法收款。",
-        "当月10号前开票提交，当月结算；10号后开票提交将在下月结算。",
+        "每月 10 日（含当天）前在系统提交成功，进入当月结算批次。11 日起提交，顺延至下月。",
         "月度结束",
-        "系统核查",
-        "账单确认",
-        "自动确认",
-        "发票提交",
+        "正式出账",
+        "提交推广费发票",
         "厂端审核",
         "审核通过/已结算",
         "每月最后一日",
-        "次月1日",
-        "次月1—6日",
-        "次月6日24:00",
-        "当月10日前",
+        "月结核对通过后",
+        "每月10日（含当天）截止",
         "以厂端结果为准",
         "以实际结算为准",
         "购买方名称",
@@ -136,7 +132,6 @@ def test_uat_preview_uses_confirmed_invoice_reminders_and_rule_rhythm() -> None:
         "税额",
         "价税合计",
         "账单总额",
-        "已确认金额",
         "已开票金额",
         "审核通过/已结算金额",
         "待开票金额",
@@ -147,6 +142,7 @@ def test_uat_preview_uses_confirmed_invoice_reminders_and_rule_rhythm() -> None:
         assert label in source
 
     assert "uat-invoice-rhythm" in source
+    assert all(term not in source for term in ("已确认金额", "账单确认", "自动确认"))
 
 
 def test_six_store_settlement_metrics_stay_in_one_desktop_row() -> None:

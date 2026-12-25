@@ -18,7 +18,7 @@ UAT_VIEWPORTS = [(390, 844), (768, 1024), (1440, 900)]
 UAT_PAGES = [
     ("ranking", "/uat.html#/ranking", "全国门店月度榜单"),
     ("settlement", "/uat.html#/settlement", "单店分账"),
-    ("invoice", "/uat.html#/settlement/invoice", "开票确认"),
+    ("invoice", "/uat.html#/settlement/invoice", "推广费发票登记"),
     ("invoice-status", "/uat.html#/settlement/invoice/status", "发票状态查看"),
 ]
 
@@ -96,7 +96,7 @@ def test_uat_preview_renders_the_frozen_pages_at_supported_widths(
             page.get_by_role("button", name="确认发起", exact=True).click()
             page.get_by_role("heading", name="发起推广服务费账单异议", exact=True).wait_for()
         elif name == "invoice":
-            assert page.locator(".uat-invoice-rhythm__step.is-current").inner_text().startswith("发票提交")
+            assert page.locator(".uat-invoice-rhythm__step.is-current").inner_text().startswith("提交推广费发票")
             assert page.get_by_label("填写人电话").count() == 1
         else:
             for column in ("账期", "发票号码", "发票状态", "审核结果", "原因", "结算归属"):

@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.models import SettlementStatement, SettlementStatementVisibility
-from src.dy_data.billing_dates import SHANGHAI, confirmation_due_at
+from src.dy_data.billing_dates import SHANGHAI
 
 from .finance import dimensions, monthly
 from .period_readiness import FORMAL_START
@@ -63,7 +63,5 @@ def bill_confirmation_window(session: Session, statement: SettlementStatement) -
         first_visible_at = first_visible_at.replace(tzinfo=UTC)
     return {
         "first_visible_at": first_visible_at,
-        "confirmation_due_at": confirmation_due_at(
-            statement.statement_month, first_visible_at=first_visible_at,
-        ),
+        "confirmation_due_at": None,
     }

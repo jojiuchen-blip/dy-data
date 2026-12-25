@@ -5,7 +5,6 @@ import { usePublishedView } from "../hooks/usePublishedView";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiRequestError,
-  confirmStoreBillingStatement,
   downloadStoreSettlementBalances,
   fetchOrderFeeDetails,
   fetchSettlementFilterMeta,
@@ -15,6 +14,7 @@ import {
   submitStoreBillingDispute,
 } from "../api/client";
 import { Button } from "../components/Button";
+import { StatusChip } from "../components/Chips";
 import { DataTable, type Column } from "../components/DataTable";
 import { Dialog } from "../components/Dialog";
 import { FilterBar, FilterField } from "../components/Filters";
@@ -26,7 +26,6 @@ import { useApiResource } from "../hooks/useApiResource";
 import { useDownloadFeedback } from "../hooks/useDownloadFeedback";
 import type {
   AdminUser,
-  BillingConfirmationSummary,
   FeeDirection,
   OrderFeeDetailRow,
   StoreDisputeType,
@@ -34,7 +33,7 @@ import type {
 import { formatCurrency, formatDateTime, formatInteger } from "../utils/format";
 import { apiErrorText, isPublicationPeriodNotReady, PUBLICATION_PERIOD_NOT_READY_TEXT } from "../utils/apiErrors";
 import { userFacingError } from "../utils/userFacingError";
-import { displayFinanceSaleChannel } from "../utils/userFacingLabels";
+import { displayFinanceInvoiceStatus, displayFinanceSaleChannel } from "../utils/userFacingLabels";
 import { parseYuanToCent } from "../utils/money";
 import { createPendingRequestKey } from "../utils/pendingRequestKey";
 import { initialStatementMonth } from "../utils/statementMonth";
@@ -68,12 +67,6 @@ function feeDirectionLabel(direction: FeeDirection): string {
   return direction === "PROMOTION" ? "推广服务费" : "管理服务费";
 }
 
-function confirmationLabel(confirmation: BillingConfirmationSummary | null): string {
-  if (!confirmation) return "待确认";
-  return confirmation.confirmedAt
-    ? `已确认 · ${formatDateTime(confirmation.confirmedAt)}`
-    : "已确认";
-}
 
 export function StoreSettlementPage({ currentUser, searchParams }: StoreSettlementPageProps) {
   const balanceDownload = useDownloadFeedback();
@@ -81,10 +74,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   const requestedStoreId = searchParams.get("storeId") ?? searchParams.get("store_id") ?? "";
   const [storeId, setStoreId] = useState(requestedStoreId);
   const [activeFeeDirection, setActiveFeeDirection] = useState<FeeDirection>("PROMOTION");
-  const [confirmationDirection, setConfirmationDirection] = useState<FeeDirection | null>(null);
-  const [pendingDirection, setPendingDirection] = useState<FeeDirection | null>(null);
-  const [confirmationMessage, setConfirmationMessage] = useState("");
-  const [confirmationState, setConfirmationState] = useState<"idle" | "success" | "error">("idle");
   const [invalidatedStatementKey, setInvalidatedStatementKey] = useState<string | null>(null);
   const [disputeConfirmationOpen, setDisputeConfirmationOpen] = useState(false);
   const [disputeOpen, setDisputeOpen] = useState(false);
@@ -97,8 +86,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   const [disputeSubmitting, setDisputeSubmitting] = useState(false);
   const [disputeMessage, setDisputeMessage] = useState("");
   const disputeInFlight = useRef(false);
-  const confirmationInFlight = useRef(false);
-  const confirmationRequest = useRef(createPendingRequestKey());
   const disputeRequest = useRef(createPendingRequestKey());
 
   const [requestedProductType, setProductType] = useState(searchParams.get("productType") ?? searchParams.get("product_type") ?? "");
@@ -222,42 +209,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
     { enabled: Boolean(statement?.statementId) },
   );
 
-  const submitConfirmation = async () => {
-    const direction = confirmationDirection;
-    if (confirmationInFlight.current || !direction || !statement?.isCurrent) return;
-    const amount = direction === "PROMOTION"
-      ? statement.promotionConfirmableAmountCent
-      : statement.managementConfirmableAmountCent;
-    setPendingDirection(direction);
-    setConfirmationMessage("");
-    setConfirmationState("idle");
-    confirmationInFlight.current = true;
-    const payload = { feeDirection: direction, confirmedAmountCent: amount, readVersion: statement.versionNo };
-    try {
-      await confirmStoreBillingStatement(
-        statement.statementId,
-        payload,
-        confirmationRequest.current.forRequest(statement.statementId, payload),
-      );
-      confirmationRequest.current.clear();
-      setConfirmationMessage(`${feeDirectionLabel(direction)}已确认，正在读取最新账单。`);
-      setConfirmationState("success");
-      setConfirmationDirection(null);
-      await billingResource.reload();
-    } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 409) {
-        setInvalidatedStatementKey(`${statement.statementId}:${statement.versionNo}`);
-        setConfirmationDirection(null);
-        void billingResource.reload();
-      }
-      setConfirmationMessage(userFacingError(error, "确认失败，请刷新当前账单后重试。"));
-      setConfirmationState("error");
-    } finally {
-      confirmationInFlight.current = false;
-      setPendingDirection(null);
-    }
-  };
-
   const submitDispute = async () => {
     if (disputeInFlight.current || !statement?.isCurrent) return;
     const disputedAmountCent = parseYuanToCent(disputeAmount.trim());
@@ -368,16 +319,13 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
             <MetricCard label="累计管理服务费" value={unavailableAmount ?? displayCumulativeCurrency(cumulativeMetrics?.managementNetFeeCent, cumulativeApplies)} meta={periodBlocked ? undefined : cumulativeApplies ? `${cumulativeStartMonth} 至 ${activeMonth} 正式账期累计` : `正式累计自 ${cumulativeStartMonth || "正式账期"} 起，所选月不参与累计`} />
       </section>
 
-      <section className="content-section" aria-label="账单确认与异议">
+      <section className="content-section" aria-label="当前账单与异议">
             <div className="section-title">
               <div>
-                <h2>当前账单确认</h2>
+                <h2>当前账单</h2>
                 {statement ? <p>账期 {statement.month} · 生成时间 {statement.createdAt ? formatDateTime(statement.createdAt) : "未知"}</p> : null}
-                {statement?.firstVisibleAt && statement.confirmationDueAt ? (
-                  <p>
-                    版本 {statement.versionNo} · {formatDateTime(statement.firstVisibleAt)} 起可核对 · 最早 {formatDateTime(statement.confirmationDueAt)} 自动确认
-                  </p>
-                ) : null}
+                {statement?.firstVisibleAt ? <p>版本 {statement.versionNo} · 发布时间 {formatDateTime(statement.firstVisibleAt)}</p> : null}
+                <p>推广费发票每月 10 日（含当天）前在系统提交成功，进入当月结算批次。11 日起提交，顺延至下月。</p>
               </div>
               {statement?.promotionMonthlyBalance && statement.managementMonthlyBalance ? (
                 <Button
@@ -390,16 +338,28 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
             </div>
             <div className="store-finance-confirmation-grid">
               {FEE_DIRECTIONS.map((direction) => {
-                const confirmation = direction === "PROMOTION" ? statement?.promotionConfirmation : statement?.managementConfirmation;
-                const amount = direction === "PROMOTION" ? statement?.promotionConfirmableAmountCent : statement?.managementConfirmableAmountCent;
+                const amount = direction === "PROMOTION" ? statement?.promotionAmountCent : statement?.managementAmountCent;
                 const balance = direction === "PROMOTION" ? statement?.promotionMonthlyBalance : statement?.managementMonthlyBalance;
-                const canConfirm = Boolean(statement?.isCurrent && amount !== undefined && !confirmation);
+                const invoiceStatus = direction === "PROMOTION" ? statement?.promotionInvoiceStatus : statement?.managementInvoiceStatus;
+                const disputed = disputeResource.data?.data.list
+                  .filter((row) => row.statementId === statement?.statementId && row.feeDirection === direction
+                    && ["PENDING", "IN_REVIEW", "PENDING_ADMIN_APPROVAL"].includes(row.status))
+                  .reduce((sum, row) => sum + row.disputedAmountCent, 0);
                 return (
                   <article className="store-finance-direction-card" key={direction}>
                     <div>
-                      <h3>{feeDirectionLabel(direction)}确认</h3>
-                      <p className="store-finance-direction-card__status">{statement ? confirmationLabel(confirmation ?? null) : "尚未生成"}</p>
+                      <h3>{feeDirectionLabel(direction)}</h3>
+                      <p className="store-finance-direction-card__status">
+                        {direction === "PROMOTION" ? "门店开票" : "厂端开票"}
+                      </p>
                       <strong>{amount === undefined ? "尚未生成" : formatCurrency(amount)}</strong>
+                      {disputed ? <p>其中异议金额 {formatCurrency(disputed)}</p> : null}
+                      {invoiceStatus && invoiceStatus !== "PENDING_INVOICE" ? (
+                        <StatusChip tone={invoiceStatus === "APPROVED_SETTLED" ? "success" : "info"}>
+                          {direction === "MANAGEMENT" && invoiceStatus === "APPROVED_SETTLED"
+                            ? "已开票 / 已扣款" : displayFinanceInvoiceStatus(invoiceStatus)}
+                        </StatusChip>
+                      ) : null}
                       {balance ? (
                         <p>
                           上期结转 {formatCurrency(balance.openingBalanceCent)} ·
@@ -409,18 +369,7 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
                       ) : null}
                     </div>
                     <div className="store-finance-direction-card__actions">
-                      {confirmation ? <span className="status-badge status-badge--success">已确认</span> : (
-                        <Button
-                          disabled={!canConfirm || pendingDirection !== null}
-                          loading={pendingDirection === direction}
-                          onClick={() => { setConfirmationMessage(""); setConfirmationState("idle"); setConfirmationDirection(direction); }}
-                          size="sm"
-                          variant="primary"
-                        >
-                          {statement ? `确认${feeDirectionLabel(direction)}` : "尚未生成"}
-                        </Button>
-                      )}
-                      {direction === "PROMOTION" && confirmation && statement ? (
+                      {direction === "PROMOTION" && statement?.isCurrent && statement.promotionInvoiceGroupId && statement.promotionInvoiceableAmountCent > 0 ? (
                         <a className="ui-button ui-button--secondary ui-button--sm" href={`/settlement/invoice?storeId=${encodeURIComponent(activeStoreId)}&month=${encodeURIComponent(activeMonth)}`}>
                           进入推广费开票
                         </a>
@@ -431,7 +380,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
               })}
             </div>
             {balanceDownload.message ? <p role={balanceDownload.isError ? "alert" : "status"}>{balanceDownload.message}</p> : null}
-            {confirmationMessage ? <p className="store-finance-action-message" role={confirmationState === "error" ? "alert" : "status"}>{confirmationMessage}</p> : null}
       </section>
 
       <section className="content-section store-finance-fee-details" aria-label="费用明细">
@@ -482,19 +430,8 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
           ) : null}
 
       <Dialog
-            actions={<><Button disabled={pendingDirection !== null} onClick={() => setConfirmationDirection(null)} variant="secondary">返回查看</Button><Button loading={pendingDirection === confirmationDirection} onClick={() => void submitConfirmation()} variant="primary">确认提交</Button></>}
-            closeDisabled={pendingDirection !== null}
-            description="提交后将按当前账单版本确认对应费用方向，并立即刷新账单状态。"
-            onClose={() => setConfirmationDirection(null)}
-            open={confirmationDirection !== null}
-            title={`确认${confirmationDirection ? feeDirectionLabel(confirmationDirection) : "账单"}`}
-          >
-            <p>请确认当前账单金额与费用方向无误后再提交。</p>
-          </Dialog>
-
-      <Dialog
             actions={<><Button onClick={() => setDisputeConfirmationOpen(false)} variant="secondary">取消</Button><Button onClick={() => { setDisputeConfirmationOpen(false); setDisputeOpen(true); }} variant="primary">确认发起</Button></>}
-            description="异议入口默认收起，确认后再填写异议资料。"
+            description="请核对账期及费用方向，再填写异议资料。"
             onClose={() => setDisputeConfirmationOpen(false)}
             open={disputeConfirmationOpen}
             title="确认发起账单异议"

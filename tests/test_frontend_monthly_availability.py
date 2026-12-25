@@ -197,8 +197,8 @@ def test_month_ready_pages_show_monthly_commission_and_keep_billing_actions(
             expect(metric(page, label)).to_contain_text("123.45")
         for label in ("累计推广服务费", "累计管理服务费"):
             expect(metric(page, label)).to_contain_text("暂不可用")
-        expect(page.get_by_role("button", name="确认推广服务费", exact=True)).to_be_enabled()
-        expect(page.get_by_role("button", name="确认管理服务费", exact=True)).to_be_enabled()
+        expect(page.get_by_role("button", name="确认推广服务费", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="确认管理服务费", exact=True)).to_have_count(0)
         expect(page.get_by_role("button", name="发起账单异议", exact=True)).to_be_enabled()
         page.screenshot(path=str(tmp_path / "monthly-settlement-partial-cumulative.png"))
         assert errors == []

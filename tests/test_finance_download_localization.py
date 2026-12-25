@@ -80,7 +80,7 @@ def test_real_invoice_download_localizes_pending_without_changing_finance_facts(
     assert Decimal(row[total_label]) * 100 == Decimal(raw_rows[0]["statement_amount_cent"])
     assert "账单金额（元）" not in row
     assert row["账单ID"] == raw_rows[0]["statement_id"]
-    assert row["已确认金额（元）"] == "7429.05"
+    assert "已确认金额（元）" not in row
     assert localized.headers["x-publication-id"] == raw.headers["x-publication-id"]
     name = unquote(localized.headers["content-disposition"])
     assert ("推广服务费" if direction == "PROMOTION" else "管理服务费") + "开票记录_2026年08月_" in name
@@ -148,7 +148,8 @@ def test_real_pending_projection_download_labels_amount_as_fee_total(
     assert row[total_label] == "7429.05"
     assert "账单金额（元）" not in row
     assert row["处理状态"] == "待生成账单"
-    assert row["账单ID"] == row["已确认金额（元）"] == row["发票金额（元）"] == ""
+    assert "已确认金额（元）" not in row
+    assert row["账单ID"] == row["发票金额（元）"] == ""
     assert db_session.scalar(select(func.count()).select_from(SettlementStatement)) == 0
     assert db_session.scalar(select(func.count()).select_from(SettlementStatementConfirmation)) == 0
 

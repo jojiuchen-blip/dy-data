@@ -1,4 +1,4 @@
-type StoreFinanceStage = "confirmation" | "invoice" | "status";
+type StoreFinanceStage = "statement" | "invoice" | "status";
 
 interface StoreFinanceTimelineProps {
   activeStage: StoreFinanceStage;
@@ -8,18 +8,16 @@ interface StoreFinanceTimelineProps {
 
 const STORE_FINANCE_STEPS = [
   { label: "月度结束", meta: "每月最后一日" },
-  { label: "系统核查", meta: "次月1日" },
-  { label: "账单确认", meta: "次月1—6日" },
-  { label: "自动确认", meta: "次月6日24:00" },
-  { label: "发票提交", meta: "当月10日前" },
+  { label: "正式出账", meta: "月结核对通过后" },
+  { label: "提交推广费发票", meta: "每月10日（含当天）截止" },
   { label: "厂端审核", meta: "以厂端结果为准" },
   { label: "审核通过/已结算", meta: "以实际结算为准" },
 ] as const;
 
 const ACTIVE_STEP_INDEX: Record<StoreFinanceStage, number> = {
-  confirmation: 2,
-  invoice: 4,
-  status: 5,
+  statement: 1,
+  invoice: 2,
+  status: 3,
 };
 
 export function StoreFinanceTimeline({

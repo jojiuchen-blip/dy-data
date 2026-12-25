@@ -306,11 +306,10 @@ function FinanceBillingWorkspace({
     { key: "sap", title: "有效 SAP", align: "left", mono: true, nowrap: true, minWidth: 130, render: (row) => row.effectiveSapCode ?? "—" },
     { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
     { key: "total", title: "推广费总额", align: "right", numeric: true, render: (row) => formatCurrency(row.statementAmountCent) },
-    { key: "confirmed", title: "已确认金额", align: "right", numeric: true, render: (row) => typeof row.confirmedAmountCent === "number" ? formatCurrency(row.confirmedAmountCent) : "—" },
     { key: "number", title: "数电专票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoiceNumber ?? "—" },
     { key: "submitted", title: "提交成功时间", nowrap: true, minWidth: 170, render: (row) => row.registeredAt ? formatDateTime(row.registeredAt) : "—" },
-    { key: "settlementMonth", title: "结算归属月", nowrap: true, render: (row) => row.settlementBatchMonth ?? "—" },
-    { key: "status", title: "发票审核状态", nowrap: true, minWidth: 170, render: (row) => <StatusChip tone={invoiceStatusTone(row.status)}>{financeInvoiceStatusLabel(row.status, feeDirection)}</StatusChip> },
+    { key: "settlementMonth", title: "结算办理月", nowrap: true, render: (row) => row.settlementProcessingMonth ?? "—" },
+    { key: "status", title: "发票审核状态", nowrap: true, minWidth: 170, render: (row) => row.processingStatus === "NOT_INVOICEABLE" ? "—" : <StatusChip tone={invoiceStatusTone(row.status)}>{financeInvoiceStatusLabel(row.status, feeDirection)}</StatusChip> },
     { key: "reason", title: "审核原因", align: "left", minWidth: 220, render: (row) => row.rejectionReason ?? "—" },
   ];
   const managementColumns: Column<FinanceInvoiceRow>[] = [
@@ -319,11 +318,10 @@ function FinanceBillingWorkspace({
     { key: "sap", title: "有效 SAP", align: "left", mono: true, nowrap: true, minWidth: 130, render: (row) => row.effectiveSapCode ?? "—" },
     { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
     { key: "total", title: "管理费总额", align: "right", numeric: true, render: (row) => formatCurrency(row.statementAmountCent) },
-    { key: "confirmed", title: "已确认金额", align: "right", numeric: true, render: (row) => typeof row.confirmedAmountCent === "number" ? formatCurrency(row.confirmedAmountCent) : "—" },
     { key: "number", title: "发票号码", align: "left", mono: true, nowrap: true, minWidth: 210, render: (row) => row.invoiceNumber ?? "—" },
     { key: "amount", title: "发票金额", align: "right", numeric: true, render: (row) => typeof row.invoiceAmountCent === "number" ? formatCurrency(row.invoiceAmountCent) : "—" },
     { key: "date", title: "开票时间", nowrap: true, minWidth: 160, render: (row) => row.invoiceDate ?? "—" },
-    { key: "status", title: "状态", nowrap: true, minWidth: 160, render: (row) => <StatusChip tone={invoiceStatusTone(row.status)}>{financeInvoiceStatusLabel(row.status, feeDirection)}</StatusChip> },
+    { key: "status", title: "状态", nowrap: true, minWidth: 160, render: (row) => row.processingStatus === "NOT_INVOICEABLE" ? "—" : <StatusChip tone={invoiceStatusTone(row.status)}>{financeInvoiceStatusLabel(row.status, feeDirection)}</StatusChip> },
   ];
 
   const handleTemplateDownload = async () => {
@@ -416,7 +414,7 @@ function FinanceBillingWorkspace({
   };
 
   const statusOptions = feeDirection === "PROMOTION"
-    ? promotionInvoiceStatusOptions
+    ? [...promotionInvoiceStatusOptions, { value: "PENDING_INVOICE", label: "待开票" }]
     : [
         { value: "", label: "全部状态" },
         { value: "PENDING_INVOICE", label: "待开票" },
@@ -442,12 +440,8 @@ function FinanceBillingWorkspace({
 
       <DailyCommissionPanel view={feeDirection === "PROMOTION" ? "promotion" : "management"} month={month} />
       <ResourceNotice analysis loading={resourceBusy} error={periodBlocked ? undefined : financeResource.error} />
-      <MetricStrip
-        className={`finance-metric-grid ${feeDirection === "MANAGEMENT" ? "finance-metric-grid--four" : ""}`}
-        columns={feeDirection === "MANAGEMENT" ? 4 : 5}
-      >
+      <MetricStrip columns={feeDirection === "MANAGEMENT" ? 3 : 4}>
         <MetricCard label={feeDirection === "PROMOTION" ? "正式账单推广费总额" : "正式账单管理费总额"} value={currencyMetric(metrics?.statementTotalCent)} />
-        <MetricCard label="已确认金额" value={currencyMetric(metrics?.confirmedAmountCent)} />
         <MetricCard label="待开票金额" value={currencyMetric(metrics?.pendingInvoiceAmountCent)} />
         <MetricCard label="已开票金额" value={currencyMetric(metrics?.issuedAmountCent)} />
         {feeDirection === "PROMOTION" ? <MetricCard label="审核通过已结算金额" value={currencyMetric(metrics?.settledOrDeductedAmountCent)} /> : null}

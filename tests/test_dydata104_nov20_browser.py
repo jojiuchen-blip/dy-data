@@ -216,7 +216,7 @@ def test_finance_home_opens_formal_billing_and_keeps_submitted_invoices_availabl
         row = region.locator("tbody tr").filter(has_text=invoice_number)
         expect(row).to_be_visible()
         expect(row).to_contain_text("2026-08")
-        expect(row).to_contain_text("2026-09")
+        expect(row).to_contain_text("2026-10")
         expect(row).to_contain_text("发票项目名称不符合开票要求")
         page.get_by_role("searchbox", name="搜索", exact=True).fill(invoice_number)
         expect(region.locator("tbody tr")).to_have_count(1)
@@ -227,7 +227,7 @@ def test_finance_home_opens_formal_billing_and_keeps_submitted_invoices_availabl
         assert len(rows) == 1
         assert rows[0]["发票号码"].removeprefix("'") == invoice_number
         assert rows[0]["原账期"] == "2026-08"
-        assert rows[0]["结算归属月"] == "2026-09"
+        assert rows[0]["结算办理月"] == "2026-10"
         assert_no_trial_exposure(page, requests)
     finally:
         context.close()
@@ -579,10 +579,12 @@ def test_confirmed_and_invoiced_formal_bill_survives_refresh_and_returning_from_
                 expected = bill
             else:
                 assert bill == expected
-            card = page.locator(".store-finance-direction-card").filter(has_text="推广服务费确认")
-            expect(card).to_contain_text("128,000.00")
-            expect(card).to_contain_text("已确认")
-            expect(card).to_contain_text("2026-08-06")
+            card = page.locator(".store-finance-direction-card").filter(has_text="推广服务费")
+            expect(card).to_contain_text("128,640.50")
+            expect(card.get_by_text("其中异议金额", exact=False)).to_contain_text("640.50")
+            expect(card).to_contain_text("审核通过，已结算")
+            expect(card).to_contain_text("门店开票")
+            expect(card.get_by_role("link", name="进入推广费开票")).to_have_count(0)
             expect(page.get_by_role("button", name="确认推广服务费", exact=True)).to_have_count(0)
             frozen_metric = page.locator(".metric-card").filter(
                 has=page.locator(".metric-card__label", has_text="当期推广服务费"),

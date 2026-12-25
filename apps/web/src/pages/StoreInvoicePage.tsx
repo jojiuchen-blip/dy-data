@@ -96,7 +96,6 @@ export function validateInvoiceRegistration({
 function isRegisterablePromotionStatement(statement: StoreBillingStatement): boolean {
   return Boolean(
     statement.isCurrent &&
-      statement.promotionConfirmation &&
       statement.promotionInvoiceGroupId &&
       statement.promotionInvoiceableAmountCent > 0 &&
       ["PENDING_INVOICE", "REJECTED_REUPLOAD"].includes(
@@ -181,11 +180,13 @@ async function loadSystemSelectedInvoiceGroup({
           visibleStatements.get(statementId) ??
           (await fetchStoreBillingStatement(statementId)).data;
         if (
+          statement.statementId !== statementId ||
           statement.storeId !== storeId ||
           !statement.isCurrent ||
           statement.month < formalPeriodStartMonth ||
           statement.month > previousShanghaiStatementMonth() ||
           !isRegisterablePromotionStatement(statement) ||
+          !statement.promotionRequiredStatementIds.includes(statementId) ||
           statement.promotionRequiredStatementIds.some((id) => !requiredIds.includes(id))
         ) {
           throw new Error("抵扣组已变化，请刷新后重试。");
@@ -194,8 +195,15 @@ async function loadSystemSelectedInvoiceGroup({
       },
     ),
   );
+  const amountByGroup = new Map<string, number>();
   const groupByRequiredId = new Map<string, string>();
   requiredStatements.forEach((statement) => {
+    const group = statement.promotionInvoiceGroupId!;
+    const amount = amountByGroup.get(group);
+    if (amount !== undefined && amount !== statement.promotionInvoiceableAmountCent) {
+      throw new Error("抵扣组金额已变化，请刷新后重试。");
+    }
+    amountByGroup.set(group, statement.promotionInvoiceableAmountCent);
     statement.promotionRequiredStatementIds.forEach((id) => {
       const previous = groupByRequiredId.get(id);
       if (previous && previous !== statement.promotionInvoiceGroupId) {
@@ -205,7 +213,8 @@ async function loadSystemSelectedInvoiceGroup({
     });
   });
   const selectedGroupStatements = selectAllRegisterableInvoiceStatements(requiredStatements, previousShanghaiStatementMonth());
-  if (selectedGroupStatements.length !== requiredIds.length) {
+  const total = Array.from(amountByGroup.values()).reduce((sum, value) => sum + value, 0);
+  if (selectedGroupStatements.length !== requiredIds.length || total !== (summary?.invoiceAmountCent ?? 0)) {
     throw new Error("可开票账期组已变化，请刷新后重试。");
   }
   selectedGroupStatements.sort(
@@ -333,7 +342,7 @@ export function StoreInvoicePage({ currentUser, searchParams }: StoreInvoicePage
     invoiceSummary.requiredStatementIds.length === selectedStatements.length &&
     selectedStatements.every((statement) =>
       invoiceSummary.requiredStatementIds.includes(statement.statementId) &&
-      statement.isCurrent && statement.promotionConfirmation && statement.promotionInvoiceGroupId),
+      statement.isCurrent && statement.promotionInvoiceGroupId),
   );
   const displayInvoiceSummary = summaryReady ? invoiceSummary : null;
   const selectedMonthStatements = statementResource.data?.data.selectedMonthStatements ?? [];
@@ -345,11 +354,9 @@ export function StoreInvoicePage({ currentUser, searchParams }: StoreInvoicePage
         ? "请选择有权限的门店"
         : selectedMonthStatements.length === 0
           ? "所选账期尚无账单"
-          : selectedMonthStatements.some((statement) => !statement.promotionConfirmation)
-            ? "账单待确认，尚不可开票"
-            : selectedMonthStatements.every((statement) => statement.promotionAmountCent === 0)
-              ? "本期金额为0，无需开票"
-              : "当前无待开票金额，请核对开票或结转状态";
+          : selectedMonthStatements.every((statement) => statement.promotionAmountCent === 0)
+            ? "本期金额为 0，无需开票"
+            : "当前无可登记金额，请核对发票、异议或结转状态";
   const invoiceValidationItems = validateInvoiceRegistration({
     fillerPhone, invoiceDate, invoiceNumber,
     invoiceNumbers: invoices.map((invoice) => invoice.invoiceNumber),
@@ -478,7 +485,7 @@ export function StoreInvoicePage({ currentUser, searchParams }: StoreInvoicePage
       return;
     }
     if (selectedStatements.length === 0) {
-      setSubmitMessage("当前系统账期尚无可登记的已确认推广服务费。");
+      setSubmitMessage("当前账期暂无可登记的推广服务费。");
       return;
     }
     if (!summaryReady) {
@@ -548,7 +555,7 @@ export function StoreInvoicePage({ currentUser, searchParams }: StoreInvoicePage
 
   return (
     <div className="page-stack finance-page">
-      <PageHeader className="finance-heading" eyebrow="门店结算" title="开票确认" />
+      <PageHeader className="finance-heading" eyebrow="门店结算" title="推广费发票登记" />
 
       <ResourceNotice
         loading={metaResource.loading || statementResource.loading || invoiceResource.loading}
@@ -560,14 +567,13 @@ export function StoreInvoicePage({ currentUser, searchParams }: StoreInvoicePage
         className="store-finance-invoice-reminders"
         tone="warm"
       >
-        <p>门店前往开票系统开具数电专票，再将发票信息上传系统，否则将无法收款。</p>
-        <p>当月10号前开票提交，当月结算；10号后开票提交将在下月结算。</p>
+        <p>请先在开票系统开具推广服务费数电专票，再在这里登记。管理服务费由厂端开票。</p>
       </CalloutBanner>
 
       <StoreFinanceTimeline
         activeStage="invoice"
-        statusText="当月10日前登记成功进入当月结算批次；10日后登记进入下月结算批次。"
-        statusTitle="当前环节：发票提交"
+        statusText="每月 10 日（含当天）前在系统提交成功，进入当月结算批次。11 日起提交，顺延至下月。"
+        statusTitle="推广费发票提交"
       />
 
       <section className="store-finance-registration">
