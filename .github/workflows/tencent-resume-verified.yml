@@ -4,91 +4,175 @@ name: Resume verified Tencent deployment
 permissions:
   contents: read
 concurrency:
-  group: settlement-invoice-ci-${{ github.ref }}
+  group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  verify-direct-invoices:
+  prepare-direct-release:
     if: github.ref == 'refs/heads/codex/dydata-151-release-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 32
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: dydata_release
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 127.0.0.1:5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d dydata_release"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+    timeout-minutes: 22
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: dd4e8538a7abd67c1014f2d4e82f922466455917
-          fetch-depth: 3
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - name: Verify immutable application scope and install dependencies
-        run: |
-          set -eu
-          test "$(git rev-parse HEAD~2)" = "498e541465f2a84c31e6314dec832f51135577cf"
-          git diff --check HEAD~2 HEAD
-          git diff --quiet HEAD~2 HEAD -- alembic deploy .github
-          pip install -q -r requirements.txt
-          npm --prefix apps/web ci --no-audit --no-fund
-          docker exec "${{ job.services.postgres.id }}" createdb -U postgres dydata_delivery_test
-      - name: Verify direct registration, cross-period handling, retired jobs, concurrency and reporting
+      - name: Verify candidate in isolation and save rollback images
+        shell: bash
         env:
-          PYTHONPATH: .:apps/api:apps/cli/src
-          DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
-          DYDATA_FINANCE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PUBLICATION_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PROTECTED_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
         run: |
-          set -eu
-          # Measure peak RSS in the dedicated process used for this module.
-          python -m pytest -q -s --tb=short --junitxml=/tmp/direct-scale.xml \
-            tests/test_dashboard_publication_finance_postgres.py::test_postgres_200_stores_12_months_build_budget
-          python -m pytest -q -rs --tb=short --junitxml=/tmp/direct-result.xml \
-            -k "not test_postgres_200_stores_12_months_build_budget" \
-            tests/test_direct_promotion_invoicing.py \
-            tests/test_design_system_enforcement.py \
-            tests/test_api_store_billing.py \
-            tests/test_billing_auto_confirmation.py \
-            tests/test_frontend_store_finance_pages.py \
-            tests/test_frontend_store_settlement_confirmation.py \
-            tests/test_dashboard_publication_finance.py \
-            tests/test_api_finance_contract_g5.py \
-            tests/test_api_finance_g2.py \
-            tests/test_frontend_finance_contracts.py \
-            tests/test_billing_statement_generation.py \
-            tests/test_finance_download_localization.py \
-            tests/test_api_finance_imports.py \
-            tests/test_api_finance_submitted_invoices.py \
-            tests/test_api_management_invoice_current.py \
-            tests/test_dashboard_publication_finance_monthly.py \
-            tests/test_certified_month_close.py \
-            tests/test_api_promotion_invoice_postgres.py tests/test_billing_auto_confirmation_postgres.py \
-            tests/test_dydata104_finance_state_matrix.py tests/test_dashboard_publication_finance_postgres.py \
-            tests/test_protected_billing_authority_postgres.py tests/test_protected_billing_authority.py
-          python - <<'PY'
-          from xml.etree import ElementTree as ET
-          cases=list(ET.parse('/tmp/direct-result.xml').iter("testcase"))
-          scale=list(ET.parse('/tmp/direct-scale.xml').iter("testcase"))
-          assert len(scale)==1 and '200_stores_12_months' in scale[0].get("name")
-          cases+=scale
-          skipped=[q for q in cases if q.find('skipped') is not None]
-          print('release151 verified cases',len(cases),'skipped',len(skipped))
-          assert len(cases)>400 and not skipped
-          PY
-      - name: Build production browser assets
-        run: npm --prefix apps/web run build
+          set -euo pipefail
+          umask 077
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
+          printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
+          rev="dd4e8538a7abd67c1014f2d4e82f922466455917"
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("release151",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','worker','publication-worker','web']
+          prev={'web':'131d9fb28002','api':'05b74c92f5e3','worker':'5a81815633e6','publication-worker':'63b0cff0c249','proxy':'65645c7bb6a0'}
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          check(query_revision()=='20261223_0080','schema drift')
+          def collect_live():
+              got={s:settings(s) for s in prev}
+              for s,t in got.items():
+                  check(t['Image'][7:19]==prev[s] and t['State']['Running'] and t['State'].get('Health',{}).get('Status','healthy')=='healthy','runtime drift '+s)
+                  check(t['Config']['Labels']['com.docker.compose.project.config_files']==config_file,'compose drift')
+              return got
+          old=collect_live()
+          check(envmap(old['worker']).get('BILLING_AUTO_CONFIRM_ENABLED','false').lower() in ('','false','off','no','0'),'active legacy task')
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('c90234e1093de73e'),'web drift')
+          report('baseline_ok',rev,query_revision())
+
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,'-f',config_file,'-f',str(override),'-f',str(release/'preserve.yml'),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+          def ensure_environment(override):
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'invalid compose')
+              cfg=json.loads(r.stdout)
+              for s in prev:
+                  liveenv=envmap(old[s])
+                  service=cfg['services'][s]
+                  drift=[k for k,v in service.get('environment',{}).items() if (str(v) if v is not None else None)!=liveenv.get(k)]
+                  if drift:
+                      report('service_environment_drift',s,len(drift),sum(k not in liveenv for k in drift),sum(liveenv.get(k)==''
+                             for k in drift),sum(v is None for k,v in service.get("environment",{}).items() if k in drift))
+                  check(not drift,'config mismatch')
+                  check(not service.get('privileged'),'unwanted privilege')
+          def warmcheck(override):
+              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(r.returncode==0,'dashboard readiness')
+              report('all_publications_ready')
+          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    session.rollback()\nprint('READBACK_OK')"
+          def probe_api(override=None,service="api"):
+              script=readback.encode()
+              if override:
+                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
+              else:
+                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
+              success=b"READBACK_OK" in r.stdout and r.returncode==0
+              if not success:
+                  report('readback_failed',service,r.returncode,re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
+              check(success,'read-only eligibility guard')
+              report('readback_passed',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
+          def probe_worker(override=None):
+              script=b"""from apps.worker import billing_auto_confirmation as job
+          from apps.worker import scheduler
+          import inspect
+          assert not job.auto_confirmation_enabled()
+          assert not job.process_due_auto_confirmations(None)
+          assert "process_due_auto_confirmations" not in inspect.getsource(scheduler._process_settlement_and_finance_queue)
+          print('SCHEDULER_OK')
+          """
+              if override:
+                  r=compose(override,'run','--rm','--no-deps','-T','worker','python','-',feed=script)
+              else:
+                  r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script,capture_output=True,timeout=65)
+              check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
+              report('auto_confirmation_disabled')
+
+          release=base/'releases'/('direct-invoice-'+rev[:16])
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release access')
+          check(not (release/'active.json').exists(),'already active')
+          expected={'api':'fab8eeb3d09b','worker':'e650bd9c07ab','publication-worker':'c34d6ddd7b7f','web':'d0d8b5c0a2d3'}
+          def image_name(s,kind):return "dy-direct-"+s+":"+kind+"-"+rev[:16]
+          def iid(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          images={}
+          for s in services:
+              check(iid(image_name(s,'previous'))==old[s]['Image'],'previous image mismatch')
+              tag=image_name(s,'candidate')
+              images[s]=iid(tag)
+              check(images[s][7:19]==expected[s],'image mismatch')
+              labels=json.loads(call('docker','image','inspect','--format','{{json .Config.Labels}}',tag))
+              check(labels.get("org.opencontainers.image.revision")==rev,'release revision')
+          report('images_pinned')
+          def web_image(tag):
+              raw=call('docker','run','--pull=never','--rm','--network=none','--cap-drop=ALL','--read-only','--entrypoint','sh',tag,'-ec','cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+              return {l.split(maxsplit=1)[1].removeprefix('./'):l.split()[0] for l in raw.splitlines()}
+          before_files=web_image(image_name('web','previous'))
+          after_files=web_image(image_name('web','candidate'))
+          check(before_files['index.html']==entry and after_files['index.html']!=entry,'web entry')
+          check(all(k in after_files and after_files[k]==v for k,v in before_files.items() if k.startswith('assets/')),'old tab preservation')
+          output={k:v for k,v in after_files.items() if before_files.get(k)!=v}
+          check(len(output)>1,'web changes')
+          report('preserved_browser_dependencies',len(before_files),len(after_files))
+          def save(name,obj):
+              value=release/name
+              t=release/(name+'.partial')
+              t.write_text(json.dumps(obj,sort_keys=True))
+              t.replace(value)
+          # Keep the same environment contract across candidate and rollback, including the
+          # distinction between an unset entry and an explicitly empty configuration.
+          account_fields=['DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH']
+          binding=['services:','  api:','    environment:']
+          for k in account_fields:
+              ref='"$'+'{MATCH_'+k+'?missing runtime binding}"' if k in envmap(old["api"]) else "!reset null"
+              binding.append("      "+k+": "+ref)
+          (release/'preserve.yml').write_text("\n".join(binding)+"\n")
+          for target in ('previous','candidate'):
+              save(target+'.json',{'services':{s:{'image':image_name(s,target)} for s in services}})
+              ensure_environment(release/(target+'.json'))
+          report('service_environment_matches')
+          override=release/'candidate.json'
+          warmcheck(override)
+          probe_api(override)
+          probe_worker(override)
+          save('prepared.json',{'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':images,'web':after_files,'previous_web':before_files,'time':int(time.time())})
+          report('prepared_no_cutover',rev,after_files['index.html'][:16])
+          PYREMOTE
+          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
