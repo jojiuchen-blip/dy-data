@@ -1,0 +1,23 @@
+/* 仅作用于 02 跟进榜。筛选隐藏行后让容器和原生表格按内容重新计算高度。 */
+.dy149-grid,.dy149-grid .table-wrap,.dy149-grid table,.dy149-grid thead,.dy149-grid tbody,
+.dy149-grid tr,.dy149-grid th,.dy149-grid td{
+  height:auto!important;min-height:0!important;max-height:none!important
+}
+.dy149-grid,.dy149-grid .table-wrap{
+  display:block!important;padding-top:0!important;margin-top:0!important
+}
+.dy149-grid .comparison-table{
+  margin:0!important;border-spacing:0!important;table-layout:fixed
+}
+.dy149-grid .comparison-table th,.dy149-grid .comparison-table td{
+  line-height:18px!important;vertical-align:top!important
+}
+.dy149-grid .comparison-table th{padding:6px!important}
+.dy149-grid .comparison-table td{padding:3px 6px!important}
+.dy149-grid .comparison-table td small{
+  font-size:12px;line-height:16px!important;display:inline!important;vertical-align:baseline
+}
+.dy149-grid td p,.dy149-grid th p{
+  padding:0!important;margin:0!important;line-height:inherit!important
+}
+.dy149-grid #store-board{scroll-margin-top:54px}

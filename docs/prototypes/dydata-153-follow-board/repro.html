@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>02 跟进榜筛选 · 离线复现</title>
+  <style>
+    body { max-width: 900px; margin: 24px auto; padding: 0 12px; color: #0b130f; font: 14px/1.6 sans-serif; }
+    h1 { font-size: 22px; }
+    label { display: inline-block; padding: 8px 14px 8px 2px; cursor: pointer; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; min-width: 480px; border-spacing: 0; }
+    th, td { text-align: left; border-bottom: 1px solid #d8d2c8; }
+    th { background: #faf1e8; }
+    td { vertical-align: middle; background: #fffcf8; }
+    #one:checked ~ .dy149-grid tbody tr:not(.center),
+    #stores:checked ~ .dy149-grid tbody tr:not(.store),
+    #none:checked ~ .dy149-grid tbody tr { display: none !important; }
+  </style>
+  <!-- 仅离线复现页采用相对路径。邮件生成器应内嵌样式。 -->
+  <link rel="stylesheet" href="compact.css">
+</head>
+<body>
+  <section id="follow-board">
+    <h1>02　线索下发与跟进</h1>
+    <p>虚构样本。表格模拟保留 900 像素高度。切换选项，检查首行和表格下方的结束标记。</p>
+    <div class="dy149-filters">
+      <input type="radio" name="scope" id="one" checked><label for="one">单个中心</label>
+      <input type="radio" name="scope" id="stores"><label for="stores">只看门店</label>
+      <input type="radio" name="scope" id="none"><label for="none">无匹配</label>
+      <input type="radio" name="scope" id="all"><label for="all">全部</label>
+      <div class="dy149-grid">
+        <div class="table-wrap">
+          <table class="comparison-table" height="900" style="height:900px;min-height:900px">
+            <thead><tr><th>层级<br>名次</th><th>组织 / 门店</th><th>昨日下发</th><th>24h 跟进率<br>已跟 / 样本</th></tr></thead>
+            <tbody>
+              <tr class="center"><td>中心</td><td>示例服务中心</td><td>6</td><td>50%<br><small>3 / 6</small></td></tr>
+            </tbody>
+            <tbody id="store-board">
+              <tr class="store"><td>1</td><td>示例甲店</td><td>2</td><td>100%<br><small>2 / 2</small></td></tr>
+              <tr class="store"><td>2</td><td>示例乙店<br><small>示例区域</small></td><td>4</td><td>25%<br><small>1 / 4</small></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <p>表格结束</p>
+  </section>
+</body>
+</html>
