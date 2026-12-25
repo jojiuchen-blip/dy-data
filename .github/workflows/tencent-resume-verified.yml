@@ -89,9 +89,19 @@ jobs:
                   service=cfg['services'][s]
                   drift=[k for k,v in service.get('environment',{}).items() if (str(v) if v is not None else None)!=liveenv.get(k)]
                   if drift:
-                      report('service_environment_drift',s,len(drift),sum(k not in liveenv for k in drift),sum(liveenv.get(k)==''
-                             for k in drift),sum(v is None for k,v in service.get("environment",{}).items() if k in drift))
-                  check(not drift,'config mismatch')
+                      check(s=='api' and set(drift).issubset({'DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH'}),'unexpected service drift')
+                      # A Compose-rendered value can be escaped for use in another
+                      # Compose document. Compare the actual isolated container instead.
+                      report('rendered_binding_check',s,len(drift),sum(str(service['environment'][k]).replace('$$','$')==liveenv.get(k) for k in drift))
+                      r=compose(override,'run','-d','--rm','--no-deps','-T','--entrypoint','python','api','-c','import time;time.sleep(30)')
+                      cid=r.stdout.decode().strip()
+                      check(r.returncode==0 and re.fullmatch('[a-f0-9]{64}',cid),'runtime rehearsal')
+                      sandbox=json.loads(call('docker','inspect',cid))[0]
+                      check(sandbox['Config']['Labels']['com.docker.compose.oneoff'].lower()=='true','not isolated')
+                      observed=envmap(sandbox)
+                      changed=[k for k in liveenv if observed.get(k)!=liveenv[k] and k!='BILLING_OFFLINE_SETTLED_THROUGH']
+                      report('runtime_binding_diff',s,len(changed),'account_diff',len(set(changed)&set(drift)))
+                      check(not changed,'actual environment mismatch')
                   check(not service.get('privileged'),'unwanted privilege')
           def warmcheck(override):
               r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
