@@ -1,4 +1,5 @@
 import { currentEstimateMonth } from "../utils/statementMonth";
+import { StoreHistoryPanel } from "../components/StoreHistoryPanel";
 import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { replaceBusinessFiltersInUrl } from "../utils/businessFilters";
 import { usePublishedView } from "../hooks/usePublishedView";
@@ -9,6 +10,7 @@ import {
   fetchOrderFeeDetails,
   fetchSettlementFilterMeta,
   fetchSettlementMonthly,
+  fetchStoreHistory,
   fetchStoreBillingDisputes,
   fetchStoreBillingStatements,
   submitStoreBillingDispute,
@@ -29,6 +31,9 @@ import type {
   FeeDirection,
   OrderFeeDetailRow,
   StoreDisputeType,
+  SettlementFilterMetaData,
+  SettlementMonthlyData,
+  StoreHistoryData,
 } from "../types/dashboard";
 import { formatCurrency, formatDateTime, formatInteger } from "../utils/format";
 import { apiErrorText, isPublicationPeriodNotReady, PUBLICATION_PERIOD_NOT_READY_TEXT } from "../utils/apiErrors";
@@ -89,13 +94,17 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   const disputeRequest = useRef(createPendingRequestKey());
 
   const [requestedProductType, setProductType] = useState(searchParams.get("productType") ?? searchParams.get("product_type") ?? "");
-  const settlementResource = usePublishedView(
-    (id) => fetchSettlementFilterMeta("settlement", id),
+  const settlementResource = usePublishedView<SettlementFilterMetaData, SettlementMonthlyData | StoreHistoryData>(
+    (id) => fetchSettlementFilterMeta("settlement", id, { includeStoreHistory: true }),
     (filters, publication_id) => {
       const accountStoreIds = new Set(currentUser.store_ids);
+      const registeredPeriod = filters.storeHistory?.periods.find(period => period.month === month);
       const selectedStoreId = currentUser.role === "store"
         ? (accountStoreIds.has(storeId) ? storeId : currentUser.store_ids[0] ?? "")
-        : storeId || filters.stores[0]?.storeId || "";
+        : storeId || registeredPeriod?.defaultStoreId || filters.stores[0]?.storeId || "";
+      if (registeredPeriod && filters.storeHistory) {
+        return fetchStoreHistory(selectedStoreId, month, filters.storeHistory.version, publication_id);
+      }
       return fetchSettlementMonthly({
         publication_id,
         storeId: selectedStoreId,
@@ -109,17 +118,21 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   const meta = metaResource.data?.data;
   const activeMonth = month;
   const accountStoreIds = new Set(currentUser.store_ids);
-  const storeOptions = (meta?.stores ?? []).filter(
+  const registeredPeriod = meta?.storeHistory?.periods.find(period => period.month === month);
+  const result = settlementResource.data?.data;
+  const history = result && "historyVersion" in result ? result : undefined;
+  const view = result && "metrics" in result ? result : undefined;
+  const storeOptions = [...(meta?.stores ?? []), ...(registeredPeriod ? meta?.storeHistory?.additionalStores ?? [] : [])].filter(
     (store) => currentUser.role !== "store" || accountStoreIds.has(store.storeId),
   );
   const activeStoreId = currentUser.role === "store"
     ? (accountStoreIds.has(storeId) ? storeId : currentUser.store_ids[0] ?? "")
-    : storeId || storeOptions[0]?.storeId || "";
+    : storeId || registeredPeriod?.defaultStoreId || storeOptions[0]?.storeId || "";
   const activeProductType = requestedProductType || meta?.defaultProductType || "all";
   useEffect(() => replaceBusinessFiltersInUrl({ month, periodKey: undefined, productType: requestedProductType || undefined, product_type: undefined }), [month, requestedProductType]);
   const settlementPublicationId = settlementResource.data?.meta.publication?.id;
   const monthlyClose = meta?.periodReadiness?.months[activeMonth]?.monthlyClose
-    ?? settlementResource.data?.data.periodAvailability?.monthlyClose;
+    ?? view?.periodAvailability?.monthlyClose;
   const periodBlocked = isPublicationPeriodNotReady(settlementResource.rawError);
   const unavailableAmount = periodBlocked ? "—" : undefined;
   const feePublicationId = monthlyClose ? settlementPublicationId : undefined;
@@ -132,9 +145,9 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
       pageSize: 1,
     }),
     [activeStoreId, activeMonth, settlementPublicationId],
-    { enabled: Boolean(meta && activeStoreId && activeMonth), clearOnReload: true },
+    { enabled: Boolean(meta && !registeredPeriod && activeStoreId && activeMonth), clearOnReload: true },
   );
-  const orderDetailsEnabled = Boolean(meta && activeStoreId && activeMonth && (!monthlyClose || feePublicationId));
+  const orderDetailsEnabled = Boolean(meta && !registeredPeriod && activeStoreId && activeMonth && (!monthlyClose || feePublicationId));
   const promotionOrderResource = useApiResource(
     () => fetchOrderFeeDetails({
       storeId: activeStoreId,
@@ -162,7 +175,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
     { enabled: orderDetailsEnabled, clearOnReload: true },
   );
 
-  const view = settlementResource.data?.data;
   const metrics = view?.metrics;
   const cumulativeMetrics = view?.computedCumulative;
   const availability = view?.periodAvailability;
@@ -287,7 +299,8 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
           value={activeMonth}
           placeholder={activeMonth || undefined}
           onChange={(value) => { setMonth(value); setInvalidatedStatementKey(null); }}
-          options={Array.from(new Set([activeMonth, currentEstimateMonth(), ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))}
+          options={Array.from(new Set([activeMonth, currentEstimateMonth(), ...(meta?.statementMonths ?? []),
+            ...(meta?.storeHistory?.periods.map(period => period.month) ?? [])])).sort().reverse().map((value) => ({ value, label: value }))}
         />
         <FilterField label="门店">
           <SearchableStoreSelect
@@ -297,11 +310,14 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
             options={storeOptions.map((store) => ({ value: store.storeId, label: store.storeName }))}
           />
         </FilterField>
-        <SelectField disabled={!meta} label="商品类型" value={activeProductType} onChange={(value) => setProductType(value)} options={Array.from(new Set(["all", ...(meta?.productTypes ?? []), activeProductType])).map((value) => ({ value, label: value === "all" ? "全部商品" : value }))} />
+        {!registeredPeriod && <SelectField disabled={!meta} label="商品类型" value={activeProductType} onChange={(value) => setProductType(value)} options={Array.from(new Set(["all", ...(meta?.productTypes ?? []), activeProductType])).map((value) => ({ value, label: value === "all" ? "全部商品" : value }))} />}
       </FilterBar>
       {activeMonth !== currentEstimateMonth() && <div><Button variant="secondary" size="sm" onClick={() => {
         setMonth(currentEstimateMonth()); setProductType("all"); setInvalidatedStatementKey(null);
       }}>查看本月分佣预估</Button></div>}
+      {history && history.month === activeMonth && history.storeId === activeStoreId ? (
+        <StoreHistoryPanel key={`${history.historyVersion}:${history.month}:${history.storeId}`} data={history} />
+      ) : (
       <DailyCommissionPanel view="store" month={activeMonth} storeId={activeStoreId} productType={activeProductType}>
       <ResourceNotice analysis
         loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
@@ -470,6 +486,7 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
             </div>
           </Dialog>
       </DailyCommissionPanel>
+      )}
     </div>
   );
 }

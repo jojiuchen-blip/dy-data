@@ -6165,6 +6165,7 @@ def monthly_settlement(
     product_scope: str = Query(default="all", alias="productScope"),
     product_type: str = Query(default="all", alias="productType"),
     publication_id: str | None = Query(default=None, max_length=64),
+    history_version: str | None = Query(default=None, alias="historyVersion", min_length=64, max_length=64),
     current_user: AuthContext = Depends(get_current_user),
     store=Depends(get_data_store),
 ):
@@ -6179,6 +6180,15 @@ def monthly_settlement(
     from dy_api.routes._data import STATEMENT_STATUS_FROM_DB
     session = _billing_session(store, request)
     with publication_read(session, "settlement", publication_id) as publication:
+        if isinstance(history_version, str):
+            from apps.api.dy_api.financial_history import read_history
+
+            if product_scope != "all" or product_type != "all":
+                raise HTTPException(422, detail="财务原表仅支持全部商品")
+            registered = read_history(store_id, month, history_version)
+            payload = _reporting_success(request, registered)
+            payload["meta"]["source"] = "finance_register"
+            return attach_publication(payload, publication)
         # Selector validity follows the caller's authorized stores, so switching
         # to a store with no rows for a valid type produces an empty result.
         choices = read_filters(session, publication.id,

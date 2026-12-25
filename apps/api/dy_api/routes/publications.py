@@ -17,6 +17,7 @@ def publication_filters(
     publication_id: str | None = Query(default=None, max_length=64),
     include_calculated: bool = Query(default=False, alias="includeCalculated"),
     include_commission_ranking: bool = Query(default=False, alias="includeCommissionRanking"),
+    include_store_history: bool = Query(default=False, alias="includeStoreHistory"),
     current_user: AuthContext = Depends(get_current_user),
     store=Depends(get_data_store),
 ):
@@ -42,6 +43,10 @@ def publication_filters(
             data = read_filters(session, publication.id, module=module, scope_store_ids=scope,
                 include_calculated=module == "settlement" and include_calculated
                 and _can_read_calculated_promotion(current_user))
+            if module == "settlement" and include_store_history is True and "B02" in current_user.page_keys:
+                from apps.api.dy_api.financial_history import history_choices
+
+                data.update(history_choices(scope, data["stores"]))
             if module == "settlement" and include_commission_ranking and "B01" in current_user.page_keys:
                 data.update(commission_monthly.choices(session, publication.id, scope_store_ids=scope,
                     include_calculated=_can_read_calculated_promotion(current_user)))

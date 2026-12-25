@@ -158,6 +158,7 @@ import type {
   StoreRankingData,
   SettlementFilterMetaData,
   SettlementMonthlyData,
+  StoreHistoryData,
   CommissionRankingData,
   DouyinRankingData,
   DouyinRankingLevel,
@@ -1270,12 +1271,12 @@ function mockSettlementFilterMetaResponse(includeCommissionRanking: boolean): Ap
 export function fetchSettlementFilterMeta(
   module?: PublicationModule,
   publication_id?: string,
-  { includeCommissionRanking }: { includeCommissionRanking?: boolean } = {},
+  { includeCommissionRanking, includeStoreHistory }: { includeCommissionRanking?: boolean; includeStoreHistory?: boolean } = {},
 ): Promise<ApiLoadResult<SettlementFilterMetaData>> {
   return withMockFallback(
     () => requestJson<SettlementFilterMetaData>(
       module ? `/dashboard/publications/${module}/filters` : "/meta/filters",
-      { publication_id, includeCommissionRanking },
+      { publication_id, includeCommissionRanking, includeStoreHistory },
     ),
     () => mockSettlementFilterMetaResponse(Boolean(includeCommissionRanking)),
     { fallbackOnError: false },
@@ -1455,6 +1456,19 @@ export function fetchDouyinRanking({
     emptyResponse,
     { fallbackOnError: false },
   );
+}
+
+export async function fetchStoreHistory(
+  storeId: string, month: string, historyVersion: string, publication_id?: string,
+): Promise<ApiLoadResult<StoreHistoryData>> {
+  const result = await requestJson<StoreHistoryData>(
+    `/stores/${encodeURIComponent(storeId)}/monthly-settlement`,
+    { month, historyVersion, publication_id },
+  );
+  if (result.data.historyVersion !== historyVersion || result.data.storeId !== storeId || result.data.month !== month) {
+    throw new Error("原表账期或门店不一致，请刷新页面。");
+  }
+  return { ...result, usingMock: false };
 }
 
 export function fetchSettlementMonthly({

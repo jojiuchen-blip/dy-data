@@ -610,6 +610,11 @@ export interface SettlementFilterMetaData {
   saleMonths: string[];
   verifyMonths: string[];
   statementMonths: string[];
+  storeHistory?: {
+    version: string;
+    periods: Array<{ month: string; defaultStoreId: string | null }>;
+    additionalStores: Array<{ storeId: string; storeName: string }>;
+  };
   calculatedPromotionMonths?: string[];
   commissionRankingMonths?: string[];
   commissionRankingProductTypes?: string[];
@@ -759,6 +764,32 @@ export interface SettlementStatementLine {
   ruleVersionCount: number;
   feeRates: string[];
   ruleVersions: string[];
+}
+
+export interface StoreHistoryLine {
+  sourceRow: number;
+  orderTail: string;
+  voucherTail: string;
+  verifiedAt: string;
+  product: string;
+  channel: string;
+  status: string;
+  promotionCent: number | null;
+  managementCent: number | null;
+}
+
+export interface StoreHistoryData {
+  storeId: string;
+  month: string;
+  historyVersion: string;
+  registration: {
+    storeName: string;
+    subject: string;
+    summaryRows: number[];
+    promotionCent: number | null;
+    managementCent: number | null;
+    lines: StoreHistoryLine[];
+  } | null;
 }
 
 export interface SettlementMonthlyData {
