@@ -126,22 +126,24 @@ jobs:
                   p=Path(rt)
                   dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
                   if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file() and p not in seen:
-                      seen.add(p);r=p.parent.parent.parent;describe_source(r)
+                      seen.add(p);r=p.parent.parent.parent
                       q=p.parent/"dist"
-                      if (q/"index.html").is_file():
+                      if (q/"index.html").is_file() and hashlib.sha256((q/'index.html').read_bytes()).hexdigest()==entry:
+                          folder=p.parent
+                          report("frontend",fp(folder),"src",len(listfiles(folder)),"root",str(folder).startswith("/tmp/"),"private",folder.stat().st_mode & 0o22==0,folder.stat().st_uid==0)
+                          report("current_diff",*[Path(key).name for key in webkeys if not (folder/key[9:]).is_file() or digest((folder/key[9:]).read_bytes())!=expected[key]])
+                          report("fingerprint",fp(sorted(listfiles(folder).items())),"deplinks",sum(x.is_symlink() for x in folder.rglob("*") if "node_modules" not in x.parts))
+                          report("artifact",sum(1 for k,v in live.items() if (q/k).is_file() and hashlib.sha256((q/k).read_bytes()).hexdigest()==v),len([f for f in q.rglob("*") if f.is_file() and f.suffix in (".css",".html",".js")]))
+                          report("vite", (folder/"node_modules/.bin/vite").resolve().is_relative_to(folder.resolve()),"tsc",(folder/"node_modules/.bin/tsc").is_file())
+                          report("source_root_trusted",all(x.stat().st_uid==0 and (x.stat().st_mode & 0o022==0 or (x.stat().st_mode&0o1000)) for x in [folder]+list(folder.parents)))
+
                           report("build",fp(r),int((q/"index.html").stat().st_mtime),"matches_entry",hashlib.sha256((q/"index.html").read_bytes()).hexdigest()==entry,"deps",sum((q/x).is_file() for x in paths),"matches",sum((q/k).is_file() for k in live),"node_modules",(p.parent/"node_modules/.bin/vite").is_file())
-                  if p==d or re.search(r"build|deploy|artifact|release|source|package|stage|upload",str(p.relative_to(d)),re.I):
-                      for name in ls:archive(p/name)
-          report("counts",len(roots),len(seen),len(archives))
-          for p in sorted(archives,key=lambda p:p.stat().st_mtime,reverse=True)[:18]:
-              try:
-                  with (zipfile.ZipFile(p) if p.suffix=='.zip' else tarfile.open(p,"r:*")) as t:
-                      names=t.namelist() if p.suffix=='.zip' else t.getnames()
-                      n=sum("src/App.tsx" in k for k in names)
-                      src=sum(k.endswith((".tsx",".ts")) and "node_modules" not in k for k in names)
-                      dest=sum(any(k.endswith(f) for f in paths) for k in names)
-                      if n or dest or src>10:report("package",fp(p),int(p.stat().st_mtime),"apps",n,"sources",src,"entry_deps",dest)
-              except Exception:report('could_not_match',fp(p))
+
+          for s in ("api","worker","publication-worker","web","proxy"):
+              info=json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+              report("manifest",s,fp(info['Config']['Image']),info["Config"]["User"] in ["","root","0"],info['State'].get('Health',{}).get('Status','running'),len(info['Mounts']))
+              report("config",s,sorted([x.split("=")[0] for x in info['Config']["Env"] if x.startswith(("BILLING_","DYDATA_DAILY","CLUE_DAILY","DY_WEB_","MONTHLY_SETTLEMENT"))]))
+          report("release",call("docker","compose","version","--short"),"backup_size",max((f.stat().st_size//2**20 for f in (base/"logs/backups").glob('pre-migrate-*.dump') if f.is_file()),default=0))
           report("end")
           PY
           REMOTE
