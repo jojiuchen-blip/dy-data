@@ -54,9 +54,13 @@ jobs:
           print(run("docker","exec","-i","dy-dashboard-postgres-1","sh","-ec",'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',feed=b"""begin read only;set local statement_timeout=25000;
           select version_num from alembic_version;
           select target,enabled,send_at from clue_daily_robots;
-          select count(*),count(distinct poi_id) from raw_aweme_bindings;
-          select count(*) from dim_aweme_accounts;
-          select count(*),count(distinct (create_order_time at time zone 'Asia/Shanghai')::date),count(*) filter(where raw_payload ? 'products'),count(*) filter(where raw_payload ? 'receipt_amount') from raw_douyin_orders where create_order_time>now()-interval '60 days';
-          select count(*),count(*) filter(where raw_payload ? 'status') from raw_douyin_verify_records where verify_time>now()-interval '60 days';rollback;"""))
+          set local time zone 'Asia/Shanghai';
+          select binding_status,count(*),count(distinct poi_id) from raw_aweme_bindings group by 1 limit 10;
+          with orders as (select order_id,create_order_time::date as d,raw_payload->'products'->0->>'product_id' as p,sku_id,raw_payload->>'receipt_amount' as money from raw_douyin_orders where create_order_time>='2026-10-29' and create_order_time<'2026-12-28' and pay_time<date_trunc('day',create_order_time)+interval '1 day')
+          select d,count(*),count(*) filter(where p in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),count(*) filter(where sku_id in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),sum(money::bigint) filter(where p in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')) from orders where d>='2026-12-21' group by d order by d;
+          with ord as (select order_id,create_order_time::date as d from raw_douyin_orders where create_order_time>='2026-10-29' and create_order_time<'2026-12-28' and pay_time<date_trunc('day',create_order_time)+interval '1 day' and raw_payload->'products'->0->>'product_id' in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),
+          v as (select c.order_id, bool_or(v.raw_payload->>'status'='1' and v.cancel_time is null and (c.coupon_refund_time is null or c.coupon_refund_time>='2026-12-28')) used, bool_or(v.raw_payload->>'status'='2' or v.cancel_time is not null) canceled from raw_douyin_order_coupons c join raw_douyin_verify_records v using (coupon_id) where v.verify_time>='2026-10-29' and v.verify_time<'2026-12-28' group by 1)
+          select lag,count(*),count(*) filter(where used), count(*) filter(where used and not canceled) from ord left join v using (order_id) cross join unnest(array[0,7,30]) as lag where d between date '2026-11-28'-lag and date '2026-12-27'-lag group by lag;
+          rollback;"""))
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
