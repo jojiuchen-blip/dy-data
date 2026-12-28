@@ -3,86 +3,200 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  metrics-check:
+    if: github.ref == 'refs/heads/ops/dydata-156-live'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
-      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
-      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    timeout-minutes: 75
     steps:
-      - name: Verify immutable release evidence
-        run: |
-          set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
       - uses: actions/checkout@v4
         with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
+          ref: 0f147f82b3c82bcf9b49ceaed41f8757e70ebdfe
+          fetch-depth: 2
+          persist-credentials: false
+      - name: DYDATA-156 check
+        shell: bash
+        env:
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          python3 - <<'INPUTS' > "$RUNNER_TEMP/inputs"
+          import base64,json,subprocess,zlib
+          from pathlib import Path
+          def git(*args):return subprocess.check_output(['git',*args])
+          assert git('rev-parse','HEAD^{tree}').decode().strip()=='318753ab3c2107f134c52141cca74425a07f7e4b'
+          assert git('rev-parse','HEAD^').decode().strip()=='c67a7a52840f80d460ef1495e94caaf14e22761e'
+          files=git('diff','--name-only','HEAD^','HEAD','--','apps/api','apps/web/src','alembic').decode().splitlines()
+          assert len(files)==35
+          inputs={}
+          for f in files:
+              assert f.startswith(('apps/api/dy_api/','apps/web/src/','alembic/versions/')) and '..' not in f
+              old=git('show','HEAD^:'+f) if git('ls-tree','HEAD^',f) else b''
+              inputs[f]=dict(before=old.decode(),after=git('show','HEAD:'+f).decode())
+          print(base64.b64encode(zlib.compress(json.dumps(inputs,ensure_ascii=False).encode(),9)).decode())
+          INPUTS
+          cat <<'PYREMOTE' > "$RUNNER_TEMP/metrics156.py"
+          rev="0f147f82b3c82bcf9b49ceaed41f8757e70ebdfe"
+          # Exact, reviewed product tree, different from the operational wrapper commit.
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("metrics156",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','web','publication-worker','worker']
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+
+          prev={'api':'f5401c21a926','web':'cbd1f26296a8','worker':'1203c25a9ca8','publication-worker':'6ac794a3df6e','proxy':'65645c7bb6a0'}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('fb4dcb37766afeaa') and query_revision()=='20261223_0080','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
+          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
+          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+
+          import re,tarfile,zipfile,collections
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+          folder=next(f for f in candidates if fp(f)=='7bdf9d3f296a')
+          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
+          check(fp(sorted(listfiles(folder).items()))=='432a7ebc295c','input sources')
+          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
+          report("confirmed_inputs",len(listfiles(folder)))
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
+          report("confirmed_artifact",len(prior))
+
+          import base64,zlib
+          patches=json.loads(zlib.decompress(base64.b64decode("__INPUT__")))
+          services=["api","publication-worker","worker","web"]
+          def contents(service,name):
+              if service=='web':
+                  p=folder/name.removeprefix("apps/web/")
+                  check(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(folder),'invalid frontend input')
+                  return p.read_bytes().replace(b'\r\n',b'\n')
+              value=subprocess.run(['docker','exec','dy-dashboard-'+service+'-1','cat','/app/'+name],capture_output=True,timeout=12)
+              if value.returncode:
+                  check(b'No such file' in value.stderr,'missing source')
+                  return b''
+              return value.stdout.replace(b'\r\n',b'\n')
+          def merge(s,name):
+              import difflib
+              item=patches[name]
+              before=item['before'].encode()
+              after=item['after'].encode()
+              actual=contents(s,name)
+              if actual==after:return after,'already'
+              if actual==before:return after,'exact'
+              if before and not actual:
+                  return None,'absent'
+              # All previous production changes must survive, even in modules shared with finance.
+              lines=before.decode().splitlines(True)
+              new=after.decode().splitlines(True)
+              result=actual.decode()
+              groups=difflib.SequenceMatcher(None,lines,new,autojunk=False).get_grouped_opcodes(n=3)
+              for changes in groups:
+                  oldchunk="".join(lines[changes[0][1]:changes[-1][2]])
+                  newchunk="".join(new[changes[0][3]:changes[-1][4]])
+                  if oldchunk and result.count(oldchunk)==1:
+                      result=result.replace(oldchunk,newchunk,1)
+                  elif not newchunk or result.count(newchunk)!=1:
+                      return None,'divergent'
+              return result.encode(),'overlay'
+          merged={}
+          for s in services:
+              merged[s]={}
+              summary=collections.Counter()
+              for name in sorted(patches):
+                  if name.startswith('apps/web/')!=(s=='web'):continue
+                  data,how=merge(s,name)
+                  summary[how]+=1
+                  if how in ('absent','divergent','overlay'):report(s,name,how)
+                  if data is not None:
+                      merged[s][name]=data
+                      if name.endswith('.py'):compile(data,name,'exec')
+              report(s,dict(summary))
+          check(all(len(rows)==sum(k.startswith('apps/web/')==(s=='web') for k in patches) for s,rows in merged.items()),'source mismatch')
+          report('preflight_ok',rev[:12])
+          PYREMOTE
+          python3 - "$RUNNER_TEMP/metrics156.py" "$RUNNER_TEMP/inputs" <<'FINAL'
+          import sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          p.write_text(p.read_text().replace('__INPUT__',pathlib.Path(sys.argv[2]).read_text().strip()))
+          FINAL
+          python3 -m py_compile "$RUNNER_TEMP/metrics156.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/metrics156.py"
