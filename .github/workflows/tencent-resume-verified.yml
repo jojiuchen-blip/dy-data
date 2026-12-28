@@ -4,15 +4,15 @@ name: Resume verified Tencent deployment
 permissions:
   contents: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: period-readback-141
   cancel-in-progress: false
 jobs:
   verify-store-history:
-    if: github.ref == 'refs/heads/codex/dydata-141-store-check'
+    if: github.ref == 'refs/heads/codex/dydata-141-period-readback'
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 6
     steps:
-      - name: Verify active API, fee scope and read-only archive
+      - name: Read-only check for November statement views and registered versions
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,75 +29,11 @@ jobs:
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
           rev="4b750a48a87d3a9ea6156f4fe927e1edd233dd63"
-          def construct_env():
-              # Match the running service without serializing account configuration.
-              current=envmap(old["api"])
-              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
-              return dict(os.environ,**additional)
-          def args_for(override,*args):
-              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
-          def compose(override,*args,limit=135,feed=None):
-              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
-          def ensure_environment(override):
-              r=compose(override,'config','--format','json')
-              check(r.returncode==0,'invalid compose')
-              cfg=json.loads(r.stdout)
-              for s in prev:
-                  liveenv=envmap(old[s])
-                  service=cfg['services'][s]
-                  drift=[k for k,v in service.get('environment',{}).items() if k not in ('STORE_FEE_HISTORY_FILE','STORE_FEE_HISTORY_SHA256') and (str(v) if v is not None else None)!=liveenv.get(k)]
-                  if drift:
-                      check(s=='api' and set(drift).issubset({'DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH'}),'unexpected service drift')
-                      # A Compose-rendered value can be escaped for use in another
-                      # Compose document. Compare the actual isolated container instead.
-                      report('rendered_binding_check',s,len(drift),sum(str(service['environment'][k]).replace('$$','$')==liveenv.get(k) for k in drift))
-                      r=compose(override,'run','-d','--rm','--no-deps','-T','--entrypoint','python','api','-c','import time;time.sleep(30)')
-                      cid=r.stdout.decode().strip()
-                      check(r.returncode==0 and re.fullmatch('[a-f0-9]{64}',cid),'runtime rehearsal')
-                      sandbox=json.loads(call('docker','inspect',cid))[0]
-                      check(sandbox['Config']['Labels']['com.docker.compose.oneoff'].lower()=='true','not isolated')
-                      observed=envmap(sandbox)
-                      changed=[k for k in liveenv if observed.get(k)!=liveenv[k] and k!='BILLING_OFFLINE_SETTLED_THROUGH']
-                      report('runtime_binding_diff',s,len(changed),'account_diff',len(set(changed)&set(drift)))
-                      check(not changed,'actual environment mismatch')
-                  check(not service.get('privileged'),'unwanted privilege')
-          def warmcheck(override):
-              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(r.returncode==0,'dashboard readiness')
-              report('all_publications_ready')
-          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    from apps.api.dy_api.financial_history import read_history, registered_history, history_choices\n    from dy_api.routes.publications import publication_filters\n    from dy_api.routes._data import DashboardDataStore,camelize\n    from starlette.requests import Request\n    from types import SimpleNamespace\n    from fastapi import HTTPException\n    import json,hashlib\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/dashboard/publications/settlement/filters\",\"headers\":[]})\n    version,periods=registered_history()\n    assert version and len(periods)==4\n    amounts=[]\n    # The normal publication reader holds a PostgreSQL FOR SHARE row lock.\n    # Use its regular transaction mode with a SELECT-only guard, then roll it back.\n    session.rollback()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='20s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='3s'\"))\n    from sqlalchemy import event\n    def select_only(conn,cursor,statement,parameters,context,executemany):\n        assert statement.lstrip().upper().startswith(\"SELECT \") and not executemany\n    event.listen(session.connection(),\"before_cursor_execute\",select_only)\n    test_store=DashboardDataStore(session)\n    admin=SimpleNamespace(has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"B02\",))\n    def options(user):\n        return publication_filters(\"settlement\",req,publication_id=None,include_calculated=False,include_commission_ranking=False,include_store_history=True,current_user=user,store=test_store)\n    choices=options(admin)\n    sidset={x[\"storeId\"] for x in choices['data']['stores']+choices['data']['storeHistory']['additionalStores']}\n    assert len(choices[\"data\"][\"storeHistory\"][\"periods\"])==4\n    pub=choices[\"meta\"][\"publication\"][\"id\"]\n    def read_route(sid,m,user):\n        return route.monthly_settlement(req,sid,m,product_scope=\"all\",product_type=\"all\",publication_id=pub,history_version=version,current_user=user,store=test_store)[\"data\"]\n    valid=set(session.scalars(text(\"select store_id from dim_stores\")))\n    for m,group in sorted(periods.items()):\n        ids=set(group['stores'])\n        assert ids <= sidset and ids <= valid\n        results=[camelize(read_history(sid,m,version))[\"registration\"] for sid in ids]\n        lines=[l for d in results for l in d[\"lines\"]]\n        amounts.append((m,sum(len(x[\"summaryRows\"]) for x in results),len(ids),len({l[\"sourceRow\"] for l in lines}),sum(x[\"promotionCent\"] or 0 for x in results),sum(x[\"managementCent\"] or 0 for x in results)))\n        for d in results:\n            for key in (\"promotionCent\",\"managementCent\"):\n                assert sum(x[key] or 0 for x in d[\"lines\"])==(d[key] or 0)\n        sid=next(x for x in ids if group[\"stores\"][x][\"lines\"])\n        outside=next(iter(ids-{sid}))\n        user=SimpleNamespace(has_global_data_access=False,store_ids=(sid,),role=\"store\",page_keys=(\"B02\",))\n        assert read_route(sid,m,user)==camelize(read_history(sid,m,version))\n        assert read_route(next(iter(valid-ids)),m,admin)[\"registration\"] is None\n        try:read_route(outside,m,user)\n        except HTTPException as e:assert e.status_code==403\n        else:raise AssertionError(\"scope\")\n        opt=options(user)[\"data\"]\n        assert {x[\"storeId\"] for x in opt[\"stores\"]+opt[\"storeHistory\"][\"additionalStores\"]}=={sid}\n    assert hashlib.sha256(json.dumps(amounts).encode()).hexdigest()=='84e8a69b013deb47a67d4545bb7cb14dbd6191198299bb5691d43bcb78702216'\n    print(\"HISTORY_BALANCED\")\n    session.rollback()\nprint('READBACK_OK')"
-          def probe_history_api(override=None,service="api"):
-              script=readback.encode()
-              if override:
-                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
-              else:
-                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
-              success=b"READBACK_OK" in r.stdout and r.returncode==0
-              if not success:
-                  report('readback_failed',service,r.returncode,re.findall(rb"([A-Za-z]{3,40}(?:Exception|Error|Violation))",r.stderr)[-7:],re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
-              check(success,'read-only eligibility guard')
-              check(b"HISTORY_BALANCED" in r.stdout,'financial history')
-              report('financial_history_all_totals_scoped',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
-          def probe_worker(override=None):
-              script=b"""from apps.worker import billing_auto_confirmation as job
-          from apps.worker import scheduler
-          import inspect
-          assert not job.auto_confirmation_enabled()
-          assert not job.process_due_auto_confirmations(None)
-          assert "process_due_auto_confirmations" not in inspect.getsource(scheduler._process_settlement_and_finance_queue)
-          print('SCHEDULER_OK')
-          """
-              if override:
-                  r=compose(override,'run','--rm','--no-deps','-T','worker','python','-',feed=script)
-              else:
-                  r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script,capture_output=True,timeout=65)
-              check(r.returncode==0 and b'SCHEDULER_OK' in r.stdout,'worker hook')
-              report('auto_confirmation_disabled')
-
+          probe="import inspect,os,sys,json,hashlib,collections\nfrom sqlalchemy import event,text\nfrom types import SimpleNamespace\nfrom pathlib import Path\nfrom starlette.requests import Request\nfrom apps.api.dy_api.db import get_session_factory\nfrom dy_api.routes import dashboard as rt, publications as pub\nfrom dy_api.routes._data import DashboardDataStore\nfrom apps.api.dy_api.dashboard_publications import finance as fin,period_readiness as pr\nfrom apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication\ndef say(*args):print(\"CHECK\",*args,flush=True)\ndef guard(conn,cursor,sql,parameters,context,many):\n    assert sql.lstrip().upper().startswith(\"SELECT \") and not many\ndef attempt(label,func):\n    try:\n        result=func()\n        say(label,\"OK\")\n        return result\n    except Exception as e:\n        detail=getattr(e,\"detail\",None)\n        code=detail.get(\"code\") if type(detail)==dict else getattr(e,\"code\",None)\n        say(label,type(e).__name__,getattr(e,'status_code',0),code if str(code).isupper() and str(code).replace('_','').isalpha() else \"other\")\n        return None\nm='2026-11'\nreq=Request({'type':'http','method':'GET','path':'/api/v1/dashboard/publications/settlement/filters','headers':[]})\nadmin=SimpleNamespace(has_global_data_access=True,is_admin=True,store_ids=(),role=\"admin\",page_keys=tuple(rt.FINANCE_DIRECTION_PAGE_KEYS.values())+(\"B01\",\"B02\"))\ndef history():\n    from apps.api.dy_api.financial_history import registered_history\n    ver,data=registered_history()\n    say(\"registration\",bool(ver),len(data),len(data.get(m,{}).get('stores',{})))\n    return ver,data\nactive=attempt('installed_history',history)\nsay(\"supports\", 'history_version' in inspect.signature(rt.monthly_settlement).parameters,'include_store_history' in inspect.signature(pub.publication_filters).parameters)\ndef ctx():\n    session=get_session_factory()()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='15s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='2s'\"))\n    event.listen(session.connection(),\"before_cursor_execute\",guard)\n    return session\ndef filters():\n    with ctx() as s:\n        supplied=dict(publication_id=None,include_calculated=False,include_commission_ranking=False,include_store_history=True,current_user=admin,store=DashboardDataStore(s))\n        result=pub.publication_filters(\"settlement\",req,**{k:v for k,v in supplied.items() if k in inspect.signature(pub.publication_filters).parameters})\n        info=result[\"data\"]\n        hist=info.get('storeHistory',{})\n        periods=hist.get('periods',[])\n        default=next((p['defaultStoreId'] for p in periods if p['month']==m),None)\n        first=info['stores'][0]['storeId']\n        say(\"filter\",bool(default),len(periods),len(info['stores']),\"has_oct\", \"2026-10\" in info['statementMonths'])\n        return default,first,hist.get('version')\nresult=attempt(\"filters\",filters)\ndef preflight(module):\n    with ctx() as s:\n        head=resolve_publication(s,module,allow_previous_deployment=True)\n        snap=fin._period_snapshot(s,head.id)\n        for mo in ['2026-08','2026-09','2026-10','2026-11']:\n            av=pr.availability(snap,mo)\n            close=av.get(\"monthly_close\",{})\n            say(module,mo,av[\"monthly_ready\"],av[\"cumulative_ready\"],close.get(\"status\"),close.get(\"published_store_count\"))\n        if result and module=='settlement':\n            say(\"original_first_store_ready\",pr.availability(snap,m,store_id=result[1])[\"monthly_ready\"])\n            if active and m in active[1]:\n                ids=set(active[1][m]['stores'])\n                say(\"actual_registration_original_ready\",len(ids),sum(pr.availability(snap,m,store_id=sid)[\"monthly_ready\"] for sid in ids),result[1] in ids)\nfor mod in [\"settlement\",\"finance\"]:attempt(\"period_\"+mod,lambda:preflight(mod))\ndef view(sid,version):\n    with ctx() as s:\n        kw={\"history_version\":version} if version else {}\n        v=rt.monthly_settlement(req,sid,m,product_type=\"all\",product_scope=\"all\",publication_id=None,current_user=admin,store=DashboardDataStore(s),**kw)\n        say(\"view_result\",\"registration\" in v[\"data\"],bool(v['data'].get(\"registration\")))\nif result:\n    default,first,version=result\n    attempt(\"regular_default\",lambda:view(first,None))\n    if default and version:\n        attempt(\"registered_default\",lambda:view(default,version))\n        attempt(\"registered_first\",lambda:view(first,version))\ndef financial(direction,which):\n    with ctx() as s:\n        params=dict(month=m,fee_direction=direction,metric_scope=\"MONTH\",store_id=None,q=None,invoice_status=None,publication_id=None,current_user=admin,store=DashboardDataStore(s))\n        if which=='summary':rt.get_admin_finance_summary(req,**params)\n        else:rt.list_admin_finance_invoices(req,include_history=False,page=1,page_size=2,**params)\nfor d in [\"PROMOTION\",\"MANAGEMENT\"]:\n    for k in ['summary','detail']:attempt(\"finance_\"+d+\"_\"+k,lambda:financial(d,k))\nsay(\"finished\")"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
-          def report(*message): print("release151",*message,flush=True)
+          def report(*message): print("source141",*message,flush=True)
           def call(*args,limit=60):
               r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
               if r.returncode:raise RuntimeError("command failed")
@@ -116,39 +52,44 @@ jobs:
           repo=base/'repo'
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
-          services=['api','web']
-          prev= ['api','web','proxy','worker','publication-worker']
+          services=['api','worker','publication-worker','web']
+          report("revision",query_revision())
+          for s in services:
+              obj=settings(s)
+              report("service",s,obj["Image"][7:19],obj['State']['StartedAt'][:19],obj['State'].get('Health',{}).get('Status','ok'))
+              if s=='api':
+                  report('config',bool(envmap(obj).get('STORE_FEE_HISTORY_FILE')),bool(envmap(obj).get('STORE_FEE_HISTORY_SHA256')),any(m['Destination']=='/run/private/registered.json' and not m['RW'] for m in obj['Mounts']))
+                  report("layers",len(obj['Config']['Labels'].get('com.docker.compose.project.config_files','').split(',')))
           release=base/'releases'/('store-history-'+rev[:16])
-          prepared=json.loads((release/'prepared.json').read_text())
-          check(prepared['rev']==rev,'revision')
-          def state(service):
-              c=settings(service)
-              status='new' if c["Image"]==prepared['created'].get(service) else 'previous' if c['Image']==prepared['original'][service] else 'changed'
-              report("service",service,status,c["State"].get("Health",{}).get("Status",c["State"]["Status"]),c["RestartCount"],c["HostConfig"]["RestartPolicy"]["Name"])
-              return status
-          live={s:state(s) for s in prev}
-          report("manifest",[(k,(release/(k+'.json')).is_file()) for k in ['before','active','rollback']],query_revision())
-          report("web",docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
-          busy="""SELECT COUNT(*), count(*) FILTER(WHERE lease_expires_at>now()), COUNT(*) filter(where coalesce(state_updated_at,started_at) >now()-interval '10 minutes'), COUNT(*) filter(where job_name in ('settlement_rebuild','monthly_close')) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"""
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(busy+';\n').encode(),capture_output=True,timeout=20)
-          report('workload',r.stdout.strip().decode() if r.returncode==0 and re.fullmatch(rb'[0-9|]+',r.stdout.strip()) else 'unknown')
-          if live['api']=='new':
-              probe_history_api()
-          if live['worker']=='previous':
-              probe_worker()
-          if live['publication-worker']=='previous':
-              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              report('dashboard_readiness','ok')
-          if (release/'active.json').exists():
-              check(all(live[s]=='new' for s in services),'inconsistent identity')
-              check(query_revision()=='20261223_0080','revision drift')
-              check(all(live[s]=='previous' for s in ['worker','publication-worker','proxy']),'unexpected task changes')
-              opts=settings('api')
-              check(any(m['Destination']=='/run/private/registered.json' and not m["RW"] for m in opts["Mounts"]),'history volume')
-              check(envmap(opts)['STORE_FEE_HISTORY_SHA256']==hashlib.sha256((release/'registered.json').read_bytes()).hexdigest(),'version')
-              dbcheck=docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-',"begin read only;select statement_month,count(distinct store_id) from settlement_statement where is_current and statement_month between '2026-08' and '2026-11' group by statement_month order by 1;rollback")
-              report('old_statement_counts',dbcheck.splitlines())
-              report('stable_release',rev)
+          reg=release/'registered.json'
+          report('retained',reg.is_file(),(release/'active.json').is_file(),(release/'candidate.json').is_file())
+          if reg.is_file() and not reg.is_symlink():
+              info=json.loads(reg.read_bytes())
+              rows=list(info['2026-11']['stores'].values())
+              report('retained_periods',len(info),len(rows),'totals_equal',sum(x['promotion_cent'] or 0 for x in rows)==sum(x['management_cent'] or 0 for x in rows))
+          r=subprocess.run(['docker','exec','-i','dy-dashboard-api-1','python','-B','-'],input=probe.encode(),capture_output=True,timeout=120)
+          for line in r.stdout.decode().splitlines():
+              if line.startswith('CHECK '):report(line)
+          if r.returncode:
+              report('reader_error',re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
+          import collections,urllib.parse
+          def logs(service,low,high):
+              r=subprocess.run(['docker','logs','--tail','12000','--since',low,'--until',high,'dy-dashboard-'+service+'-1'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
+              stats=collections.Counter()
+              for line in r.stdout.decode(errors='ignore').splitlines():
+                  hit=re.search(r'GET /api/v1/([^?\s]+)\?([^\s]+) HTTP/\S+"? (\d\d\d)',line)
+                  if not hit:continue
+                  path,q,code=hit.groups()
+                  qs=urllib.parse.parse_qs(q)
+                  if path=="dashboard/publications/settlement/filters":stats['meta', 'includeStoreHistory' in qs,code]+=1
+                  if qs.get('month')==['2026-11']:
+                      if path.endswith('/monthly-settlement'):stats['store','historyVersion' in qs,code]+=1
+                      elif path in ['admin/finance/summary','admin/finance/invoices']:stats['finance',path.split('/')[-1],code]+=1
+                      elif path.endswith('store-settlements'):stats['bill',code]+=1
+              report('requests',service,low[:13],stats.most_common(13))
+          for svc in ['proxy','api']:
+              logs(svc,'2026-12-25T09:17:00Z','2026-12-25T10:30:00Z')
+              logs(svc,'2026-12-28T00:00:00Z','2026-12-28T04:00:00Z')
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
