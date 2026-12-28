@@ -7,12 +7,12 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  routing-web-timeout:
+  routing-web-reason:
     if: github.ref == 'refs/heads/ops/dydata-150-activation'
     runs-on: ubuntu-latest
     timeout-minutes: 145
     steps:
-      - name: DYDATA-150 web-timeout
+      - name: DYDATA-150 web-reason
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -277,9 +277,9 @@ jobs:
                   name='src/utils/userFacingLabels.ts'
                   target=stage/name
                   before=target.read_text()
-                  check(digest(before.encode())=='c6b7caa2d519843659bde4b5822aa88575700a7d8d758ec132b2e0a393876223','unexpected reason labels')
+                  check(digest(before.encode())=='afc33ded64b02f3d620a734f82d99a0088546987a2b0921a83ca124700770cc9','unexpected reason labels')
                   patch=before.replace('sla_expired: "首次跟进时限已到",','sla_expired: "首次跟进超时",\n  first_sla_expired: "首次跟进超时",\n  product_reentry: "未跟进线索按新规则重新分配",').replace('    "关键事实不一致，待总部治理",\n    "clue reason",','    "原因待核实",\n    "clue reason",')
-                  check(digest(patch.encode())=='8feb77beebe02c6ec28d35e9093e82dc56f9f4e89ee8cb5abd0ee10b7a68afc4','patch differs from tested source')
+                  check(digest(patch.encode())=='efea68628a97a17e0ac2b664e9991cbda5fc2ab78b79cb76c670af9b27b2251d','patch differs from tested source')
                   target.write_text(patch)
                   check(listfiles(stage)=={**listfiles(folder),name:digest(patch.encode())},'extra web changes')
                   compiled=build_web(stage,'reason150')
