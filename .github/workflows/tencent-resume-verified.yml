@@ -3,86 +3,76 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  routing-precheck:
+    if: github.ref == 'refs/heads/ops/dydata-150-activation'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
-      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
-      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    timeout-minutes: 145
     steps:
-      - name: Verify immutable release evidence
+      - name: DYDATA-150 precheck
+        shell: bash
+        env:
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'PYREMOTE' > "$RUNNER_TEMP/routing150.py"
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("routing150",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(query_revision()=='20261226_0156','schema drift')
+          check(all(settings(k)['State']['Running'] for k in ['api','worker','web','publication-worker','postgres']),'services')
+          usage=shutil.disk_usage(base)
+          dumps=sorted(p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch(r'pre-migrate-\d{8}T\d{6}\.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size)
+          check(bool(dumps),'backup missing')
+          dump=dumps[-1]
+          report('RECENT_DUMP',time.time()-dump.stat().st_mtime<6*3600)
+          report('RESERVE',usage.free>max(10*2**30,usage.total*.15))
+          with dump.open('rb') as f:
+              p=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=90)
+          check(not p.returncode,'backup check')
+          report('BACKUP_OK')
+          def invoke(feed,limit=90):
+              r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-B','-'],input=feed.encode(),capture_output=True,timeout=limit)
+              for line in r.stdout.splitlines():
+                  if re.fullmatch(rb'CHECK [A-Z0-9_]+ (True|False)',line):report(line.decode())
+              if r.returncode:report('error',re.findall(rb'(\w+Error):?',r.stderr)[-2:],re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:])
+              check(r.returncode==0 and b'CHECK FINISHED True' in r.stdout,'worker validation')
+              return r.stdout
+          invoke('from apps.api.dy_api.db import get_session_factory\nfrom apps.worker import clue_product_reentry as reentry\nfrom apps.api.dy_api.models import ClueProductRoutingConfig as Product,ClueAllocationRuleVersion as Version,JobRun,StoreScoreSnapshotRun as Scores,ClueAssignmentRound as Round,ClueLeadRuleVersionBinding as Binding\nfrom apps.worker.clue_trial_scores import TRIAL_KEY\nfrom apps.api.dy_api.clue_product_routing_policy import DEFAULT_FOLLOW_UP_POLICY as policy\nfrom datetime import datetime,timezone,timedelta\nfrom sqlalchemy import select,text,func\nfrom collections import Counter\nimport json,hashlib,inspect\nfactory=get_session_factory()\ndef check(name,test):print(\'CHECK\',name,bool(test),flush=True)\nnow=datetime.now(timezone.utc)\ndef precheck(s):\n    s.execute(text(\'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\'))\n    s.execute(text("SET LOCAL statement_timeout=\'20s\'"))\n    assert s.scalar(text("show transaction_read_only"))==\'on\'\ndef configs(s):\n    pairs=list(s.execute(select(Product,Version).join(Version,Product.rule_version_id==Version.rule_version_id).where(Product.routing_enabled.is_(True)).order_by(Product.product_id)))\n    return [(p,v) for p,v in pairs if (v.snapshot or {}).get(\'product_scope\')==\'jingcheng\']\ndef idle(s):\n    return not s.scalar(text("select count(*) from job_runs where status=\'running\' and finished_at is null and (lease_expires_at>now() or (lease_expires_at is null and coalesce(state_updated_at,started_at)>now()-interval \'90 minutes\'))"))\n\nwith factory() as s:\n    precheck(s)\n    check("GUARDED",all(hasattr(reentry,k) for k in [\'_guard_source_writes\',\'_configuration\',\'_coupon_evidence_matches\']))\n    check("IDLE",idle(s))\n    pairs=configs(s)\n    check("NINE",len(pairs)==9)\n    check("PUBLISHED",all(v.status==\'published\' and p.active_list_version_id and p.rule_id==v.rule_id for p,v in pairs))\n    check("ORIGINAL",all(v.first_follow_up_sla_hours==24 and v.snapshot.get(\'routing_profile\',\'standard\')==\'standard\' for p,v in pairs))\n    check("OLD_WEIGHTS",all(float(v.follow_24h_weight)==0.3 and float(v.conversion_weight)==0.7 for p,v in pairs))\n    check("PROTECTION",all(v.snapshot.get(\'follow_up_policy\')==policy for p,v in pairs))\n    check("NO_PRIOR_SCORE",not s.scalar(select(Scores.snapshot_run_id).where(Scores.scheduled_key==TRIAL_KEY)))\n    check("NO_REENTRY",not s.scalar(select(Round.assignment_round_id).where(Round.assigned_at_source==\'product_reentry\').limit(1)))\n    for key in [\'orders\',\'order_coupons\',\'clues\',\'verifications\',\'refunds\',\'verify\',\'order\',\'refund\',\'clue\',\'verification\',\'coupons\']:\n        history=s.execute(select(JobRun.finished_at,JobRun.status).where(JobRun.data_source==key,JobRun.finished_at!=None).order_by(JobRun.finished_at.desc()).limit(1)).first()\n        if history:\n            check("SYNC_"+key.upper(),history.status in (\'success\',\'succeeded\') and history.finished_at>now-timedelta(hours=24))\n    for key,model in [(\'ORDERS\',reentry.RawDouyinOrder), (\'COUPONS\',reentry.RawDouyinOrderCoupon),(\'VERIFICATIONS\',reentry.RawDouyinVerifyRecord),(\'REFUNDS\',reentry.RawDouyinRefundRecord),(\'CLUES\',reentry.RawDouyinClue)]:\n        if hasattr(model,\'source_observed_at\'):\n            last=s.scalar(select(func.max(model.source_observed_at)))\n            check(key+"_RECENT",last and last>now-timedelta(hours=24))\n    check("FINISHED",True)\n')
+          PYREMOTE
+          python3 -m py_compile "$RUNNER_TEMP/routing150.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/routing150.py"
