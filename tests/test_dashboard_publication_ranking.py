@@ -360,10 +360,33 @@ def test_outside_eligibility_quality_is_unique_null_safe_and_matches_old_report(
     source.commit()
     freeze(source)
     result = compare(source, level="store")
-    assert result["totals"]["order_count"] == 11
+    assert result["totals"]["order_count"] == 14
+    assert sum(row["order_count"] for row in result["rows"]) == 11
     assert result["quality_json"]["orders_outside_eligibility"] == 1
     assert result["quality_json"]["missing_account_binding"] == 2
     assert result["quality_json"]["missing_historical_store_mapping"] == 1
+
+
+def test_national_verifications_are_unique_even_without_sales_store_and_never_leak(source):
+    # O2 has two successful coupons. O4 has no lead. O3 was cancelled.
+    for order_id in ("O2", "O3", "O4"):
+        source.scalars(select(RawDouyinOrder).where(RawDouyinOrder.order_id == order_id)).one().owner_account_id = None
+    source.commit()
+    freeze(source)
+    for level in ("group", "service_center", "district", "area", "store"):
+        totals = compare(source, level=level, page_size=1)["totals"]
+        assert (totals["order_verification_numerator"], totals["order_verification_denominator"],
+                totals["order_verification_rate"]) == (3, 10, 0.3)
+    for filters in (dict(group_name="虚拟集团"), dict(service_center_name="虚拟中心"),
+                    dict(district_name="虚拟大区"), dict(area_name="虚拟区域"),
+                    dict(scope_store_ids=("A", "B", "C", "D"))):
+        selected = compare(source, level="store", **filters)
+        assert selected["totals"]["order_count"] == 7
+        assert selected["totals"]["order_verification_numerator"] == 1
+        assert sum(row["order_count"] for row in selected["rows"]) == 7
+    assert compare(source, store_id="A")["totals"]["order_count"] == 1
+    empty = compare(source, scope_store_ids=())["totals"]
+    assert empty["order_verification_denominator"] == 0 and empty["order_verification_rate"] is None
 
 
 def test_empty_eligibility_remains_explicit_configuration_error(source):

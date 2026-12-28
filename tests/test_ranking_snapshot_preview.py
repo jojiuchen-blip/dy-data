@@ -304,7 +304,8 @@ def test_large_attribution_groups_are_shared_without_losing_evidence(preview, mo
     assert all(fact['evidence_json']['source_identifier_count']==40 for fact in facts)
     assert all(fact['evidence_json']['source_identifiers']==identifiers[:16] for fact in facts)
     assert report(preview)['totals']['follow_denominator']==3
-    assert report(preview)['totals']['order_count']==8
+    assert report(preview)['totals']['order_count'] == 10
+    assert sum(r['order_count'] for r in report(preview)['rows']) == 8
 
 
 @pytest.mark.parametrize("level", ["group", "service_center", "district", "area", "store"])
@@ -377,7 +378,8 @@ def test_unmapped_and_outside_eligibility_orders_are_audited(preview):
     preview.commit()
     calculate(preview)
     result = report(preview)
-    assert result["totals"]["order_count"] == 11
+    assert result["totals"]["order_count"] == 12
+    assert sum(row["order_count"] for row in result["rows"]) == 11
     assert result["totals"]["store_count"] == 3
     assert result["quality_json"]["missing_account_binding"] == 1
     assert result["quality_json"]["orders_outside_eligibility"] == 1

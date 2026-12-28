@@ -10,7 +10,9 @@ from .metric_scope import SCOPE_DEFINITIONS, aggregate_tasks
 from apps.api.dy_api.clue_product_scope import PRODUCT_SCOPE_LABELS, scope_predicate
 from apps.api.dy_api.dashboard_publications.ranking_schema import eligibility, info, orders, organizations, rounds
 from apps.api.dy_api.dashboard_publications.verifications import self_store_verifications
-from apps.api.dy_api.ranking_snapshots import DEFINITIONS, LEVEL_FIELDS, sort_ranking_rows, utc
+from apps.api.dy_api.ranking_snapshots import (
+    DEFINITIONS, LEVEL_FIELDS, apply_national_sales, national_sales_scope, sort_ranking_rows, utc,
+)
 
 FIELDS = ("order_count", "order_verification_numerator", "follow_numerator", "follow_denominator", "follow_any_numerator",
     "follow_any_denominator", "follow_action_numerator", "follow_action_denominator",
@@ -197,6 +199,8 @@ def read_report(
         statements.append(filtered(quality_statement("scope", responsibility_source, scoped_counts(False)),
                                    responsibility_org))
 
+    national = not legacy_contract and national_sales_scope(
+        scope_store_ids, group_name, service_center_name, district_name, area_name, store_id)
     if scope_store_ids is None:
         order_weight = literal(1) if legacy_contract else selected_orders.c.sample_count
         orders_with_org = selected_orders.outerjoin(roster, selected_orders.c.store_id == roster.c.store_id).outerjoin(
@@ -205,6 +209,7 @@ def read_report(
             (roster.c.store_id.is_(None), literal("missing_historical_store_mapping")))
         statements.append(quality_statement("order_quality", orders_with_org, {
             "order_count": func.count() if legacy_contract else func.sum(order_weight),
+            "order_verification_numerator": func.sum(selected_orders.c.verified_count) if national else literal(0),
             "follow_numerator": func.sum(case((selected_orders.c.historical_unverified, order_weight), else_=0)),
             "follow_denominator": func.sum(case((and_(selected_orders.c.reason.is_(None), roster.c.store_id.is_not(None),
                 eligible.c.service_store_code.is_(None)), order_weight), else_=0)),
@@ -234,6 +239,7 @@ def read_report(
     # One SQL shares the date-filtered CTEs across ranking and quality. Only
     # organization groups and a few quality counters reach application memory.
     quality, rows, scoped_total = {}, [], {}
+    national_sold = national_verified = 0
 
     def record(reason, value):
         if reason and value:
@@ -247,6 +253,10 @@ def read_report(
         elif kind == "scope":
             scoped_total = {field: row[field] for field in scoped_counts(False)}
         elif kind == "order_quality":
+            # The outer join partitions each unique sales fact once, including HQ.
+            # Never add it to the per-store rows a second time.
+            national_sold += int(row["order_count"] or 0)
+            national_verified += int(row["order_verification_numerator"] or 0)
             record(row["key"], row["order_count"])
             record("orders_historical_binding_unverified", row["follow_numerator"])
             record("orders_outside_eligibility", row["follow_denominator"])
@@ -260,6 +270,8 @@ def read_report(
     totals = _finish(dict(key="all", name="合计", **{
         field: scoped_total[field] if field in scoped_total else sum(row[field] for row in rows)
         for field in (*FIELDS, "store_count")}))
+    if national:
+        apply_national_sales(totals, national_sold, national_verified)
     if legacy_contract:
         # These values were not stored under the task contract. Keeping their
         # wire keys null makes the prior view readable without claiming new

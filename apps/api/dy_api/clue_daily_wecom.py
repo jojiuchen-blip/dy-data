@@ -24,7 +24,7 @@ def window_revision(generations):
     if len(generations) != WINDOW - 1:
         return None
     revision = "|".join(generations[day] for day in sorted(generations))
-    return sha256(("sales-roster-v1|" + revision).encode()).hexdigest()
+    return sha256(("sales-national-v2|" + revision).encode()).hexdigest()
 
 
 def previous_revision(session, day):
@@ -136,7 +136,8 @@ class RollingReport:
         sales_paths = _sales_paths(session, self.start, roster)
         for store_id, status in self._orders(session, cutoff):
             center, district = sales_paths.get(store_id, ("", ""))
-            rows = [data["orders_30d"]] if store_id in sales_paths else []
+            # National outcomes partition all paid orders. Attribution only selects child rows.
+            rows = [data["orders_30d"]]
             if center and district:
                 rows.extend((data["orders_30d_centers"][center], data["orders_30d_districts"][district]))
             else:

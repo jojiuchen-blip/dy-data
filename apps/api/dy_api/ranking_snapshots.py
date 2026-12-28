@@ -385,6 +385,18 @@ def calculate_snapshot(
     return run_id
 
 
+def national_sales_scope(scope_store_ids, group_name, service_center_name, district_name, area_name, store_id):
+    """A restricted or filtered view never inherits unassigned national sales."""
+    return scope_store_ids is None and not any((group_name, service_center_name, district_name, area_name, store_id))
+
+
+def apply_national_sales(totals, sold, verified):
+    # Store productivity is computed on attributed rows, independently of this KPI.
+    totals["order_count"] = totals["order_verification_denominator"] = int(sold)
+    totals["order_verification_numerator"] = int(verified)
+    totals["order_verification_rate"] = round(int(verified) / int(sold), 6) if sold else None
+
+
 def read_snapshot_report(
     session: Session, *, period_start: datetime, period_end: datetime, level: str = "group",
     scope_store_ids: tuple[str, ...] | None = None, group_name: str | None = None,
@@ -506,10 +518,19 @@ def read_snapshot_report(
         return item
 
     rows = sort_ranking_rows([finish(item) for item in grouped.values()], sort_by, sort_order)
+    totals = finish(totals)
+    if national_sales_scope(scope_store_ids, group_name, service_center_name, district_name, area_name, store_id):
+        # Frozen sample rows exist even where the sales owner could not be resolved.
+        missing, used = session.execute(select(func.count(), func.count().filter(
+            samples.c.evidence_json["verified"].as_boolean().is_(True))).where(
+            samples.c.run_id == run["run_id"], samples.c.metric_key == "order_count",
+            samples.c.status == "unresolved")).one()
+        apply_national_sales(totals, totals["order_count"] + missing,
+                             totals["order_verification_numerator"] + used)
     return dict(period_start=period_start, period_end=period_end - timedelta(days=1), level=level,
         total=len(rows), page=page, page_size=page_size,
         rows=rows if page_size is None else rows[(page - 1)*page_size:page*page_size],
-        totals=finish(totals), latest_observed_at=run["observed_through"],
+        totals=totals, latest_observed_at=run["observed_through"],
         product_scope=product_scope, metric_definitions={**DEFINITIONS, **SCOPE_DEFINITIONS,
             "order_count": DEFINITIONS["order_count"].replace("精诚养车", PRODUCT_SCOPE_LABELS[product_scope])},
         data_mode=run["data_mode"], snapshot_id=run["run_id"], eligibility_version=run["eligibility_version"],

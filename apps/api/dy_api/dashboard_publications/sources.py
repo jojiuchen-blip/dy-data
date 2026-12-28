@@ -167,6 +167,8 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
         # Calculation change only: keep archived publications and their wire contract readable.
         from ..clue_task_metrics import TASK_METRIC_VERSION
         payload["task_metric_calculation"] = TASK_METRIC_VERSION
+        if module == "clue-overview":
+            payload["wecom_sales_population"] = "national-v2"
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 

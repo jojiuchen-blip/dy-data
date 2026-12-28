@@ -76,7 +76,7 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     assert summary["window_start"] == "2026-11-23" and summary["window_end"] == "2026-12-22"
     assert summary["total"] == dict(leads=2, followed=1)
     assert summary["centers"]["甲"] == dict(leads=1, followed=1)
-    assert summary["orders_30d"] == dict(total=4, verified=1, refunded=1, open=2)
+    assert summary["orders_30d"] == dict(total=5, verified=1, refunded=1, open=3)
     assert summary["orders_30d_unmapped"]["total"] == 1
     assert summary["orders_30d_centers"]["甲"] == dict(total=1, verified=0, refunded=1, open=0)
     assert summary["orders_30d_centers"]["乙"] == dict(total=2, verified=1, refunded=0, open=1)
@@ -85,7 +85,7 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     assert "multi" not in json.dumps(summary)
 
 
-def test_sales_follow_period_start_roster_and_exclude_unassigned_rows_from_national(db_session, monkeypatch):
+def test_national_includes_unassigned_and_child_sales_follow_period_start_roster(db_session, monkeypatch):
     from apps.api.dy_api.ranking_schema_v1 import org_history
 
     s = db_session
@@ -102,10 +102,12 @@ def test_sales_follow_period_start_roster_and_exclude_unassigned_rows_from_natio
         ("A", "verified"), ("A", "open"), ("B", "verified"), ("X", "refunded"), (None, "open")])
     _observe(window, "received", "B", 6, followed=1)
     summary = window.build(s, NOW, ROSTER, {"centers": [], "districts": []}, "ready")
-    assert summary["orders_30d"] == dict(total=2, verified=1, refunded=0, open=1)
+    assert summary["orders_30d"] == dict(total=5, verified=2, refunded=1, open=2)
     assert summary["orders_30d_unmapped"] == dict(total=3, verified=1, refunded=1, open=1)
-    assert summary["orders_30d_centers"] == {"原中心": summary["orders_30d"]}
-    assert summary["orders_30d_districts"] == {"原中心 / 大区": summary["orders_30d"]}
+    child = dict(total=2, verified=1, refunded=0, open=1)
+    assert summary["orders_30d_centers"] == {"原中心": child}
+    assert summary["orders_30d_districts"] == {"原中心 / 大区": child}
+    assert all(summary["orders_30d"][k] == child[k] + summary["orders_30d_unmapped"][k] for k in child)
     assert summary["centers"]["乙"] == dict(leads=1, followed=1)
 
 

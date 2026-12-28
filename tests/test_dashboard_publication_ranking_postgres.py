@@ -131,7 +131,11 @@ def assert_order_aggregation_preserves_quality_weights(session):
         filters = dict(period_start=START, period_end=END, product_scope=scope, level="store")
         current = ranking.read_report(session, "pub", **filters)
         legacy = ranking.read_report(session, "pub", **filters, legacy_contract=True)
-        assert current["totals"]["order_count"] == legacy["totals"]["order_count"] == count
+        assert legacy["totals"]["order_count"] == count
+        assert current["totals"]["order_count"] == count + (0 if scope == "byd" else 3)
+        assert current["totals"]["order_verification_denominator"] == current["totals"]["order_count"]
+        assert current["totals"]["order_average"] == legacy["totals"]["order_average"]
+        assert sum(row["order_count"] for row in current["rows"]) == count
         assert current["quality_json"] == legacy["quality_json"]
         reports[scope] = current
     assert reports["all"]["quality_json"] == {"missing_account_binding": 3,
