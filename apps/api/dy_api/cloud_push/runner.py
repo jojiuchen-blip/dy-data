@@ -174,6 +174,12 @@ def process(factory, job):
             name, blob, tokens, stats, checked = sms.prepare(
                 Api(), day, "order_notice" if job == "notice" else job, seen, phone_token
             )
+            # A campaign may have been stopped while waiting for the 17:10 synchronization window.
+            with factory() as s:
+                current = s.get(Robot, "sms")
+                if not current or not current.enabled or current.version != version:
+                    mark(factory, job, day, version, "stopped")
+                    return
             items = [sms.upload(key, name, blob)] if blob else []
             if (datetime.now(TZ) - checked).total_seconds() > 900:
                 raise DataError("末次校验已过期")
@@ -192,6 +198,10 @@ def process(factory, job):
         if job in REGIONS:
             status = "waiting"
             retry = (datetime.now(TZ) + timedelta(minutes=10)).isoformat()
+        elif job in ("day7", "notice"):
+            # No receipt and no file-send attempt. Recover from upstream outages without losing a date.
+            status = "waiting"
+            retry = (datetime.now(TZ) + timedelta(minutes=min(120, 10 * attempt))).isoformat()
         else:
             status = "waiting" if attempt < 2 else "failed"
         mark(factory, job, day, version, status, attempt=attempt, retry_at=retry)
@@ -226,4 +236,4 @@ def start_threads(factory, stop):
         threading.Thread(
             name=f"wecom-cloud-{i}", target=lane, args=(factory, stop, i, jobs), daemon=True
         ).start()
-    LOG.info("cloud_push_started lanes=3")
+    print("cloud_push_started lanes=3", flush=True)

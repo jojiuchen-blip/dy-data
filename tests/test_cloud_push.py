@@ -6,13 +6,17 @@ from types import SimpleNamespace
 
 import pytest
 from openpyxl import load_workbook
+from playwright.sync_api import expect
 from sqlalchemy.orm import sessionmaker
-from apps.api.dy_api.cloud_push import business, config, posters, runner, sales, sms
-from apps.api.dy_api.cloud_push.source import DataError, TZ, PRODUCTS
-from apps.api.dy_api.routes.clue_daily import CloudChange
-from apps.api.dy_api.models import User
 from test_api_access_control import _login, client  # noqa: F401
 from test_clue_daily import HOOK, KEY, PATH
+from test_clue_daily_browser import _stub
+from test_visual_smoke import api_payload, browser, vite_real_api_base_url  # noqa: F401
+
+from apps.api.dy_api.cloud_push import business, config, posters, runner, sales, sms
+from apps.api.dy_api.cloud_push.source import PRODUCTS, TZ, DataError
+from apps.api.dy_api.models import User
+from apps.api.dy_api.routes.clue_daily import CloudChange
 
 URL = PATH + "/cloud"
 FORM = dict(version=0, group="核对群", webhook=HOOK + KEY, enabled=True)
@@ -211,3 +215,157 @@ def test_strict_path_and_no_cross_group_name():
     assert "甲店" in html and "乙店" not in html and "负责人甲" in html
     with pytest.raises(DataError):
         posters.area_html(report, path, None, {})
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_cloud_admin_smoke(browser, vite_real_api_base_url, width, db_session):
+    with browser.new_context(viewport={"width": width, "height": 930}) as context:
+        page = context.new_page()
+        _stub(page, state={"images": True, "configured": True, "snapshot": True})
+
+        def handle(route):
+            if route.request.method == "PUT":
+                config.save(
+                    db_session,
+                    "sales",
+                    CloudChange(**route.request.post_data_json),
+                    "admin",
+                )
+                route.fulfill(
+                    content_type="application/json", body=api_payload({"saved": True})
+                )
+            else:
+                route.fulfill(
+                    content_type="application/json",
+                    body=api_payload(
+                        {"account": "sample", "targets": config.describe(db_session)}
+                    ),
+                )
+
+        page.route("**/api/v1/admin/clue-daily/cloud**", handle)
+        page.goto(vite_real_api_base_url + "/admin/clue-daily")
+        page.get_by_role("tab", name="企微日报").click()
+        expect(page.get_by_text("15:00　爆单监测")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+        page.get_by_placeholder("填写企微群名称").first.fill("模拟开发群")
+        page.locator("input[type=password]").first.fill(HOOK + KEY)
+        page.get_by_role("button", name="保存配置").first.click()
+        page.get_by_role("button", name="确认保存").click()
+        expect(page.get_by_text("已停用", exact=True)).to_be_visible()
+        expect(page.get_by_placeholder("填写企微群名称").first).to_have_value(
+            "模拟开发群"
+        )
+        assert KEY not in page.content()
+        page.get_by_role("tab", name="短信名单").click()
+        expect(page.get_by_text("17:00　下单提醒")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+
+
+@pytest.mark.parametrize(
+    "campaign,label", [("day7", "第7天促核销"), ("order_notice", "下单提醒")]
+)
+def test_sms_file_and_final_refund_filter(campaign, label):
+    day = DAY - timedelta(days=2)
+    start, end = sms.order_window(day, TZ, campaign)
+    product = min(PRODUCTS)
+
+    def order(key):
+        return dict(
+            order_id=key,
+            pay_time=1,
+            order_status="201",
+            products=[dict(product_id=product)],
+            create_order_time=int(start.timestamp()),
+            certificate=[dict(item_status="100", certificate_id=key)],
+        )
+
+    class Fake:
+        credentials = SimpleNamespace(account_id="test")
+        calls = 0
+
+        def orders(self, a, b):
+            yield order("one")
+            yield order("refunded")
+            yield dict(order("late"), create_order_time=b)
+
+        def _get_json(self, url, params):
+            self.calls += 1
+            rec = order(params["order_id"])
+            if self.calls > 2 and rec["order_id"] == "refunded":
+                rec["certificate"][0]["item_status"] = "301"
+            return {"data": {"orders": [rec]}}
+
+        def query_certificates(self, order_id):
+            return {
+                "data": {
+                    "certificates": [
+                        dict(
+                            certificate_id=order_id,
+                            status=1,
+                            start_time=0,
+                            expire_time=int(NOW.timestamp()) + 86400,
+                        )
+                    ]
+                }
+            }
+
+        def query_clues(self, a, b, page):
+            rows = (
+                [
+                    dict(
+                        order_id=oid, product_id=product, enc_telephone=oid, clue_id=oid
+                    )
+                    for oid in ["one", "refunded", "late"]
+                ]
+                if a == start
+                else []
+            )
+            return {
+                "data": {
+                    "clue_data": rows,
+                    "page": dict(
+                        total=len(rows), page_number=1, page_total=1, page_size=100
+                    ),
+                }
+            }
+
+        def _post_json(self, url, body, headers):
+            return {
+                "data": {
+                    "results": [
+                        dict(
+                            is_success=True,
+                            cipher_text=k,
+                            plain_text=("138" if k == "one" else "139") + "0" * 8,
+                        )
+                        for k in body["cipher_texts"]
+                    ]
+                }
+            }
+
+        def _token_headers(self):
+            return {}
+
+    api = Fake()
+    api.client = api
+    name, blob, tokens, stats, _ = sms.prepare(
+        api, day, campaign, set(), lambda p: p[:3]
+    )
+    assert name == f"精诚养车_{label}_{day:%Y%m%d}.xlsx"
+    assert list(load_workbook(BytesIO(blob)).active.values) == [
+        ("电话号码",),
+        ("138" + "0" * 8,),
+    ]
+    assert tokens == ["138"] and stats["count"] == 1
+
+
+def test_surge_positive_and_negative_receipts_are_independent(db_session, monkeypatch):
+    factory = sessionmaker(db_session.get_bind())
+    config.save(db_session, "sales", CloudChange(**FORM), "admin", now=NOW)
+    runner.finish(factory, "surge", DAY, 1, KEY, [], DAY)
+    with factory() as s:
+        assert config.setting(s, "result.surge")["status"] == "quiet"
+        assert runner.due(s, "sales", NOW.replace(hour=9))
+        assert not runner.due(s, "surge", NOW.replace(hour=15))
+    with pytest.raises(DataError):
+        sales.qualifies(dict(n=1, amount=1), dict(n=0, amount=1))

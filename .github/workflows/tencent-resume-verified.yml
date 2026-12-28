@@ -42,61 +42,415 @@ jobs:
           print('files=json.loads(zlib.decompress(base64.b64decode('+repr(base64.b64encode(zlib.compress(json.dumps(files,ensure_ascii=False).encode(),9)))+')))')
           PACK
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import subprocess as sp,hashlib,json
-          def inside(name,code):
-              res=sp.run(['docker','exec','-i','dy-dashboard-'+name+'-1','python','-B','-'],input=code.encode(),capture_output=True,timeout=300)
-              print(res.stdout.decode(),flush=True)
-              if res.returncode:
-                  import re
-                  print(re.findall('File "([^"]+)", line ([0-9]+)',res.stderr.decode())[-6:])
-                  print(res.stderr.decode().splitlines()[-1].split(':')[0][:65])
-                  raise RuntimeError("verification")
-          package={p.split('/')[-1]:src for p,src in files.items() if '/cloud_push/' in p}
-          inside("worker","package="+repr(package)+"\n"+r'''
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
-          import tempfile,sys,os,datetime
-          from apps.api import dy_api
+          os.umask(0o077)
+          def report(*message): print("ops159",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','web','worker']
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+
+          prev={"web":"370b8785b9d4","api":"0f99b3942136","worker":"791e2f42b431","publication-worker":"dba375a83969","proxy":"65645c7bb6a0"}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('29f58c66387ed650') and query_revision()=='20261226_0156','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
+          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
+          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+
+
+          check(backups and time.time()-backups[0].stat().st_mtime < 24*3600,'requires recent verified backup')
+          check(usage.free>max(10*2**30,0.15*usage.total)+backups[0].stat().st_size*1.5,'headroom')
+          report('available_gib',usage.free//2**30)
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+          folder=base/'releases/metrics-310c6c6fc7d500d1/web'
+          check((folder.parent/'active.json').is_file() and folder.resolve()==folder, "metrics release not active")
+          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
+          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
+          report("confirmed_inputs",len(listfiles(folder)))
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
+          report("confirmed_artifact",len(prior))
+
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (modules/'node_modules').resolve()==modules/'node_modules'
+              assert (modules/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              additional['DY_CLUE_DAILY_DIRECTORY_URL']=current['DY_CLUE_DAILY_DIRECTORY_URL']
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("worker")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+
+
+          release=base/'releases'/('cloud159-'+rev[:16])
+          check(release.parent.resolve()==release.parent and release.parent.is_dir(),'release parent')
+          release.mkdir(mode=0o700,exist_ok=True)
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode&0o077)==0,'release directory')
+          check(not (release/'active.json').exists(),'already deployed')
+          candidate=release/'candidate.json'
+          original=release/'original.json'
+          webdir=release/'web'
+          def write(name,fields):
+              temp=release/(name+'.partial')
+              temp.write_text(json.dumps(fields,sort_keys=True))
+              temp.replace(release/name)
+          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          def tag(s,kind):return 'dy-159-'+s+':'+kind+'-'+rev[:12]
+          def images(kind):
+              services_spec={s:{"image":tag(s,kind)} for s in services}
+              if kind=="new":
+                  services_spec['worker']['environment']={'DY_CLUE_DAILY_DIRECTORY_URL':'${DY_CLUE_DAILY_DIRECTORY_URL:?}'}
+              return {"services":services_spec}
+          def guard():
+              check(all(old[k]['Id']==v['Id'] for k,v in collect_live().items()),'changed deployment')
+              check(query_revision()=='20261226_0156','migration conflict')
+          def validate(override,hashes):
+              check(json.loads(override.read_text())==images('new' if override==candidate else 'old'),'image overlay')
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'compose invalid')
+              config=json.loads(r.stdout)
+              for s in services:
+                  spec=config['services'][s]
+                  check(image_id(spec['image'])==hashes[s],"tag changed")
+                  actual=envmap(old[s])
+                  if s=='worker' and override==candidate:actual['DY_CLUE_DAILY_DIRECTORY_URL']=envmap(old['api'])['DY_CLUE_DAILY_DIRECTORY_URL']
+                  check(all(str(v).replace('$$','$')==actual.get(k) for k,v in spec.get('environment',{}).items()),'environment drift')
+                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),'mount drift')
+                  check(not spec.get('privileged'),'privileged service')
+          guard()
+
+          import signal, urllib.request, urllib.error
+          def proxy_request(path,expected):
+              addr='http://127.0.0.1:8080'
+              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
+              try:
+                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
+                      check(response.status==expected,'HTTP status')
+                      return response.read()
+              except urllib.error.HTTPError as err:
+                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
+                  check(err.code==expected,'auth boundary')
+                  return b""
+          def smoke(live_files):
+              current=proxy_request('/',200)
+              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
+              for k in ['api/v1/clues/overview','api/v1/dashboard/douyin-ranking','api/v1/stores/store-placeholder/monthly-settlement?month=2026-11','api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
+                  proxy_request('/'+k,401)
+              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
+              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
+              verified=0
+              for path,h in live_files.items():
+                  if not path.startswith('assets/'):continue
+                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
+                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
+                  verified+=1
+                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
+              report('web_and_auth_verified',verified,'active_deps',len(referenced))
+          def idle():
+              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
+              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
+              check(r.returncode==0,'workload status')
+              return r.stdout.strip()==b'0'
+          def when_idle():
+              for i in range(60):
+                  if idle():return
+                  if i%10==0:report('waiting_for_business_task')
+                  time.sleep(8)
+              raise RuntimeError('active business task')
+          def wait_service(service,want):
+              for _ in range(42):
+                  state=settings(service)
+                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
+                      before=envmap(old[service]);now=envmap(state)
+                      check(all(before.get(k)==now.get(k) for k in before ),'runtime config parity')
+                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
+                      if want!=prepared['original'][service] and service=='api':
+                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
+                      return
+                  time.sleep(2)
+              raise RuntimeError('unhealthy '+service)
+          def reload_web():
+              docker('proxy','nginx','-t')
+              docker('proxy','nginx','-s','reload')
+              time.sleep(2)
+          def switch(override,service):
+              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
+              if r.returncode:
+                  report('switch_error',service,r.returncode)
+                  raise RuntimeError('service start')
+              kind='created' if override==candidate else 'original'
+              wait_service(service,prepared[kind][service])
+              report('started',service,kind,prepared[kind][service][7:19])
+          def warmcheck(override):
+              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(r.returncode==0,'dashboard readiness')
+              report('all_publications_ready')
+
+          def anchored(data,anchor,replacement):
+              check(data.count(anchor)==1,'source anchor')
+              return data.replace(anchor,replacement,1)
+
+          def merge(service,name):
+              src=files[name]
+              if service=='web':
+                  path=folder/name.removeprefix("apps/web/")
+                  if name.endswith('CloudPush.tsx'):
+                      check(not path.exists(),'cloud view already installed')
+                      return src
+                  old_text=path.read_text()
+                  if name.endswith('AdminClueDailyPage.tsx'):
+                      check(digest(old_text.encode()).startswith('a9a05c9623cb8348'),'daily page drift')
+                      return src
+                  check(name.endswith('api/client.ts') and 'fetchCloudPush' not in old_text,'client')
+                  return old_text.rstrip()+'\n\n'+src[src.index('export interface PushTarget '):]
+              if '/cloud_push/' in name:return src
+              live_text=docker(service,'cat','/app/'+name)
+              if name.endswith('scheduler.py'):
+                  anchor='            daily_thread.start()'
+                  return anchored(live_text,anchor,anchor+'\n            from apps.api.dy_api.cloud_push.runner import start_threads\n            start_threads(factory, follow_up_stop)')+'\n'
+              check(name.endswith('routes/clue_daily.py') and 'metric_store_counts' in live_text,'metrics version')
+              live_text=anchored(live_text,'session.scalars(select(ClueDailyRobot))',
+                            'session.scalars(select(ClueDailyRobot).where(ClueDailyRobot.target.in_(("live", "test"))))')
+              return live_text+'\n\n\n'+src[src.index('class CloudChange('):]
+          def build_image(s,path):
+              check(image_id(tag(s,'old'))==old[s]['Image'],'backup image drift')
+              path.joinpath('Dockerfile').write_text('FROM '+tag(s,'old')+'\nCOPY files/ '+('/usr/share/nginx/html/' if s=='web' else '/app/')+'\n')
+              for f in path.rglob('*'):
+                  check(not f.is_symlink(),"linked build file")
+                  f.chmod(0o755 if f.is_dir() else 0o644)
+              r=subprocess.run(['docker','build','--network=none','--pull=false','-t',tag(s,'new'),str(path)],capture_output=True,timeout=150)
+              check(not r.returncode,'incremental build '+s)
+              report("built",s,image_id(tag(s,'new'))[7:19])
+          def prepare():
+              check(not candidate.exists(),"already staged")
+              for s in services:
+                  call('docker','image','tag',old[s]['Image'],tag(s,'old'))
+              write('original.json',images('old'))
+              with tempfile.TemporaryDirectory(dir=release) as temp:
+                  root=Path(temp)
+                  for s in ['api','worker']:
+                      path=root/s
+                      for name in files:
+                          if name.startswith("apps/web/") or (s=="api" and name.startswith("apps/worker/")):continue
+                          check(name in ("apps/worker/scheduler.py","apps/api/dy_api/routes/clue_daily.py") or re.fullmatch('apps/api/dy_api/cloud_push/[a-z_]+[.]py',name),'file')
+                          f=path/'files'/name
+                          f.parent.mkdir(parents=True,exist_ok=True)
+                          code=merge(s,name)
+                          compile(code,name,'exec')
+                          f.write_text(code)
+                      build_image(s,path)
+                  stage=root/'site'
+                  copy_web(stage)
+                  for name in files:
+                      if not name.startswith("apps/web/"):continue
+                      p=stage/name.removeprefix("apps/web/")
+                      check(p.resolve().is_relative_to(stage),'web region')
+                      p.write_text(merge('web', name))
+                      os.chown(p,1000,1000)
+                      p.chmod(0o644)
+                  compiled=build_web(stage,"cloud159")
+                  check(compiled.get('index.html') and compiled['index.html']!=entry,"new web")
+                  shutil.copytree(stage,webdir,ignore=shutil.ignore_patterns('node_modules'))
+                  check(artifact(webdir/'dist')==compiled,'web digest')
+                  shutil.copytree(webdir/'dist',root/'web'/'files')
+                  build_image("web",root/"web")
+              write("candidate.json",images('new'))
+              manifest=dict(rev=rev,original={k:old[k]['Image'] for k in services},created={k:image_id(tag(k,'new')) for k in services},previous_web=live,web=compiled)
+              validate(original,manifest["original"])
+              validate(candidate,manifest["created"])
+              write('prepared.json',manifest)
+              return manifest
+
+          prepared=prepare()
+          warmcheck(candidate)
+          def dryrun(service,script):
+              res=compose(candidate,'run','--rm','--no-deps','-T',service,'python','-B','-',feed=script.encode(),limit=480)
+              for line in res.stdout.decode(errors='ignore').splitlines():
+                  if line.startswith('check '):report(line[:400])
+              if res.returncode:
+                  reason=res.stderr.decode(errors='ignore')
+                  report('probe_failed',service,res.returncode,re.findall(r'File "([^"]+)", line (\d+)',reason)[-5:])
+                  for error in re.findall(r'^([\w.]+(?:Error|Exception|Refused)):',reason,re.M):report('type',error)
+                  raise RuntimeError("candidate verification")
+          dryrun('api',"""
+          from apps.api.dy_api.routes.clue_daily import router
+          from apps.api.dy_api.cloud_push import config
           from apps.api.dy_api.db import get_session_factory
-          from sqlalchemy import text
-          with tempfile.TemporaryDirectory() as folder:
-              dest=Path(folder)/"cloud_push"
-              dest.mkdir()
-              for p,src in package.items():
-                  assert p.isidentifier() or (p.endswith('.py') and p[:-3].isidentifier())
-                  (dest/p).write_text(src)
-              dy_api.__path__.insert(0,folder)
-              from apps.api.dy_api.cloud_push import business,sms,sales,posters,config
-              from apps.api.dy_api import clue_daily_directory as d,clue_daily
-              print('check directory',bool(os.environ.get('DY_CLUE_DAILY_DIRECTORY_URL')),flush=True)
-              f=get_session_factory()
-              with f() as s:
-                  print('check schema',s.scalar(text('select version_num from alembic_version')),flush=True)
-                  print('check configs',len(config.describe(s)),flush=True)
-                  print('check robots',[(r.target,r.enabled) for r in s.query(config.Robot).all()],flush=True)
-                  print('check bindings',s.execute(text("select count(*),count(distinct poi_id) from raw_aweme_bindings where binding_status='认证成功'")).all(),flush=True)
-              day=datetime.date(2026,12,28)
-              with f() as s:
-                  data=business.snapshot(s,day)
-                  print('check trends',[(r["n"],r["amount"]) for r in data["analysis"]["trend"]])
-                  print('check rates',[(r["n"],r["verified"]) for r in data["analysis"]["rates"]],data['analysis']['unlinked'])
-                  print('check summary',{k:v for k,v in data['summary'].items() if k not in ('ranking','channels')},flush=True)
-                  print('check text',len(sales.render(data).encode()))
-              print('check poster',len(posters.render_poster_png(posters.trend_html(data["day"],data["analysis"]))),flush=True)
-              from apps.api.dy_api.cloud_push import runner
-              print("check lanes",len(runner.JOBS))
-              print("check daily",len(business.daily(f,day)),flush=True)
-              print("check comparison",len(business.surge(day)),flush=True)
-          ''')
-          inside('api',r'''
-          from apps.api.dy_api import clue_daily_directory as d,clue_daily
-          from apps.api.dy_api.db import get_session_factory
-          from datetime import date
+          assert len([r for r in router.routes if '/cloud' in r.path])==2
           with get_session_factory()() as s:
-              r=clue_daily.latest(s,date(2026,12,28))
-              print('check edition',r.revision,'metric_store_counts' in r.content)
-              data=d.read_directory(with_names=True)
-              owners=d.organization_owners(r.content["stores"],data[0])
-              print("check owners",len(owners),flush=True)
-          ''')
+              assert len(config.describe(s))==8 and not any(r["enabled"] for r in config.describe(s))
+          print("check routes OK")
+          """)
+          dryrun("worker","""
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.cloud_push import config,runner,business,posters,sms
+          from apps.api.dy_api import clue_daily,clue_daily_directory as directory
+          from datetime import datetime
+          from apps.worker import scheduler
+          from apps.worker.pipeline import build_douyin_client_from_env
+          from apps.api.dy_api.clue_daily_poster import render_poster_png
+          factory=get_session_factory()
+          client=build_douyin_client_from_env()
+          now=datetime.now(runner.TZ)
+          with factory() as session:
+              assert all(not runner.due(session,job,now) for job in config.JOBS)
+              report=clue_daily.latest(session,now.date()).content
+              assert 'metric_store_counts' in report
+              stores=report['stores']
+              rows,date=directory.read_directory(with_names=True)
+              owners=directory.organization_owners(stores,rows)
+              matched=directory.match_recipients(stores,rows,date,report['lead_store_counts'],report['metric_store_counts'])
+              ranks={r['store_id']:r['rank'] for r in matched['mail']['ranking']}
+              paths=[path for group in config.PATHS.values() for path in group]
+              print('check owner_count',sum(bool(owners.get(p)) for p in paths),len(paths),flush=True)
+              pages=[posters.area_html(report,p,owners.get(p),ranks) for p in paths]
+          print('check posters',len(pages),len(render_poster_png(max(pages,key=len))),flush=True)
+          print('check sales',len(business.daily(factory,now.date())),flush=True)
+          print('check surge',len(business.surge(now.date() if now.hour>=15 else now.date()-config.DAY)),flush=True)
+          """)
+          report('verified',rev,prepared['web']['index.html'][:16])
+
+          def delivery_state():
+              return sql("""select count(*),coalesce(max(version),0) from clue_daily_robots;
+                  select count(*) from clue_daily_deliveries;
+                  select count(*) from clue_daily_deliveries where status in ('queued','running','sending')""")
+          def apply():
+              before=delivery_state()
+              check(before.splitlines()[-1]=='0','pending deliveries')
+              guard()
+              when_idle()
+              guard()
+              validate(original,prepared['original'])
+              validate(candidate,prepared['created'])
+              check(delivery_state()==before,'active delivery change')
+              changed=[]
+              try:
+                  for s in ('api','web','worker'):
+                      if s=='worker':when_idle()
+                      changed.append(s)
+                      switch(candidate,s)
+                      if s in ('api','web'):reload_web()
+                      if s=='api':proxy_request('/api/v1/admin/clue-daily/cloud',401)
+                  smoke(prepared['web'])
+                  proxy_request('/api/v1/admin/clue-daily/cloud',401)
+                  proxy_request('/admin/clue-daily',200)
+                  for s in services:wait_service(s,prepared['created'][s])
+                  warmcheck(candidate)
+                  check(settings('publication-worker')['Id']==old['publication-worker']['Id'],'publication changed')
+                  check(envmap(settings("worker")).get("DY_CLUE_DAILY_DIRECTORY_URL")==envmap(old['api'])['DY_CLUE_DAILY_DIRECTORY_URL'],'directory')
+                  check(query_revision()=='20261226_0156','schema')
+                  check(delivery_state()==before,'deliveries')
+                  check('start_threads' in docker('worker','cat','/app/apps/worker/scheduler.py'),'worker schedule')
+                  content=call("docker","exec","dy-dashboard-worker-1","python","-B","-c","from apps.api.dy_api.db import get_session_factory;from apps.api.dy_api.cloud_push import config; s=get_session_factory()();rows=config.describe(s);assert len(rows)==8 and all(not r['enabled'] for r in rows);print('inactive')")
+                  check(content.endswith('inactive'),'task readback')
+                  write('active.json',dict(rev=rev,verified_at=time.time(),schema=query_revision(),images=prepared['created']))
+                  report('LIVE',rev,'8 targets disabled, no posts',query_revision())
+              except BaseException:
+                  if delivery_state()!=before:
+                      report('delivery_state_changed_manual_review')
+                      raise
+                  for s in reversed(changed):
+                      if settings(s)['Image']!=prepared['original'][s]:
+                          switch(original,s)
+                  reload_web()
+                  check(hashlib.sha256(proxy_request('/',200)).hexdigest()==entry,'rollback entry')
+                  for s in services:wait_service(s,prepared['original'][s])
+                  report('rollback_verified')
+                  raise
+
+          apply()
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"

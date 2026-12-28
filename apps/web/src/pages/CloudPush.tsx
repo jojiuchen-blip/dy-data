@@ -10,7 +10,7 @@ import { userFacingError } from "../utils/userFacingError";
 
 const labels: Record<string, string> = {
   quiet: "未达到双增长条件，未推送", empty: "无符合条件的号码", accepted: "企微已受理",
-  running: "正在核对数据", waiting: "数据或服务未就绪，等待重试", failed: "失败，请核查",
+  stopped: "配置已变更，本批已停止", running: "正在核对数据", waiting: "数据或服务未就绪，等待重试", failed: "失败，请核查",
   partial: "部分已投递，请核查", unknown: "回执不明，已停止重发",
 };
 
@@ -82,7 +82,7 @@ export function CloudPush({ sms, account, busy, setBusy }: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [version, refresh] = useState(0);
-  function reload(message: string) { setData(null); setNotice(message); refresh(v => v + 1); }
+  function reload(message: string) { if (!message) setData(null); setNotice(message); refresh(v => v + 1); }
   useEffect(() => {
     const req = new AbortController();
     setError("");
