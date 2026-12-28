@@ -413,11 +413,19 @@ jobs:
               backup_code=backup_text
               retention=release/'backup_retention.py'
               retention.write_text(retention_text)
-              result=subprocess.run(['bash','-s','--',rev],input=backup_code.encode(),env=dict(os.environ,BACKUP_RETENTION_SCRIPT=str(retention)),
+              # Keep the shell source separate from stdin consumed by docker compose exec.
+              runner=release/'backup.sh'
+              runner.write_text(backup_code)
+              started=time.time()
+              result=subprocess.run(['bash',str(runner),rev],stdin=subprocess.DEVNULL,env=dict(os.environ,BACKUP_RETENTION_SCRIPT=str(retention)),
                   cwd=repo,capture_output=True,timeout=1500)
               (release/'backup.log').write_bytes(result.stdout+result.stderr)
               check(result.returncode==0,'production backup gate')
-              new=[p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if p not in backups]
+              for marker in [b'backup capacity available_bytes',b'running image backup complete',b'database backup complete',b'database backup retention complete']:
+                  check(marker in result.stdout,'incomplete stage '+marker.decode())
+              reports=re.findall(rb'database backup complete path=/opt/dy-dashboard/logs/backups/(pre-migrate-[0-9]{8}T[0-9]{6}Z[.]dump)(?:\s|$)',result.stdout)
+              new=[base/'logs/backups'/file.decode() for file in reports]
+              check(len(new)==1 and new[0] not in backups and new[0].stat().st_mtime>=started-1,'no new ordinary dump')
               check(len(new)==1 and new[0].is_file() and not new[0].is_symlink() and new[0].stat().st_size>0,'new backup absent')
               with new[0].open('rb') as f:
                   result=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=70)
