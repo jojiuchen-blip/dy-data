@@ -11,9 +11,9 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-159-read-20261228'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
-      - name: Check national metrics baseline only
+      - name: Read current publication totals only
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,57 +29,72 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' > "$RUNNER_TEMP/check.py"
-          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
-          from pathlib import Path
-          os.umask(0o077)
-          def report(*message): print("ops159",*message,flush=True)
-          def call(*args,limit=60):
-              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
-              if r.returncode:raise RuntimeError("command failed")
-              return r.stdout.decode().strip()
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def settings(s):
-              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
-          def check(ok,error):
-              if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','web','worker']
-          check(os.geteuid()==0 and base.resolve()==base,'host')
-          usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          import base64,zlib,os,json,datetime as dt,re
+          from collections import defaultdict,Counter
+          from sqlalchemy import text,select
+          from apps.api.dy_api import clue_daily,clue_daily_poster
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.dashboard_publications.schema import heads,runs
+          from apps.api.dy_api.dashboard_publications.ranking_schema import orders as o, organizations as org
+          from apps.api.dy_api.models import ClueDailyEdition,ClueDailyDelivery,RawDouyinOrder
+          from apps.api.dy_api.cloud_push.source import PRODUCTS
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          def seal(d):
+              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuWdKiZIjWFd8CSxgLYIkyBEhEQ0m7fBo+AGaMShyVSVQiO/62+eZ8D+47ec9h6jtFGij2qdNrChoUlbc7JugY0El9fmqcMCuZEIXgJywYrF4l9hKEY68WxqWloNnONimksUJwoL0x/37JsUTtTkFukqikKxCN9M+7qPlg7BBq+YZ3mofvks5Jz+/PUQL0Lfkc0ej/TTexgtOMcqd5UVfMiilpY/SxMkjCiHEPhJVgcktvlvR88+qHrVwRGi8UNjMZmByi/vq2aAOsLacxaiT6Yw0DV0ngskN9wyVYK2UKSnuQVugQnuFuomExhNfVdKCDobFD3wMtGzmVXJhbR8qJDhZjCitUtC1oWFr5tg8oziETUj7X9MumqzRpYGiVqTGndRb5YtJOaTjmZEPHDvx3N24dJlNlWfgPJLkmZPKtojzMrLfdiXsLLX6brDIx6IKl1o5DR1PZI80ock8vx/fIIcvZ/VjmysN/K1yrBcmd1XuBUEEt2r9J7eNlU5tQ5tdAgMBAAE='))
+              secret=AESGCM.generate_key(256)
+              nonce=os.urandom(12)
+              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
+              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
           
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
-          
-          def contents(service,name):
-              if service=='web':
-                  p=folder/name.removeprefix("apps/web/")
-                  check(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(folder),'invalid frontend input')
-                  return p.read_bytes().replace(b'\r\n',b'\n')
-              value=subprocess.run(['docker','exec','dy-dashboard-'+service+'-1','cat','/app/'+name],capture_output=True,timeout=12)
-              if value.returncode:
-                  check(b'No such file' in value.stderr,'missing source')
-                  return b''
-              return value.stdout.replace(b'\r\n',b'\n')
-          hashes={"apps/api/dy_api/clue_daily_wecom.py":"c8f226b5cb64b927ef4d300bd48eec0db3edb4905e65abe57c13afed355d932a","apps/api/dy_api/dashboard_publications/ranking_read.py":"6100ca6e5d76e68012b3ec5931e030022ab06178e9f24957da1b3efc347e1c00","apps/api/dy_api/dashboard_publications/sources.py":"0d8a65338b95d1171d9fb2da5eea26cb1bade938bb847668ff2d2ae3c0060edd","apps/api/dy_api/ranking_snapshots.py":"4e5f516ecbcfd679ffc8c247d4d85fb3a5ccb1a21608688f2e3c081058ec22bb"}
-          for service in ['web','proxy','api','worker','publication-worker']:
-              item=settings(service)
-              report(service,item['Image'][7:19],item['State']['Running'],len(item['Config']['Labels']['com.docker.compose.project.config_files'].split(',')))
-              if service not in ['web','proxy']:
-                  for name,h in hashes.items():
-                      sha=digest(contents(service,name).strip())
-                      report(name.rsplit('/',1)[-1],sha==h,sha[:16])
-          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          report('web',entry[:16], 'schema',query_revision())
-          report('free',usage.free, usage.free*100//usage.total)
-          report('cloudBase',(base/'releases/cloud159-a4f22867e4689bae/active.json').is_file())
+          tz=clue_daily.SHANGHAI
+          day=dt.date(2026,12,28)
+          out={}
+          def brief(counts):return [counts.get(k) for k in ('total','verified','refunded','open')]
+          def when(d):return d.astimezone(tz).isoformat(timespec='seconds')
+          with get_session_factory()() as s:
+              s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+              s.execute(text("SET LOCAL statement_timeout='45s'"))
+              assert s.scalar(text('show transaction_read_only'))=='on'
+              R=ClueDailyDelivery
+              E=ClueDailyEdition
+              deliveries=s.execute(select(R.report_date,R.revision,R.part,R.status,R.updated_at).where(R.target.in_(('test','live')),R.report_date==day).order_by(R.updated_at)).all()
+              out['deliveries']=[[str(t[0]),t[1],t[2],t[3],when(t[4])] for t in deliveries]
+              from apps.api.dy_api.dashboard_publications import ranking
+              from sqlalchemy import func
+              versions=s.execute(select(E.revision,E.published_at,E.content["wecom_v33"]["orders_30d"],E.content["wecom_v33"]["orders_30d_unmapped"],E.content["wecom_v33"]["source"]).where(E.report_date==day).order_by(E.revision.desc()).limit(7)).all()
+              out['history']=[[n,when(t),brief(a),brief(b),v[:6]] for n,t,a,b,v in versions]
+              out['builds']=[[row.status,when(row.created_at),when(row.cutoff) if row.cutoff else None] for row in s.execute(select(runs).where(runs.c.module=="clue-overview").order_by(runs.c.created_at.desc()).limit(7))]
+              ed=clue_daily.latest(s,day)
+              snap=ed.content['wecom_v33']
+              out['latest']=[ed.revision,ed.content['snapshot_at'],brief(snap['orders_30d']),brief(snap['orders_30d_unmapped'])]
+              out['window']=[snap['window_start'],snap['window_end']]
+              info={row.module:row for row in s.execute(select(runs).join(heads,heads.c.publication_id==runs.c.id))}
+              c,r=info['clue-overview'],info['douyin-ranking']
+              out['published']=[when(c.cutoff),when(r.cutoff)]
+              start=dt.datetime.combine(dt.date.fromisoformat(snap['window_start']),dt.time.min,tz)
+              end=dt.datetime.combine(dt.date.fromisoformat(snap['window_end'])+dt.timedelta(days=1),dt.time.min,tz)
+              q=s.execute(select(func.count(),func.sum(o.c.order_verified)).where(o.c.publication_id==r.id,o.c.occurred_at>=start,o.c.occurred_at<end,o.c.is_jingcheng.is_(True))).one()
+              out['facts']=list(map(int,q))
+              board=ranking.read_report(s,r.id,period_start=start,period_end=end,level="service_center",page_size=None)
+              t=board["totals"]
+              out['ranking']=[t['order_verification_denominator'],t['order_verification_numerator'],t['order_verification_rate']]
+              out['centers']=[len(snap['orders_30d_centers']),[sum(z[k] for z in snap['orders_30d_centers'].values()) for k in ('total','verified','refunded','open')]]
+              for part in (1,2):
+                  doc=clue_daily_poster.render_wecom_html(ed.content,revision=ed.revision,report_date=day,target="test",correction=False,part=part)
+                  out['poster'+str(part)]=[re.findall('已核 ([0-9,]+) / ([0-9,]+) 单',doc)[:1],re.findall('(?:kpi-val|bench-val) is-flame">([0-9,]+)',doc)[:1],re.findall('(?:kpi-val|bench-val)">([0-9.]+%)',doc)[:1]]
+              out['same_ranks']=snap['ranks']==s.get(E,(day,49)).content['wecom_v33']['ranks']
+              out['same_children']=all(snap['orders_30d_'+k]==s.get(E,(day,49)).content['wecom_v33']['orders_30d_'+k] for k in ['centers','districts'])
+              out['mail_ok']=clue_daily.mail_summary(ed.content['stores'],ed.content['metric_store_counts'])['total']==ed.content['total']
+          seal(out)
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-api-1 python -B -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/observed"
+          python3 - <<'END'
+          import re,os,pathlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'observed'
+          lines=[s for s in p.read_text().splitlines() if re.fullmatch(r'SEALED[a-zA-Z0-9+/=]{520,30000}',s)]
+          assert len(lines)==1
+          print(lines[0])
+          END
