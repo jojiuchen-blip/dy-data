@@ -58,6 +58,7 @@ def test_worker_heartbeat_excludes_concurrent_maintenance_and_child_processes(db
 
     for identity, second, status in (
         ("worker-resource-monitor-primary-1-main", 5, "healthy"),
+        ("worker-resource-monitor-primary-7-main", 6, "draining"),
         ("worker-resource-monitor-once-1-once", 7, "draining"),
         ("child", 8, "unhealthy"),
     ):
@@ -66,6 +67,8 @@ def test_worker_heartbeat_excludes_concurrent_maintenance_and_child_processes(db
                                           started_at=beat, last_heartbeat_at=beat, status=status))
     db_session.flush()
     assert watch.latest_heartbeat(db_session, "worker", "primary").status == "healthy"
+    assert watch.latest_heartbeat(db_session, "worker", "primary", 7).status == "draining"
+    assert watch.latest_heartbeat(db_session, "worker", "primary", 0) is None
     assert watch.latest_heartbeat(db_session, "worker", "once").status == "draining"
     assert watch.latest_heartbeat(db_session, "worker", "missing") is None
     assert watch.latest_heartbeat(db_session, "worker", "%") is None
@@ -149,7 +152,7 @@ def test_login_check_is_opt_in_and_independent_of_publisher(monkeypatch, tmp_pat
     results = iter([b"busy", b"login_required"])
 
     def run(command, **kwargs):
-        if "dy-dashboard-worker-1" in command and command[1] == "exec":
+        if "dy-dashboard-worker-1" in command and "--worker-probe" not in command:
             return SimpleNamespace(stdout=next(results))
         raise watch.subprocess.TimeoutExpired(command, 5)
 
@@ -184,11 +187,9 @@ def test_probe_recovery_while_logged_out_does_not_announce_login_recovery(monkey
 
 def test_worker_timeout_does_not_change_other_health_results(monkeypatch, tmp_path):
     business = {key: False for key in watch.LABELS
-                if key not in {"probe", "storage", "backup", "disk", "laike_login", "laike_probe", "desktop"}}
+                if key not in {"probe", "storage", "backup", "disk", "laike_login", "laike_probe", "desktop", "laike_capacity"}}
 
     def run(command, **kwargs):
-        if command[1] == "inspect":
-            return SimpleNamespace(returncode=0, stdout=b"primary\n")
         if "dy-dashboard-publication-worker-1" in command:
             return SimpleNamespace(stdout=json.dumps(business).encode())
         raise watch.subprocess.TimeoutExpired(command, 42)
@@ -293,7 +294,7 @@ def test_startup_gate_is_unknown_only_for_fresh_recovery_samples(state, reason):
 
 def test_worker_warmup_does_not_clear_an_existing_alert(monkeypatch, tmp_path):
     business = {key: False for key in watch.LABELS
-                if key not in {"probe", "storage", "backup", "disk", "laike_login", "laike_probe", "desktop"}}
+                if key not in {"probe", "storage", "backup", "disk", "laike_login", "laike_probe", "desktop", "laike_capacity"}}
     business["worker"] = None
     monkeypatch.setattr(watch.subprocess, "run", lambda *a, **kw:
                         SimpleNamespace(stdout=json.dumps(business).encode(), returncode=0))
@@ -306,3 +307,45 @@ def test_worker_warmup_does_not_clear_an_existing_alert(monkeypatch, tmp_path):
     watch.notify(risks, filename, 2)
     assert json.loads(filename.read_text())["worker"] == 1
     assert not any("已恢复 采集服务心跳" in text for text in sent)
+
+
+def test_worker_status_handles_init_transient_processes_and_capacity(monkeypatch, tmp_path):
+    monkeypatch.setenv("BROWSER_EXPORT_ARTIFACT_DIR", str(tmp_path))
+    for pid, args in (
+        (1, [b"docker-init", b"--", b"python", b"-m", b"apps.worker.scheduler"]),
+        (7, [b"python", b"-m", b"apps.worker.scheduler"]),
+        (24, [b"python", b"-m", b"apps.worker.laike_close.daily"]),
+    ):
+        proc = tmp_path / str(pid)
+        proc.mkdir()
+        (proc / "cmdline").write_bytes(bytes(1).join(args))
+    assert watch.worker_status(tmp_path) == {"host": watch.socket.gethostname(), "pid": 7, "capacity": False}
+    (tmp_path / ".laike-export-capacity").touch()
+    assert watch.worker_status(tmp_path)["capacity"] is True
+    (tmp_path / "7" / "cmdline").unlink()
+    assert watch.worker_status(tmp_path)["pid"] == 0
+    monkeypatch.delenv("BROWSER_EXPORT_ARTIFACT_DIR")
+    assert watch.worker_status(tmp_path)["capacity"] is None
+
+
+def test_capacity_survives_probe_failure_and_stays_independent_of_login(monkeypatch, tmp_path):
+    samples = iter([True, True, None, False])
+
+    def run(command, **kwargs):
+        if "--worker-probe" in command:
+            data = {"host": "production", "pid": 7, "capacity": next(samples)}
+            return SimpleNamespace(stdout=json.dumps(data).encode())
+        assert "--worker-pid=7" in command and "--worker-host=production" in command
+        raise watch.subprocess.TimeoutExpired(command, 45)
+
+    monkeypatch.setattr(watch.subprocess, "run", run)
+    sent = []
+    monkeypatch.setattr(watch, "send", sent.append)
+    path = tmp_path / "alerts"
+    for time in range(4):
+        risks = watch.collect(tmp_path)
+        assert risks["probe"] and "laike_login" not in risks
+        watch.notify(risks, path, time)
+        if time == 2:
+            assert "laike_capacity" not in risks and "laike_capacity" in json.loads(path.read_text())
+    assert len(sent) == 2 and "100 个待下载文件" in sent[0] and "已恢复 来客报表导出额度" in sent[1]

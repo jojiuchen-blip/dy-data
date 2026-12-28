@@ -167,8 +167,17 @@ def test_export_waits_for_new_task_even_if_older_download_is_available(tmp_path,
             self.first = self
 
         def get_by_text(self, title, **kwargs):
-            assert title == "月度报表"
+            assert title in ("月度报表", "2027-01-01 00:00:06", "下载")
             return self
+
+        def filter(self, **kwargs):
+            return self
+
+        def all_inner_texts(self):
+            return [self.inner_text()]
+
+        def count(self):
+            return 1
 
         def wait_for(self, **kwargs):
             pass

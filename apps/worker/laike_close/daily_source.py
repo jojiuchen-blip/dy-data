@@ -12,10 +12,9 @@ from sqlalchemy import select
 
 from apps.api.dy_api.models import RawDouyinOrder
 from .batch import FILES, FIRST, bounds, digest, folder, order_rows
-from .collect import download_range
+from .collect import MAX_FILE_BYTES, download_range
 from .source import SH, read_export
 
-MAX_FILE_BYTES = 128 * 1024**2
 MAX_ARCHIVE_BYTES = 5 * 1024**3
 
 
@@ -73,7 +72,8 @@ def capture(factory, day: date, *, bootstrap=False, refresh=False):
         else:
             check_capacity(root)
             discovered = [] if bootstrap and not group else None
-            counts = download_range(Path(tmp), group, start, end, discover=discovered)
+            counts, _ = download_range(Path(tmp), group, start, end, discover=discovered,
+                                       daily=True, reuse=not (bootstrap or refresh))
             if discovered is not None:
                 group, = discovered
             paths = [Path(tmp) / name for name in FILES]

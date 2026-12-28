@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ LABELS = {
     "probe": "P1 应用或数据库探测失败，其他业务项状态未知",
     "browser": "P1 浏览器心跳异常或超过 2 分钟未更新",
     "worker": "P1 采集服务超过 5 分钟没有健康心跳",
+    "laike_capacity": "P1 来客报表已达 100 个待下载文件上限，请核对重复记录并释放额度，自动新建暂停 6 小时",
     "laike_login": "P1 服务器上的抖音来客需要重新登录",
     "desktop": "P1 看板来客登录入口或桌面通道不可用，请核查发布版本、私有连接与代理",
     "laike_probe": "P2 无法确认来客登录状态，请检查采集浏览器、网络或安全验证",
@@ -45,6 +47,7 @@ LABELS = {
        for name, title in MODULES.items()},
 }
 NAMES = dict(MODULES, desktop="看板来客登录入口", probe="业务探测", browser="浏览器心跳", worker="采集服务心跳",
+             laike_capacity="来客报表导出额度",
              laike_login="来客网页登录，名册更新仍以正式采集为准", laike_probe="来客登录状态检测",
              roster="来客账号采集", daily_roster="每日销售身份名册", month_roster="月末账号资格",
              product="商品同步", daily="日批检查", depth="结算链",
@@ -53,19 +56,40 @@ COOLDOWN = 6 * 3600
 HOOK = re.compile(r"https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=([a-zA-Z0-9_-]{8,128})")
 
 
-def latest_heartbeat(session, component: str, worker_host: str):
+def worker_status(proc: Path = Path("/proc")) -> dict:
+    """Identify the actual scheduler even under Docker --init. Do not expose paths or args."""
+    pids = []
+    for command in proc.glob("[0-9]*/cmdline"):
+        try:
+            args = command.read_bytes().split(bytes(1))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if args[1:3] == [b"-m", b"apps.worker.scheduler"]:
+            pids.append(int(command.parent.name))
+    root = Path(os.environ.get("BROWSER_EXPORT_ARTIFACT_DIR", ""))
+    capacity = None
+    if root.is_absolute() and root.is_dir():
+        marker = root / ".laike-export-capacity"
+        try:
+            marker.stat()
+            capacity = True
+        except FileNotFoundError:
+            capacity = False
+    return {"host": socket.gethostname(), "pid": pids[0] if len(pids) == 1 else 0, "capacity": capacity}
+
+
+def latest_heartbeat(session, component: str, worker_host: str, worker_pid: int = 1):
     from sqlalchemy import text
 
     # Task subprocesses and one-off maintenance also report as "worker".
-    # The scheduler runs as PID 1 in the long-lived Compose container.
-    if component == "worker" and not re.fullmatch(r"[a-zA-Z0-9.-]{1,63}", worker_host):
+    if component == "worker" and (worker_pid < 1 or not re.fullmatch(r"[a-zA-Z0-9.-]{1,63}", worker_host)):
         return None
     return session.execute(text("""
         SELECT status, last_heartbeat_at, started_at, activity_json FROM component_heartbeats
         WHERE component_type=:component
           AND (:component='browser' OR component_instance_id LIKE :monitor)
         ORDER BY last_heartbeat_at DESC LIMIT 1
-    """), {"component": component, "monitor": f"worker-resource-monitor-{worker_host}-1-%"}).first()
+    """), {"component": component, "monitor": f"worker-resource-monitor-{worker_host}-{worker_pid}-%"}).first()
 
 
 def heartbeat_risk(component, latest, now: datetime, seconds: int) -> bool | None:
@@ -122,7 +146,7 @@ def daily_at_risk(days, states) -> bool:
             or days[-1] not in states or states[days[-1]].state == "failed")
 
 
-def database_checks(worker_host: str):
+def database_checks(worker_host: str, worker_pid: int = 1):
     """Executed in the publisher. No claims, browser control or business writes."""
     from sqlalchemy import text
     from apps.api.dy_api.db import get_session_factory
@@ -142,7 +166,7 @@ def database_checks(worker_host: str):
         """)).all())
         risks = {m: m not in heads or not now - timedelta(days=1) <= heads[m] <= now for m in MODULES}
         for component, seconds in (("browser", 120), ("worker", 300)):
-            latest = latest_heartbeat(session, component, worker_host)
+            latest = latest_heartbeat(session, component, worker_host, worker_pid)
             risks[component] = heartbeat_risk(component, latest, now, seconds)
         depth = session.scalar(text("""
             SELECT g.lineage_depth FROM settlement_projection_active a
@@ -220,17 +244,26 @@ def collect(backup_dir: Path, *, check_login: bool = False) -> dict[str, bool]:
     risks = {}
     try:
         worker = subprocess.run(
-            ["docker", "inspect", "--format", "{{if .State.Running}}{{.Config.Hostname}}{{end}}",
-             "dy-dashboard-worker-1"], capture_output=True, timeout=5,
+            ["docker", "exec", "-i", "dy-dashboard-worker-1", "python", "-B", "-", "--worker-probe"],
+            input=Path(__file__).read_bytes(), capture_output=True, timeout=6, check=True,
         )
-        host = worker.stdout.decode("ascii").strip() if worker.returncode == 0 else ""
+        info = json.loads(worker.stdout)
+        host, pid = info["host"], info["pid"]
+        if not isinstance(host, str) or type(pid) is not int:
+            raise ValueError("invalid worker identity")
+        if type(info.get("capacity")) is bool:
+            risks["laike_capacity"] = info["capacity"]
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError, AttributeError):
+        host, pid = "", 0
+    try:
         result = subprocess.run(
             ["docker", "exec", "-i", "dy-dashboard-publication-worker-1", "python", "-B", "-", "--probe",
-             "--worker-host=" + host],
+             "--worker-host=" + host, f"--worker-pid={pid}"],
             input=Path(__file__).read_bytes(), capture_output=True, timeout=45, check=True,
         )
         business = json.loads(result.stdout)
-        if (set(business) != LABELS.keys() - {"probe", "disk", "backup", "storage", "laike_login", "laike_probe", "desktop"}
+        host_checks = {"probe", "disk", "backup", "storage", "laike_login", "laike_probe", "desktop", "laike_capacity"}
+        if (set(business) != LABELS.keys() - host_checks
                 or any(type(value) is not bool and not (key == "worker" and value is None)
                        for key, value in business.items())):
             raise ValueError("invalid probe")
@@ -313,14 +346,19 @@ def notify(risks: dict[str, bool], state: Path, now: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-probe", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-pid", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--worker-host", default="", help=argparse.SUPPRESS)
     parser.add_argument("--check-login", action="store_true", help="Check the worker's Laike web session")
     parser.add_argument("--notify", action="store_true")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--backups", type=Path, default=Path("/opt/dy-dashboard/logs/backups"))
     args = parser.parse_args()
+    if args.worker_probe:
+        print(json.dumps(worker_status()))
+        return 0
     if args.probe:
-        print(json.dumps(database_checks(args.worker_host)))
+        print(json.dumps(database_checks(args.worker_host, args.worker_pid)))
         return 0
     if args.notify:
         import fcntl  # Production Compose host is Linux.

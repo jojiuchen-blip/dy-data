@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import signal
+
 from apps.worker import scheduler
 
 
@@ -37,6 +39,13 @@ def test_scheduler_consumes_settlement_queue_when_auto_sync_is_paused(
     monkeypatch.setattr(scheduler, "_STOP", False)
     monkeypatch.delenv("WORKER_RUN_ONCE", raising=False)
 
-    scheduler.main()
+    # main() installs the production drain handler. Restore the test process so
+    # subsequent browser-export cleanup tests see their original signal policy.
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        scheduler.main()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
     assert calls == ["month_close", "settlement", "finance"]

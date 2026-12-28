@@ -1,3 +1,5 @@
+> **2026-12-27 来客导出修复**　[DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) / S4 / 月结 T1.1。腾讯云采集端已按任务完整行下载并优先复用已有报表。来客拒绝新增时暂停申请 6 小时，纳入现有运维巡检。按用户决定保留全部记录，详见[发布与数据回读](docs/verification/20261227-dydata-157-laike-export.md)。
+
 > **2026-12-27 企微日报定时修复**　[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) / S4 / 日报 T0.1。测试群每天 09:00 定时，正式群未开启。已部署独立出图与首张发送前整组换版，见[核对记录](docs/verification/20261227-dydata-155-delivery.md)。真实定时接收待核实。
 
 > **2026-12-25 企微双图上线**　[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) / S4 / 日报 T0.1。中心总览与大区明细共用正式日报快照，比较昨日完整受理的名次。无新表。腾讯云已验证生成两图，当时未配置机器人或开启定时。详见[上线记录](docs/verification/20261225-dydata-155-release.md)。

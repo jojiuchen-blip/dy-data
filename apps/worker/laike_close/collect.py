@@ -24,8 +24,10 @@ from apps.worker.month_close import previous_business_month
 from apps.worker.receipt_amounts import settlement_ledger_basis_required
 from src.dy_data.settlement_schedule import monthly_settlement_enabled
 
-from .batch import FILES, bounds, enabled, folder, proof, record, seal
-from .source import SH
+from .batch import FILES, bounds, enabled, folder, order_rows, proof, record, seal
+from .source import SH, read_export
+
+MAX_FILE_BYTES = 128 * 1024**2
 
 LOG = logging.getLogger(__name__)
 ORDER_PAGE = "https://life.douyin.com/p/liteapp/fulfillment-admin/order-list?admin_industry=45"
@@ -201,6 +203,135 @@ def _save_download(page, row, title, destination):
     raise RuntimeError("no completed Laike download in shared directory")
 
 
+class ExportCapacityError(RuntimeError):
+    """The authenticated Laike account cannot generate more files."""
+
+
+def _capacity_marker() -> Path:
+    root = Path(os.environ["BROWSER_EXPORT_ARTIFACT_DIR"])
+    if not root.is_absolute():
+        raise ValueError("absolute private export directory required")
+    return root / ".laike-export-capacity"
+
+
+def export_paused() -> bool:
+    """Share the quota across the daily and monthly jobs, including restarts."""
+    try:
+        return time.time() - _capacity_marker().stat().st_mtime < 6 * 3600
+    except FileNotFoundError:
+        return False
+
+
+def _clear_capacity() -> None:
+    _capacity_marker().unlink(missing_ok=True)
+
+
+def _check_submission(page) -> None:
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    message = page.get_by_text(re.compile(r"最多仅?支持\s*100\s*个待下载文件"))
+    message = message.and_(page.locator(":visible")).first
+    try:
+        message.wait_for(state="visible", timeout=3500)
+    except BrowserTimeout:
+        return
+    LOG.error("laike_export_capacity limit=100 retry_hours=6 action=download_pending_files")
+    _capacity_marker().touch(mode=0o600)
+    raise ExportCapacityError("Laike pending download quota reached")
+
+
+def _history_task(page, group, title, since):
+    """Resolve the newest matching visible task, including its fixed action column."""
+    _assert_group(page, group)
+    candidates = page.locator(".byted-table-body .byted-table-row:visible").filter(
+        has=page.get_by_text(title, exact=True)
+    )
+    stamps = []
+    for displayed in candidates.all_inner_texts():
+        values = re.findall(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", displayed)
+        if len(values) != 1:
+            raise ValueError("ambiguous Laike task timestamp")
+        stamps.append(values[0])
+    if not stamps:
+        return None
+    stamp = max(stamps)
+    created = datetime.fromisoformat(stamp).replace(tzinfo=SH)
+    if created < since.replace(microsecond=0):
+        return None
+    row = candidates.filter(has=page.get_by_text(stamp, exact=True))
+    if stamps.count(stamp) != 1 or row.count() != 1:
+        raise ValueError("ambiguous Laike export task")
+    status = row.inner_text()
+    if "生成失败" in status or "已过期" in status:
+        return None
+    buttons = row.get_by_text("下载", exact=True).count()
+    if "已下载" in status and not buttons:
+        return None
+    if "生成成功" not in status:
+        return created, None
+    if buttons != 1:
+        raise ValueError("ambiguous Laike download action")
+    return created, row
+
+
+def _reuse_since(end: datetime, now: datetime, *, daily: bool) -> datetime:
+    # Daily estimates require today's evidence after 08:00. Monthly large exports
+    # must be regenerated after 10:00, even when an earlier file has the same name.
+    today = now.astimezone(SH).replace(hour=0, minute=0, second=0, microsecond=0)
+    if daily:
+        return max(end, today + timedelta(hours=8))
+    threshold = end + timedelta(hours=10)
+    return max(today, threshold if now >= threshold else end)
+
+
+def _reuse(page, group, title, destination, since) -> datetime | None:
+    """Do not treat an unloaded SPA or a running job as an empty export history."""
+    page.goto(HISTORY + "?groupid=" + group, wait_until="domcontentloaded")
+    rows = page.locator(".byted-table-body .byted-table-row:visible")
+    empty = page.get_by_text(re.compile(r"^(?:暂无(?:导出)?(?:记录|数据)|共\s*0\s*条记录)$"))
+    empty = empty.and_(page.locator(":visible"))
+    rows.or_(empty).first.wait_for(state="visible", timeout=20000)
+    if not rows.count():
+        # A zero total can briefly appear before the first response.
+        page.wait_for_timeout(2500)
+        if not rows.count() and not empty.count():
+            raise RuntimeError("Laike history still loading")
+    task = _history_task(page, group, title, since)
+    if task is None:
+        return None
+    created, row = task
+    if row is None:
+        return _download(page, group, title, destination, created)
+    _save_download(page, row, title, destination)
+    return created
+
+
+def _preflight(page, group, titles, directory, since):
+    # Download *both* existing reports before requesting a missing one. Even the
+    # second report can be the file that frees up the last occupied quota slot.
+    available = {}
+    for file, title in titles.items():
+        stamp = _reuse(page, group, title, directory / file, since)
+        if stamp is not None:
+            available[file] = stamp
+    return available
+
+
+def _matches_total(directory, file, month, count):
+    # Only a known row-count mismatch warrants a replacement. Ambiguous or
+    # unreadable workbooks must fail the job, never trigger a new submission.
+    path = directory / file
+    if path.is_symlink() or not 0 < path.stat().st_size <= MAX_FILE_BYTES:
+        raise ValueError("Laike workbook size out of range")
+    reader = read_export if file == FILES[0] else order_rows
+    if len(reader(path, month)) == count:
+        return True
+    LOG.warning("laike_export_history_count_changed report=%s", file)
+    # The caller owns this private, per-attempt TemporaryDirectory.
+    path.unlink()
+    return False
+
+
 def _download(page, group, title, destination, since):
     from playwright.sync_api import TimeoutError as BrowserTimeout
 
@@ -208,38 +339,36 @@ def _download(page, group, title, destination, since):
     deadline = time.monotonic() + 15 * 60
     while time.monotonic() < deadline:
         _assert_group(page, group)
-        # The SPA paints the task list after DOMContentLoaded. Never read an older
-        # same-name file while the requested export is still being prepared.
-        name = page.get_by_text(title, exact=True).first
         try:
-            name.wait_for(state="visible", timeout=12000)
+            page.get_by_text(title, exact=True).first.wait_for(state="visible", timeout=12000)
         except BrowserTimeout:
             pass
         else:
-            row = name.locator("xpath=ancestor::*[contains(concat(' ',normalize-space(@class),' '),' byted-table-column-scroller ')][1]")
-            displayed = row.inner_text()
-            stamps = re.findall(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", displayed)
-            if ("生成成功" in displayed and len(stamps) == 1
-                    and datetime.fromisoformat(stamps[0]).replace(tzinfo=SH) >= since.replace(microsecond=0)):
-                _save_download(page, row, title, destination)
-                return
+            task = _history_task(page, group, title, since)
+            if task is not None:
+                since, row = task
+                if row is not None:
+                    _save_download(page, row, title, destination)
+                    return since
         page.wait_for_timeout(15000)
         page.reload(wait_until="domcontentloaded")
     raise RuntimeError("no fresh, successful Laike export task")
 
 
-def export_month(month, directory, *, now):
+def export_month(month, directory, *, now, reuse=False):
     group = os.environ["LAIKE_CLOSE_GROUP_ID"]
     merchant = os.environ["LAIKE_CLOSE_MERCHANT_ID"]
     if not (group.isdecimal() and merchant.isdecimal()):
         raise ValueError("missing configured Laike account")
     start, end = bounds(month)
-    counts = download_range(directory, group, start, end)
-    return record(directory, month, exported=now, merchant=merchant,
+    if now < end:
+        raise ValueError("incomplete Laike time window")
+    counts, exported = download_range(directory, group, start, end, reuse=reuse)
+    return record(directory, month, exported=exported, merchant=merchant,
                   expected_rows=counts[0], orders_count=counts[1])
 
 
-def download_range(directory, group, start, end, *, discover=None):
+def download_range(directory, group, start, end, *, discover=None, daily=False, reuse=True):
     """Export the month to an exclusive boundary, including all changed vouchers."""
     from playwright.sync_api import Error as BrowserError, sync_playwright
 
@@ -250,6 +379,9 @@ def download_range(directory, group, start, end, *, discover=None):
             or end > datetime.now(SH)):
         raise ValueError("invalid Laike export interval")
     counts = []
+    generated = []
+    titles = {file: f"{kind[3]}-{start:%Y-%m-%d}_{last:%Y-%m-%d}"
+              for kind, file in zip(KINDS, FILES, strict=True)}
     with browser_export_active(), sync_playwright() as playwright:
         from playwright.sync_api import TimeoutError as BrowserTimeout
         for attempt in range(3):
@@ -276,7 +408,12 @@ def download_range(directory, group, start, end, *, discover=None):
                 if not group.isdecimal():
                     raise ValueError("missing group")
                 discover.append(group)
-            for (label, description, field, prefix), file in zip(KINDS, FILES, strict=True):
+            available = {}
+            if reuse and discover is None:
+                since = _reuse_since(end, datetime.now(SH), daily=daily)
+                available = _preflight(page, group, titles, directory, since)
+            for (label, description, field, _), file in zip(KINDS, FILES, strict=True):
+                title = titles[file]
                 page.goto(ORDER_PAGE + "&groupid=" + group, wait_until="domcontentloaded")
                 button = page.get_by_role("button", name="导出工具", exact=True)
                 button.wait_for()
@@ -290,6 +427,11 @@ def download_range(directory, group, start, end, *, discover=None):
                 if count != _count(page):
                     raise ValueError("Laike result total still changing")
                 counts.append(count)
+                if file in available and _matches_total(directory, file, start.strftime("%Y-%m"), count):
+                    generated.append(available[file])
+                    continue
+                if export_paused():
+                    raise ExportCapacityError("Laike download cooldown is active")
                 button.click()
                 page.get_by_text(description, exact=True).click()
                 page.get_by_text(re.compile(r"^\s*" + re.escape(field) + r"\s*[：:]?\s*$")).and_(
@@ -309,21 +451,21 @@ def download_range(directory, group, start, end, *, discover=None):
                 _assert_group(page, group)
                 requested = datetime.now(SH)
                 page.get_by_role("button", name="确认", exact=True).click()
-                title = f"{prefix}-{start:%Y-%m-%d}_{last:%Y-%m-%d}"
-                # Let the export request complete even if its initiating page closes.
+                # Quota rejection appears as a transient toast on the submitting page.
                 try:
-                    page.wait_for_timeout(3000)
+                    _check_submission(page)
                 except BrowserError:
                     if not page.is_closed():
                         raise
                 if page.is_closed():
                     page = browser.contexts[0].new_page()
                     page.set_default_timeout(30000)
-                _download(page, group, title, directory / file, requested)
+                generated.append(_download(page, group, title, directory / file, requested))
+                _clear_capacity()
         finally:
             if not page.is_closed():
                 page.close()
-    return counts
+    return counts, min(generated)
 
 
 def due(now):
@@ -377,7 +519,7 @@ def tick(factory, now):
         return
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root) as private:
-        receipt = export_month(month, Path(private), now=now)
+        receipt = export_month(month, Path(private), now=now, reuse=True)
         seal(Path(private), receipt)
     LOG.info("laike_export_complete month=%s rows=%s orders=%s", month, receipt["rows"], receipt["orders"])
 
@@ -413,7 +555,7 @@ def collection_loop(factory, stop):
                         required = pending(session, day)
                     if not required:
                         daily_slot = slot
-                    elif not FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists():
+                    elif not FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists() and not export_paused():
                         daily_slot = slot
                         subprocess.run([sys.executable, "-m", "apps.worker.laike_close.daily"],
                                        check=True, timeout=3600)
