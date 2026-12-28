@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - name: Read-only check for October finance summaries and registered versions
+      - name: Read-only check for finance release source compatibility
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,7 +29,6 @@ jobs:
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
           rev="4b750a48a87d3a9ea6156f4fe927e1edd233dd63"
-          probe="import inspect,os,sys,json,hashlib,collections\nfrom sqlalchemy import event,text\nfrom types import SimpleNamespace\nfrom pathlib import Path\nfrom starlette.requests import Request\nfrom apps.api.dy_api.db import get_session_factory\nfrom dy_api.routes import dashboard as rt, publications as pub\nfrom dy_api.routes._data import DashboardDataStore\nfrom apps.api.dy_api.dashboard_publications import finance as fin,period_readiness as pr\nfrom apps.api.dy_api.dashboard_publications.lifecycle import resolve_publication\ndef say(*args):print(\"CHECK\",*args,flush=True)\ndef guard(conn,cursor,sql,parameters,context,many):\n    assert sql.lstrip().upper().startswith(\"SELECT \") and not many\ndef attempt(label,func):\n    try:\n        result=func()\n        say(label,\"OK\")\n        return result\n    except Exception as e:\n        detail=getattr(e,\"detail\",None)\n        code=detail.get(\"code\") if type(detail)==dict else getattr(e,\"code\",None)\n        say(label,type(e).__name__,getattr(e,'status_code',0),code if str(code).isupper() and str(code).replace('_','').isalpha() else \"other\")\n        return None\nm='2026-10'\nreq=Request({'type':'http','method':'GET','path':'/api/v1/admin/finance/summary','headers':[]})\nadmin=SimpleNamespace(has_global_data_access=True,is_admin=True,store_ids=(),role=\"admin\",page_keys=tuple(rt.FINANCE_DIRECTION_PAGE_KEYS.values())+(\"B01\",\"B02\"))\ndef history():\n    from apps.api.dy_api.financial_history import registered_history\n    ver,data=registered_history()\n    say(\"registration\",bool(ver),len(data),len(data.get(m,{}).get('stores',{})))\n    return ver,data\nactive=attempt('installed_history',history)\nsay(\"supports\", 'history_version' in inspect.signature(rt.monthly_settlement).parameters,'include_store_history' in inspect.signature(pub.publication_filters).parameters)\ndef ctx():\n    session=get_session_factory()()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='15s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='2s'\"))\n    event.listen(session.connection(),\"before_cursor_execute\",guard)\n    return session\n\ndef field_checks():\n    say(\"register_support\",hasattr(rt,'get_registered_fees'),hasattr(rt,'export_registered_fees'),\"registered_history\" in inspect.getsource(rt.get_admin_finance_summary))\n    with ctx() as s:\n        say(\"registration_relation\",s.scalar(text(\"SELECT to_regclass('finance_registered_fees') IS NOT NULL\")))\n        head=resolve_publication(s,'finance',allow_previous_deployment=True)\n        snap=fin._period_snapshot(s,head.id)\n        for month in ['2026-08','2026-09','2026-10','2026-11']:\n            av=pr.availability(snap,month)\n            close=av.get(\"monthly_close\",{})\n            raw=active[1][month]['stores']\n            checks=[all((r[c] or 0)==sum(l[c] or 0 for l in r['lines']) for r in raw.values()) for c in ('promotion_cent','management_cent')]\n            ok=sum(r['promotion_cent'] or 0 for r in raw.values())==sum(r['management_cent'] or 0 for r in raw.values())>0\n            say(\"finance\",month,av[\"monthly_ready\"],close.get(\"status\"),close.get(\"published_store_count\"),\"archive\",len(raw),len({l['source_row'] for r in raw.values() for l in r[\"lines\"]}),checks,ok)\n    say(\"retained_register_matches\",active[0]==expected_sha)\nattempt(\"sources\",field_checks)\ndef financial(month,direction,which):\n    with ctx() as s:\n        params=dict(month=month,fee_direction=direction,metric_scope=\"MONTH\",store_id=None,q=None,invoice_status=None,publication_id=None,current_user=admin,store=DashboardDataStore(s))\n        if which=='summary':\n            v=rt.get_admin_finance_summary(req,**params)\n            gross=v['data']['metrics'].get(\"statementTotalCent\")\n            col=\"promotion_cent\" if direction==\"PROMOTION\" else \"management_cent\"\n            amt=sum(r[col] or 0 for r in active[1][month]['stores'].values())\n            say(\"summary\",month,direction,'number',isinstance(gross,int),'matches',amt==gross)\n        else: rt.list_admin_finance_invoices(req,include_history=False,page=1,page_size=2,**params)\nfor month in ['2026-10','2026-08','2026-09','2026-11']:\n    for d in [\"PROMOTION\",\"MANAGEMENT\"]:\n        for k in (['summary','detail'] if month==m else ['summary']):\n            attempt(month+\"_\"+d+\"_\"+k,lambda:financial(month,d,k))\nsay(\"finished\")"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
@@ -53,59 +52,52 @@ jobs:
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
           services=['api','worker','publication-worker','web']
-          report("revision",query_revision())
+
+          services+=['proxy']
+          report("rev",query_revision())
           for s in services:
               obj=settings(s)
-              report("service",s,obj["Image"][7:19],obj['State']['StartedAt'][:19],obj['State'].get('Health',{}).get('Status','ok'))
+              report('state',s,obj['Image'][7:19],obj['State']['StartedAt'][:19],obj['State'].get('Health',{}).get('Status','ok'))
+              cfg=obj['Config']['Labels'].get('com.docker.compose.project.config_files','').split(',')
+              valid=all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in cfg)
+              report('compose',s,len(cfg),valid,fp(cfg))
               if s=='api':
-                  report('config',bool(envmap(obj).get('STORE_FEE_HISTORY_FILE')),bool(envmap(obj).get('STORE_FEE_HISTORY_SHA256')),any(m['Destination']=='/run/private/registered.json' and not m['RW'] for m in obj['Mounts']))
-                  report("layers",len(obj['Config']['Labels'].get('com.docker.compose.project.config_files','').split(',')))
-          release=base/'releases'/('store-history-'+rev[:16])
-          reg=release/'registered.json'
-          report('retained',reg.is_file(),(release/'active.json').is_file(),(release/'candidate.json').is_file())
-          if reg.is_file() and not reg.is_symlink():
-              info=json.loads(reg.read_bytes())
-              rows=list(info['2026-10']['stores'].values())
-              report('retained_periods',len(info),len(rows),'totals_equal',sum(x['promotion_cent'] or 0 for x in rows)==sum(x['management_cent'] or 0 for x in rows))
-          expected_sha=hashlib.sha256(reg.read_bytes()).hexdigest() if reg.is_file() and not reg.is_symlink() else None
-          probe="expected_sha="+repr(expected_sha)+"\n"+probe
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-api-1','python','-B','-'],input=probe.encode(),capture_output=True,timeout=120)
-          for line in r.stdout.decode().splitlines():
-              if line.startswith('CHECK '):report(line)
-          if r.returncode:
-              report('reader_error',re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
-          import collections,urllib.parse
-          def aggregate():
-              service='dy-dashboard-proxy-1'
-              r=subprocess.run(['docker','logs','--timestamps','--tail','48000','--since','2026-12-25T08:50:00Z',service],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=36)
-              logs=r.stdout.decode(errors='ignore').splitlines()
-              if not logs:return
-              if re.match(r'^\d{4}-\d\d-\d\dT\d\d',logs[0]):report("coverage_from",logs[0][:16])
-              reads=collections.Counter()
-              errs=collections.Counter()
-              for l in logs:
-                  match=re.search(r'GET /api/v1/([^?\s]+)\?([^\s]+) HTTP/\S+"? (\d\d\d)',l)
-                  if not match:continue
-                  path,query,code=match.groups()
-                  qs=urllib.parse.parse_qs(query)
-                  if not any('2026-10' in v for k in ['month','periodKey','statementMonth','period_key','statement_month'] for v in qs.get(k,[])):continue
-                  label=None
-                  if path.endswith('/monthly-settlement'):label='registered' if 'historyVersion' in qs else 'original'
-                  elif path.startswith('admin/finance/'):
-                      part=path.rsplit('/',1)[1]
-                      if part not in ['summary','invoices','registered-fees']:continue
-                      kind=qs.get('feeDirection',[''])[0]
-                      label=part+'_'+(kind if kind in ['PROMOTION','MANAGEMENT'] else 'other')
-                  elif path.startswith('dashboard/store-ranking'):label='ranking'
-                  elif path.startswith('order-details'):label='order_details'
-                  elif path.startswith('store-settlements'):label='billing'
-                  elif 'invoice' in path:label='invoice'
-                  if not label or label in ('ranking','billing','invoice','order_details'):continue
-                  reads[label,code]+=1
-                  if code=='503' and re.match(r'^\d{4}-\d\d-\d\dT\d\d',l):errs[l[:13],label]+=1
-              report("retained_Oct_requests",reads.most_common(18))
-              report("retained_Oct_503",errs.most_common(10))
-          aggregate()
+                  report('archive',any(m["Destination"]=='/run/private/registered.json' and not m["RW"] for m in obj['Mounts']),envmap(obj).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10')
+                  report('code',*[docker('api','sha256sum',f).split()[0][:16] for f in ('apps/api/dy_api/routes/dashboard.py','apps/api/dy_api/financial_history.py')])
+          usage=shutil.disk_usage(base)
+          report('capacity_ok',usage.free>max(10*2**30,0.15*usage.total))
+          report('latest_backup',len([p for p in (base/'backups').glob('pre-migrate-*.dump') if p.is_file() and not p.is_symlink() and p.stat().st_size]))
+          import re,tarfile,zipfile,collections
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+
+          report('webroot',live.get("index.html","")[:16],'folders',len(set(candidates)))
+          for folder in sorted(set(candidates),key=lambda f:f.stat().st_mtime,reverse=True)[:18]:
+              f=folder/'dist/index.html'
+              dd=hashlib.sha256(f.read_bytes()).hexdigest()[:16] if f.is_file() else "none"
+              files=listfiles(folder)
+              report("source",fp(folder),dd,fp(sorted(files.items())),(folder/"node_modules/.bin/tsc").is_file(),*(files.get(k,"-")[:10] for k in ['src/pages/FinanceFeePage.tsx','src/pages/StoreSettlementPage.tsx','src/components/Shell.tsx','src/api/client.ts']))
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
