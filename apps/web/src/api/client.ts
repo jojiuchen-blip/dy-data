@@ -1,3 +1,4 @@
+import type { DailyOwners, DailyPoster, DailyRecipients, DailyRobot, DailySendRequest, DailyTarget, DailyView } from "../types/clueDaily";
 import { previousShanghaiStatementMonth } from "../utils/statementMonth";
 import type { ClueListFilters, ClueStoreResolution } from "../types/clueFilters";
 import type { PublicationModule } from "../types/dashboard";
@@ -489,6 +490,36 @@ async function requestDownloadResult(
     fileName,
     result: response.headers.get("X-Export-Result") === "EMPTY" ? "EMPTY" : "SUCCESS",
   };
+}
+
+export function fetchClueDaily(date: string, target: DailyTarget, signal: AbortSignal) {
+  return requestJson<DailyView>("/admin/clue-daily", { report_date: date || undefined, target }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyPoster(date: string, target: DailyTarget, revision: number, digest: string, part: number, signal: AbortSignal) {
+  return requestJson<DailyPoster>("/admin/clue-daily/poster", {
+    report_date: date, target, revision, digest, part,
+  }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyOwners(date: string, revision: number, publicationId: string, signal: AbortSignal) {
+  return requestJson<DailyOwners>("/admin/clue-daily/owners", {
+    report_date: date, revision, publication_id: publicationId,
+  }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyRecipients(date: string, revision: number, publicationId: string, signal: AbortSignal) {
+  return requestJson<DailyRecipients>("/admin/clue-daily/recipients", {
+    report_date: date, revision, publication_id: publicationId,
+  }, { signal, forceRefresh: true });
+}
+
+export function saveDailyRobot(target: DailyTarget, body: Omit<DailyRobot, "target">) {
+  return sendJson<DailyRobot>(`/admin/clue-daily/robots/${target}`, { method: "PUT", body });
+}
+
+export function sendDailyReport(target: DailyTarget, body: DailySendRequest) {
+  return sendJson<{ queued: boolean }>(`/admin/clue-daily/send/${target}`, { body });
 }
 
 async function sendJson<T>(
@@ -1341,6 +1372,28 @@ function mockCommissionRankingResponse({
     },
     meta: { generated_at: generatedAt(), source: "mock" },
   };
+}
+
+export type EstimateView = "ranking" | "store" | "details" | "management" | "promotion" | "finance" | "status";
+export type EstimateAmounts = {
+  promotion: number; management: number; promotionLatest: number; managementLatest: number;
+  promotionBase: number; managementBase: number;
+};
+export interface EstimateRow extends EstimateAmounts {
+  storeId: string; store: string; rank: number; day: string; seller: string; handle: string;
+  direction: string; orderId: string; couponId: string; product: string; verifiedAt: string; channel: string;
+  baseCent: number; rate: string; feeCent: number;
+}
+interface EstimateResponse {
+  status: "pending" | "formal" | "estimate";
+  through: string; rosterAt: string; stores?: number; matched?: number; coverageDays?: number;
+  list: EstimateRow[]; totals: EstimateAmounts; total: number; page: number; pageSize: number;
+  reasons?: Record<string, number>; hasFormal?: boolean;
+}
+export function fetchDailyCommission(view: EstimateView, query: QueryParams): Promise<ApiLoadResult<EstimateResponse>> {
+  return requestJson<EstimateResponse>(`/daily-commission/${view}`, query).then(
+    (response) => ({ ...response, usingMock: false }),
+  );
 }
 
 export function fetchCommissionRanking(query: CommissionRankingQuery): Promise<ApiLoadResult<CommissionRankingData>> {

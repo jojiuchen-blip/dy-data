@@ -41,6 +41,7 @@ class MonthlyCloseScope:
     held_order_ids: frozenset[str] = frozenset()
     has_unlinked_issues: bool = False
     verified_amounts_approval_id: str | None = None
+    laike_review: object | None = None
 
     @property
     def complete(self) -> bool:

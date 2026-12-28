@@ -481,6 +481,8 @@ def _seed_published_settlement_base(session: Session, prefix: str) -> str:
             published_at=datetime.now(UTC),
         )
     )
+    # The PostgreSQL active pointer has an immediate foreign key to its generation.
+    session.flush()
     session.add(
         SettlementProjectionActive(
             projection_name="settlement",

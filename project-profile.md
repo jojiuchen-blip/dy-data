@@ -1,3 +1,15 @@
+> **2026-12-27 来客导出修复**　[DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) / S4 / 月结 T1.1。腾讯云采集端已按任务完整行下载并优先复用已有报表。来客拒绝新增时暂停申请 6 小时，纳入现有运维巡检。按用户决定保留全部记录，详见[发布与数据回读](docs/verification/20261227-dydata-157-laike-export.md)。
+
+> **2026-12-27 企微日报定时修复**　[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) / S4 / 日报 T0.1。测试群每天 09:00 定时，正式群未开启。已部署独立出图与首张发送前整组换版，见[核对记录](docs/verification/20261227-dydata-155-delivery.md)。真实定时接收待核实。
+
+> **2026-12-25 企微双图上线**　[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) / S4 / 日报 T0.1。中心总览与大区明细共用正式日报快照，比较昨日完整受理的名次。无新表。腾讯云已验证生成两图，当时未配置机器人或开启定时。详见[上线记录](docs/verification/20261225-dydata-155-release.md)。
+
+> **2026-12-25 邮件 Web 已上线**　[DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) / S4 / 日报 T0.1。后台、HTML 预览与 EML 默认收起区域激活表，保留全国摘要。仅更新 Web，未发信，待公司客户端复验。见[执行计划](docs/plans/execution-plan.md)。
+
+> **2026-12-25 当前交付**　[DYDATA-153](https://linear.app/keith-lim/issue/DYDATA-153) / S4 / 日报 T0.1。腾讯云 Web 已更新至 `3e5c6e45`，仅修复邮件 02 筛选行高。API 与 Worker 仍为 `f13b357c`，数据库 `20261223_0080`。未发信，待内网复验。见[执行计划](docs/plans/execution-plan.md)和[发布核对](docs/verification/20261225-dydata-153-release.md)。
+
+> **2026-12-23 当前交付**　[DYDATA-149](https://linear.app/keith-lim/issue/DYDATA-149) / S4 / T0.1 进行中。腾讯云已上线精诚养车线索日报，运行源码 `9ff16ee4`，数据库 `20261223_0080`。管理员和最高管理员均可进入，指定范围管理员只查看所辖门店。尚未投递，待核对组织归属、办公客户端和业务验收。见[执行计划](docs/plans/execution-plan.md)和[发布核对](docs/verification/20261223-dydata-149-release.md)。
+
 > **2026-12-07 当前交付**　DYDATA-125 / DYDATA-131 保持 S4。月结账号历史留存及门店单月分佣榜单已发布到生产，运行源码 `b8c0d70f`，数据库 `20261206_0077`。生产对账、门店确认与名册留档状态见[发布验证](docs/verification/20261207-dydata-125-131-joint-release.md)及[执行计划](docs/plans/execution-plan.md)。
 
 <!-- DYDATA-104 current increment: 2026-11-20 -->

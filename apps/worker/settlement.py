@@ -73,6 +73,7 @@ from apps.api.dy_api.models import (
 )
 from apps.api.dy_api.rule_utils import normalize_owner_account_name
 from apps.api.dy_api.settlement_scope import resolve_settlement_scope_rule
+from apps.worker.collectors.ledger_refunds import ledger_refund_matches_verify
 from apps.worker.collectors.orders import COMMISSION_SALE_CHANNELS, normalize_sale_channel, order_sale_channel_source
 from apps.worker.projection_lineage import resolve_projection_partitions
 from apps.worker.historical_sale_attribution import (
@@ -82,6 +83,8 @@ from apps.worker.historical_sale_attribution import (
 from apps.worker.receipt_amounts import (
     load_order_attributions,
     resolve_coupon_receipt_cent,
+    settlement_ledger_basis_required,
+    verified_ledger_basis_cent,
 )
 from apps.worker.repositories import (
     finish_job_run,
@@ -764,6 +767,15 @@ def _sparse_authority_source(
         blocked_stores = sorted(monthly_scope.blocked_store_ids)
         result_rows = result_rows.where(result_store.not_in(blocked_stores))
         adjustment_rows = adjustment_rows.where(adjustment_store.not_in(blocked_stores))
+    if monthly_scope is not None and monthly_scope.laike_review is not None:
+        # Whitelist matched, paired primary fees. Reversals of prior months retain
+        # their original evidence and are never removed by this month's export.
+        approved = sorted(monthly_scope.laike_review.eligible)
+        result_rows = result_rows.where(SettlementFeeResult.coupon_id.in_(approved))
+        adjustment_rows = adjustment_rows.where(or_(
+            SettlementFeeResult.original_business_month != monthly_scope.month,
+            SettlementFeeAdjustment.coupon_id.in_(approved),
+        ))
     if monthly_scope is not None and monthly_scope.verified_amounts_approval_id:
         from apps.worker.monthly_close_scope import verified_amount_fee_condition
 
@@ -3095,7 +3107,7 @@ def _materialize_coupon(
     if calculate_commission:
         # DYDATA-97: commission uses a separate receipt basis. The paid amount above
         # stays a verbatim fact on the detail and is never the fee basis.
-        receipt_amount_cent = resolve_coupon_receipt_cent(session, order, coupon)
+        receipt_amount_cent = _direction_source_amount(session, order, coupon, verify)
         configured_commission_rate = (
             Decimal(sku_rule.commission_rate) if sku_rule else Decimal("0")
         )
@@ -3321,6 +3333,9 @@ def rebuild_dual_fee_results(
                 )
                 continue
             monthly_verify = verify
+            review = session.info.get("laike_month_review")
+            if review is not None and not review.register(coupon, order, verify):
+                continue
         order_status = _dual_order_status(order)
         if order_status == "closed":
             manual_directions = []
@@ -3411,6 +3426,12 @@ def rebuild_dual_fee_results(
         adjustment_count=adjustment_count,
         blocked_count=blocked_count,
     )
+
+
+def _excluded_craftsman_role(order: RawDouyinOrder) -> bool:
+    from apps.worker.sale_identity import uses_reviewed_craftsman_identity
+
+    return uses_reviewed_craftsman_identity(order) or (order.sale_role or "").strip() == "职人"
 
 
 def _materialize_dual_fee_direction(
@@ -3505,6 +3526,14 @@ def _materialize_dual_fee_direction(
                 "reason_code": "payment_before_start",
                 "sale_business_date": sale_business_date.isoformat(),
             },
+        )
+        return True
+    if _excluded_craftsman_role(order):
+        reject_or_block(
+            session, calculation_run_id, coupon, order, "dual_fee_non_commission_owner",
+            "原订单带货角色为职人，两项费用均不参与分账。",
+            directions=(direction,), severity="info",
+            context={"direction": direction_name, "reason_code": "noncommission_craftsman_role"},
         )
         return True
     raw_channel = order_sale_channel_source(order.raw_payload or {}) or _first_text(
@@ -3675,11 +3704,16 @@ def _materialize_dual_fee_direction(
                                    if current is not None and current.original_business_month == verify_month else None),
             )
             qualification_version_id = qualification.version_id
+            review = session.info.get("laike_month_review") if accounting_month and not quote_only else None
             frozen_sale = qualified_sale_match(
-                session, version=qualification, order=order,
+                session, version=qualification,
+                order=review.order_for_identity(coupon, order) if review else order,
                 pinned_context=(current.sale_account_match_json if current is not None else None),
             )
             sale_account_match_json = frozen_sale.as_context()
+            if review:
+                review.check_identity(session, qualification, coupon, order, frozen_sale)
+                sale_account_match_json["laike"] = review.evidence(coupon.coupon_id)
         except AccountQualificationError as exc:
             reason_code = str(exc)
             seller_outside_roster = reason_code == SELLER_ABSENT_FROM_FROZEN_MONTH and exc.verified_seller is not None
@@ -3871,6 +3905,9 @@ def _materialize_dual_fee_direction(
         return False
 
     source_amount = _direction_source_amount(session, order, coupon, verify)
+    if accounting_month and not quote_only and (review := session.info.get("laike_month_review")):
+        receipt = review.matched[coupon.coupon_id].receipt
+        source_amount = receipt if receipt == source_amount else None
     if source_amount is None:
         reject_or_block(
             session,
@@ -3884,7 +3921,10 @@ def _materialize_dual_fee_direction(
         )
         return False
     if current is None and accounting_month is not None:
-        refund_events = _resolved_refund_events(session, coupon=coupon)
+        refund_events = [
+            event for event in _resolved_refund_events(session, coupon=coupon)
+            if ledger_refund_matches_verify(event, verify.verify_id, verify.verify_time)
+        ]
         verified_total = _verified_refund_total(refund_events, source_amount)
         full_refund_flag = _dual_order_status(order) == "refunded" or _normalized(
             coupon.coupon_status_normalized or coupon.coupon_status
@@ -3906,6 +3946,8 @@ def _materialize_dual_fee_direction(
     elif current is None:
         event_refunded_amount = 0
         for refund_event in _resolved_refund_events(session, coupon=coupon):
+            if not ledger_refund_matches_verify(refund_event, verify.verify_id, verify.verify_time):
+                continue
             if refund_event.refund_type == 2:
                 event_refunded_amount = source_amount
                 break
@@ -4176,6 +4218,8 @@ def _materialize_refund_adjustments(
         applied_base_adjustment = 0
         applied_fee_adjustment = 0
         for event in events:
+            if not ledger_refund_matches_verify(event, original.qualifying_verify_id, original.qualifying_verify_time):
+                continue
             if cancellation is not None and cancellation.cancel_time is not None and (
                 _as_utc(event.occurred_at) > _as_utc(cancellation.cancel_time)
             ):
@@ -4914,14 +4958,9 @@ def _direction_source_amount(
     coupon: RawDouyinOrderCoupon,
     verify: RawDouyinVerifyRecord | None,
 ) -> int | None:
-    """Receipt basis for both fee directions.
-
-    The verification proves eligibility and timing, but its ``paid`` amount is
-    not a receipt and must never become the fee basis. DYDATA-97 resolves the
-    receipt from the saved order/coupon payload only.
-    """
-
-    del verify
+    """Resolve the configured coupon basis for both fee directions."""
+    if settlement_ledger_basis_required():
+        return verified_ledger_basis_cent(verify, coupon_id=coupon.coupon_id, order_id=order.order_id)
     return resolve_coupon_receipt_cent(session, order, coupon)
 
 
@@ -7634,6 +7673,20 @@ def _receipt_amounts_for_details(
     optional context; nothing is cached across runs.
     """
 
+    if settlement_ledger_basis_required():
+        ids = sorted({detail.verify_id for detail in details if detail.verify_id})
+        verifies = {}
+        for start in range(0, len(ids), RECEIPT_COUPON_BATCH_SIZE):
+            rows = session.scalars(select(RawDouyinVerifyRecord).where(
+                RawDouyinVerifyRecord.verify_id.in_(ids[start : start + RECEIPT_COUPON_BATCH_SIZE])
+            ))
+            verifies.update({row.verify_id: row for row in rows})
+        return {
+            detail.coupon_id: verified_ledger_basis_cent(
+                verifies.get(detail.verify_id), coupon_id=detail.coupon_id, order_id=detail.order_id,
+            )
+            for detail in details
+        }
     coupon_ids = sorted({detail.coupon_id for detail in details})
     if not coupon_ids:
         return {}

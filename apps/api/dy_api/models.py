@@ -158,6 +158,7 @@ class RawDouyinVerifyRecord(Base):
     paid_amount_cent: Mapped[int | None] = mapped_column(Integer)
     cancel_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     raw_payload: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE, default=dict)
+    settlement_ledger: Mapped[dict[str, Any] | None] = mapped_column(JSON_TYPE, nullable=True)
     source_run_id: Mapped[str | None] = mapped_column(Text, index=True)
     payload_fingerprint: Mapped[str | None] = mapped_column(String(64))
     source_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -4574,6 +4575,49 @@ class ClueFollowUpRecord(Base):
     deleted_by_user_id: Mapped[str | None] = mapped_column(Text)
     deleted_by_username: Mapped[str | None] = mapped_column(Text)
     deletion_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class ClueDailyEdition(Base):
+    """Immutable store aggregates. A publication sweep may retire its own round facts."""
+    __tablename__ = "clue_daily_editions"
+
+    report_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    publication_id: Mapped[str] = mapped_column(String(64))
+    source_revision: Mapped[str] = mapped_column(String(64))
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    content: Mapped[dict[str, Any]] = mapped_column(JSON_TYPE)
+
+
+class ClueDailyRobot(Base):
+    __tablename__ = "clue_daily_robots"
+
+    target: Mapped[str] = mapped_column(String(8), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(60))
+    group_name: Mapped[str] = mapped_column(String(80))
+    encrypted_key: Mapped[str] = mapped_column(Text)
+    key_digest: Mapped[str] = mapped_column(String(64), unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    send_at: Mapped[str | None] = mapped_column(String(5))
+    updated_by: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ClueDailyDelivery(Base):
+    __tablename__ = "clue_daily_deliveries"
+
+    report_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    target: Mapped[str] = mapped_column(String(8), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    part: Mapped[int] = mapped_column(Integer, primary_key=True)
+    group_name: Mapped[str] = mapped_column(String(80))
+    key_digest: Mapped[str] = mapped_column(String(64))
+    content_digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    attempts: Mapped[int] = mapped_column(Integer, default=1)
+    operator: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class StoreScoreSnapshotRun(Base):

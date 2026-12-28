@@ -1,9 +1,10 @@
 """A scheduler tick has one heavy-work budget, including all startup paths."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.orm import sessionmaker
 
 from apps.api.dy_api.models import JobRun
 from apps.ops_agent.resources import ResourceAction, ResourceDecision
@@ -136,6 +137,67 @@ def test_resident_daily_loop_runs_while_month_close_preflight_is_still_active(mo
 
     scheduler._run_priority_daily_mode(factory)
     assert invoked == ["preflight", "daily"]
+
+
+def test_resident_month_close_collects_coupon_ledgers_before_discovery(monkeypatch):
+    from apps.worker import monthly_ledger_collection
+
+    calls = []
+    factory = object()
+
+    class StopAfterOneCheck:
+        def is_set(self):
+            return bool(calls and calls[-1] == scheduler.MONTH_CLOSE_DISCOVERY_DEFER_SECONDS)
+
+        def wait(self, delay):
+            calls.append(delay)
+            assert delay == scheduler.MONTH_CLOSE_DISCOVERY_DEFER_SECONDS
+
+    monkeypatch.setattr(scheduler, "_STOP", False)
+    monkeypatch.setattr(resource_monitor, "current_resource_decision", lambda: ResourceDecision(ResourceAction.ALLOW, ()))
+    monkeypatch.setattr(scheduler, "_month_close_discovery_deferred", lambda _factory: False)
+    monkeypatch.setattr(monthly_ledger_collection, "advance_monthly_coupon_ledgers", lambda db: calls.append(db) or True)
+    monkeypatch.setattr(scheduler, "ensure_month_close_job", lambda *_args, **_kwargs: pytest.fail("date collection consumed the work slot"))
+
+    scheduler._month_close_discovery_loop(factory, StopAfterOneCheck())
+
+    assert calls == [factory, scheduler.MONTH_CLOSE_DISCOVERY_DEFER_SECONDS]
+
+
+def test_coupon_ledger_collection_resumes_at_the_failed_business_day(db_session, monkeypatch):
+    from apps.worker import month_close, monthly_ledger_collection, pipeline
+
+    monkeypatch.setenv("SETTLEMENT_MONTHLY_MODE", "true")
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    factory = sessionmaker(db_session.get_bind())
+    month = "2026-11"
+    first, second = date(2026, 11, 1), date(2026, 11, 2)
+    revisions = ["day-one", "day-two"]
+    now = datetime(2026, 12, 11, tzinfo=timezone.utc)
+    calls = []
+
+    def collect(_session, _client, *, start, end, now, apply):
+        assert apply and end - start == timedelta(days=1)
+        calls.append(start.date())
+        if calls == [first, second]:
+            raise ValueError("temporary failure")
+        return {"resolved": 1}
+
+    monkeypatch.setattr(month_close, "published_days_revisions", lambda _db, value: revisions if value == month else None)
+    monkeypatch.setattr(month_close, "month_business_dates", lambda _month: (first, second))
+    monkeypatch.setattr(pipeline, "build_douyin_client_from_env", object)
+    monkeypatch.setattr(monthly_ledger_collection, "collect_coupon_ledgers", collect)
+
+    assert monthly_ledger_collection.advance_monthly_coupon_ledgers(factory, now=now) is True
+    assert monthly_ledger_collection.advance_monthly_coupon_ledgers(factory, now=now) is False
+    with factory() as session:
+        assert not monthly_ledger_collection.monthly_coupon_ledgers_collected(session, month, revisions)
+    assert monthly_ledger_collection.advance_monthly_coupon_ledgers(factory, now=now + timedelta(minutes=1)) is False
+    assert monthly_ledger_collection.advance_monthly_coupon_ledgers(factory, now=now + timedelta(minutes=16)) is True
+    with factory() as session:
+        assert monthly_ledger_collection.monthly_coupon_ledgers_collected(session, month, revisions)
+        assert not monthly_ledger_collection.monthly_coupon_ledgers_collected(session, month, [*revisions, "revised"])
+    assert calls == [first, second, second]
 
 
 def test_legacy_run_once_stops_after_durable_work(monkeypatch):

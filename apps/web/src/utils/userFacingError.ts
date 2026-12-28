@@ -1,3 +1,4 @@
+import { DirectoryError } from "./clueDailyMail";
 import { ApiRequestError } from "../api/client";
 import { isPublicationNotReady, isPublicationPeriodNotReady, PUBLICATION_NOT_READY_TEXT, PUBLICATION_PERIOD_NOT_READY_TEXT } from "./apiErrors";
 
@@ -16,6 +17,8 @@ export function userFacingError(
   fallback = "操作未完成，请稍后重试。",
 ): string {
   if (isPublicationPeriodNotReady(error)) return PUBLICATION_PERIOD_NOT_READY_TEXT;
+  if (error instanceof DirectoryError) return error.message;
+  if (error instanceof ApiRequestError && error.code === "CLUE_DAILY_REFUSED") return error.message;
   if (isPublicationNotReady(error)) return PUBLICATION_NOT_READY_TEXT;
   if (error instanceof ApiRequestError) {
     if (STATUS_MESSAGES[error.status]) {

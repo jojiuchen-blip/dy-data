@@ -9,6 +9,7 @@ export interface SectionCardProps {
   className?: string;
   description?: ReactNode;
   eyebrow?: ReactNode;
+  footer?: ReactNode;
   id?: string;
   title?: ReactNode;
   tone?: SectionCardTone;
@@ -22,6 +23,7 @@ export function SectionCard({
   className,
   description,
   eyebrow,
+  footer,
   id,
   title,
   tone = "default",
@@ -53,6 +55,7 @@ export function SectionCard({
         </div>
       ) : null}
       {children}
+      {footer ? <footer className="ui-section-card__footer">{footer}</footer> : null}
     </section>
   );
 }

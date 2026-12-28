@@ -1,3 +1,4 @@
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { FormEvent, useEffect, useState } from "react";
 import { downloadFinanceOrderDetails, fetchFinanceOrderDetails } from "../api/client";
 import { Button } from "../components/Button";
@@ -133,6 +134,8 @@ function FinanceOrderDetail({ row }: { row: FinanceOrderDetailRow }) {
     ["费用方向", displayFeeDirection(row.feeDirection)],
     ["订单 ID", row.orderId],
     ["券 ID", row.couponId],
+    ["带货昵称", row.sellerNickname],
+    ["抖音号", row.sellerDouyinId],
     ["订单状态", displayFinanceOrderStatus(row.orderStatus)],
     ["券状态", displayFinanceOrderStatus(row.couponStatus)],
     ["商品名称", row.productName],
@@ -216,6 +219,8 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
     { key: "product", title: "商品", minWidth: 190, align: "left", render: (row) => row.productName ?? "—" },
     { key: "sku", title: "SKU ID", minWidth: 150, align: "left", mono: true, nowrap: true, render: (row) => row.skuId ?? "—" },
     { key: "productType", title: "商品类型", minWidth: 140, nowrap: true, render: (row) => row.productType ?? "—" },
+    { key: "seller", title: "带货账号 / 抖音号", minWidth: 210, nowrap: true,
+      render: (row) => <span className="identifier-stack"><strong>{row.sellerNickname || "—"}</strong><small>{row.sellerDouyinId || "—"}</small></span> },
     { key: "channel", title: "销售渠道", minWidth: 120, nowrap: true, render: (row) => displayFinanceSaleChannel(row.saleChannel) },
     { key: "saleStore", title: "销售门店", minWidth: 190, align: "left", render: (row) => storeCell(row.saleStoreName, row.saleStoreId) },
     { key: "verifyStore", title: "核销门店", minWidth: 190, align: "left", render: (row) => storeCell(row.verifyStoreName, row.verifyStoreId) },
@@ -302,6 +307,7 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
         title={feeDirection === "PROMOTION" ? "推广服务费订单明细" : "管理服务费订单明细"}
       />
 
+      <DailyCommissionPanel view="finance" month={query.month} direction={feeDirection.toLowerCase()} q={query.q} />
       <div className="finance-guidance" role="note">
         <strong>导出文件包含全部底层字段。</strong>
         <span>页面表头、筛选、总数和导出使用同一服务端查询口径。</span>
@@ -309,7 +315,7 @@ export function FinanceOrderDetailsPage({ feeDirection, searchParams }: FinanceO
 
       <form className="finance-order-filters" aria-label="订单明细筛选条件" onSubmit={submitFilters}>
         <div className="finance-order-filters__row finance-order-filters__row--primary">
-          <TextField fieldClassName="finance-order-filter--search" label="搜索" onChange={(event) => setField("q", event.target.value)} placeholder="搜索门店、SAP、发票号码、订单 ID 或 SKU ID" type="search" value={draft.q} />
+          <TextField fieldClassName="finance-order-filter--search" label="搜索" onChange={(event) => setField("q", event.target.value)} placeholder="门店、SAP、发票、订单、券、SKU 或带货账号" type="search" value={draft.q} />
           <TextField label="筛选账期" onChange={(event) => setField("month", event.target.value)} type="month" value={draft.month} />
           <SelectField label="销售渠道" onChange={(value) => setField("saleChannel", value)} options={[{ value: "", label: "全部渠道" }, { value: "LIVE", label: "直播" }, { value: "SHORT_VIDEO", label: "短视频" }]} value={draft.saleChannel} />
           <SelectField label="发票审核状态" onChange={(value) => setField("invoiceStatus", value)} options={invoiceStatusOptions} value={draft.invoiceStatus} />

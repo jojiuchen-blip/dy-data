@@ -1,3 +1,35 @@
+# 来客核销及成交报表导出修复（2026-12-27）
+
+[DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) 已将固定列下载、有效报表复用和配额告警部署至腾讯云。按用户选择保留来客全部记录。分佣预估须经两份文件和流水校验后才能更新，正式月结保持原规则。详见[发布与数据回读](../verification/20261227-dydata-157-laike-export.md)。
+
+# 企微日报定时发送修复（2026-12-27）
+
+2026-12-27 [DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) [定时漏发修复](../verification/20261227-dydata-155-delivery.md)已部署至腾讯云。测试群沿用每天北京时间 09:00 的独立定时器，正式群未开启。日报使用离线浏览器。两张定时图都未尝试投递时才可整体换版，已确认和部分受理的版本保持原有限制。12 月 27 日未补发，下一次真实接收待核对。
+
+# 企微日报中心与大区双图（2026-12-25）
+
+[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) 属于[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md)。邮件独立上线后，用户确认发布企微双图。已在[腾讯云生成并核验双图](../verification/20261225-dydata-155-release.md)。保留正式群手动开关和原定时配置，未实际发群。见[核对记录](../verification/20261225-dydata-155-wecom.md)。
+
+# 线索日报 01 区域激活明细（2026-12-25）
+
+[DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) 属于[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 的邮件展示改进。基于已发布的 Web 模板实现默认收起，保留全国摘要，支持在长表内查看和整体收起。[已更新腾讯云 Web](../verification/20261225-dydata-154-release.md)，待内网复验，未投递。
+
+# 线索日报 02 筛选行高（2026-12-25）
+
+[DYDATA-153](https://linear.app/keith-lim/issue/DYDATA-153) 接入[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 的邮件模板。生产 Web 已发布 `3e5c6e45`，01 原文及 02 数据不变。API、Worker 和数据库保持 12 月 24 日版本。待内网办公客户端复验。见[发布核对](../verification/20261225-dydata-153-release.md)和[执行记录](../devlog/20261225_refactor_log_Keith_Chen.md)。
+
+# 线索日报生产发布（2026-12-23）
+
+[DYDATA-149](https://linear.app/keith-lim/issue/DYDATA-149) 的 [T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 已在腾讯云发布，待业务验收。管理员和最高管理员可查看授权范围。线索统一使用精诚养车分区，激活率仍按全部有效门店计算。门店榜和密送只纳入昨日有分配且邮箱核对通过的门店及对应管理人员。企微仅通报组织汇总，当前有 7 家门店缺少组织归属，发送受阻。无真实投递。见[本地验证](../devlog/20261223_clue_daily_report.md)和[上线记录](../verification/20261223-dydata-149-release.md)。
+
+# 当前执行 DYDATA-142 来客月结与每日分佣预估（2026-12-21）
+
+[主计划](delivery-plans/main-delivery-plan-dydata-142.md)、[任务看板](delivery-plans/task-kanban-dydata-142.md)、[子计划](delivery-plans/sub-delivery-plan-dydata-142-T1.1-laike.md)
+
+S4 / T1.1 进行中。按核销月冻结来源，独立复核，逐店对平再发布。门店自行确认。[DYDATA-142](https://linear.app/keith-lim/issue/DYDATA-142)
+
+日常预估按最近一次完整名册，月底按冻结版本。已完成本地月结、同版表格与门店明细联测。依[启用与回读](../api/laike-month-close.md)验证导出、定时任务、真实补跑及授权，部署证据与月末验收分开记录。
+
 # DYDATA-150 商品派单同期对照
 
 - 当前正式计划：[主计划](delivery-plans/main-delivery-plan-dydata-150.md) · [看板](delivery-plans/task-kanban-dydata-150.md) · [子计划](delivery-plans/sub-delivery-plan-dydata-150-T1.1-routing.md)

@@ -55,6 +55,13 @@ const adminModules: AdminModule[] = [
     meta: "商品分账配置",
   },
   {
+    href: "/admin/clue-daily",
+    title: "线索日报",
+    description: "查看各区域账号激活、精诚养车线索分配、跟进和自店核销情况。",
+    meta: "区域分析与门店明细",
+    pageKey: "D11",
+  },
+  {
     href: "/admin/sync",
     title: "数据同步管理",
     description: "配置同步时间跨度、同步间隔，查看任务日志和手动补拉数据。",
@@ -159,7 +166,8 @@ export function AdminHomePage() {
         {adminModules
           .filter(
             (item) =>
-              !item.pageKey || sessionUser?.page_keys.includes(item.pageKey),
+              !item.pageKey || (sessionUser?.page_keys.includes(item.pageKey) &&
+                (item.pageKey !== "D11" || sessionUser.role === "admin")),
           )
           .map((item) => (
             <a className="admin-module-card" href={item.href} key={item.href}>

@@ -401,17 +401,20 @@ function SelectionControlsPreview() {
     <div className="catalog-selection-stack">
       <Tabs
         ariaLabel="线索模块视图"
+        variant="sections"
         onChange={setTab}
         options={[{ label: "线索看板", value: "overview" }, { label: "线索明细", value: "details" }]}
         value={tab}
       />
       <SegmentedControl
         ariaLabel="统计周期"
+        compact
         onChange={setMode}
         options={[{ label: "按月", value: "month" }, { label: "按季度", value: "quarter" }]}
         value={mode}
       />
       <SummaryFilter
+        compact
         ariaLabel="反馈状态"
         onChange={setSummary}
         options={[{ count: 24, label: "全部", value: "all" }, { count: 6, label: "待处理", value: "pending" }]}
@@ -620,8 +623,8 @@ function PageHeaderPreview() {
     <PageHeader
       actions={
         <>
-          <Button size="sm" variant="secondary">下载模板</Button>
-          <Button size="sm" variant="primary">导入数据</Button>
+          <DateField label="业务日期" defaultValue="2026-12-23" />
+          <Button icon="sync">刷新</Button>
         </>
       }
       description="统一承载页面眉标、唯一 H1 标题、说明与页级操作。"
@@ -634,23 +637,26 @@ function PageHeaderPreview() {
 function SectionCardPreview() {
   return (
     <SectionCard
-      actions={<Button size="sm" variant="secondary">导出结果</Button>}
+      actions={<><Button size="sm">核对数据</Button><Button size="sm" variant="primary">导出结果</Button></>}
+      footer={<><span>导出仅包含当前筛选范围。</span><Button size="sm" icon="question">导出说明</Button></>}
       description="用于承载独立业务板块；内部分组使用 tone=recessed，严禁卡套卡。"
       title="管理服务费明细"
     >
-      <SectionCard tone="recessed">
-        <span>内嵌无边框微暖底色分组（recessed），替代硬边框嵌套卡片。</span>
-      </SectionCard>
+      <article>
+        <p>本月已确认金额按服务店汇总。</p>
+        <p>导出前请核对所属月份与服务店范围。</p>
+      </article>
     </SectionCard>
   );
 }
 
 function MetricStripPreview() {
   return (
-    <MetricStrip columns={3}>
-      <MetricCard label="正式账单总额" meta="已生成正式账单" value="¥12,480.00" />
+    <MetricStrip columns={4} compact>
+      <MetricCard label="正式账单总额" description="已生成的正式账单合计。" interactiveTooltip meta="已生成正式账单" value="¥12,480.00" />
       <MetricCard label="已确认金额" meta="确认率 89.7%" value="¥11,200.00" />
       <MetricCard label="待开票金额" meta="2 家待提交" value="¥4,180.00" />
+      <MetricCard label="参报门店" meta="本月纳入统计" value="36 家" />
     </MetricStrip>
   );
 }

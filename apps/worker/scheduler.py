@@ -561,6 +561,19 @@ def _run_clue_follow_up_tick(factory) -> None:
         _log(f"clue_follow_up_failed type={type(exc).__name__}")
 
 
+def _clue_daily_loop(factory, stop: Event) -> None:
+    """Keep group delivery away from HTTP requests, manual sync and deployment prewarm."""
+    import logging
+    from apps.api.dy_api.clue_daily_delivery import tick
+
+    while not stop.is_set() and not _STOP:
+        try:
+            tick(factory, datetime.now(timezone.utc))
+        except Exception as error:
+            logging.getLogger(__name__).warning("clue_daily_tick_failed type=%s", type(error).__name__)
+        stop.wait(5)
+
+
 def _clue_follow_up_loop(factory, stop: Event) -> None:
     """Run product flow deadlines independently of collection and settlement."""
 
@@ -588,6 +601,7 @@ def _month_close_discovery_deferred(factory) -> bool:
 def _month_close_discovery_loop(factory, stop: Event) -> None:
     """Queue eligible month closes at a separate cadence from daily claims."""
     from apps.ops_agent.resources import ResourceAction
+    from apps.worker.monthly_ledger_collection import advance_monthly_coupon_ledgers
     from apps.worker.resource_monitor import current_resource_decision
 
     while not stop.is_set() and not _STOP:
@@ -596,12 +610,15 @@ def _month_close_discovery_loop(factory, stop: Event) -> None:
             if (current_resource_decision().action is ResourceAction.ALLOW
                     and not _month_close_discovery_deferred(factory)
                     and not stop.is_set() and not _STOP):
-                delay = MONTH_CLOSE_DISCOVERY_INTERVAL_SECONDS
-                started_at = time.monotonic()
-                _log("month_close_discovery_started")
-                job_id = ensure_month_close_job(factory, bounded=True)
-                elapsed_seconds = round(time.monotonic() - started_at, 1)
-                _log(f"month_close_discovery_finished job_available={job_id is not None} elapsed_seconds={elapsed_seconds}")
+                if advance_monthly_coupon_ledgers(factory):
+                    _log("month_close_coupon_ledger_day_finished")
+                else:
+                    delay = MONTH_CLOSE_DISCOVERY_INTERVAL_SECONDS
+                    started_at = time.monotonic()
+                    _log("month_close_discovery_started")
+                    job_id = ensure_month_close_job(factory, bounded=True)
+                    elapsed_seconds = round(time.monotonic() - started_at, 1)
+                    _log(f"month_close_discovery_finished job_available={job_id is not None} elapsed_seconds={elapsed_seconds}")
         except Exception as exc:  # noqa: BLE001 - a failed scan stays off the daily scheduler.
             _log(f"month_close_discovery_failed type={type(exc).__name__}")
         stop.wait(delay)
@@ -619,11 +636,17 @@ def _run_priority_daily_mode(factory) -> None:
                           name="clue-phone-recovery")
     month_thread = Thread(target=_month_close_discovery_loop, args=(factory, stop), daemon=True,
                          name="month-close-discovery")
+    laike_thread = None
     if not _truthy(os.getenv("WORKER_RUN_ONCE")):
         thread.start()
         phone_thread.start()
         if factory is not None:
             month_thread.start()
+            if os.getenv("LAIKE_CLOSE_FROM", "").strip():
+                from apps.worker.laike_close.collect import collection_loop
+                laike_thread = Thread(target=collection_loop, args=(factory, stop), daemon=True,
+                                      name="laike-month-export")
+                laike_thread.start()
     try:
         _run_priority_daily_ticks(factory)
     finally:
@@ -636,6 +659,8 @@ def _run_priority_daily_mode(factory) -> None:
             phone_thread.join(timeout=5)
         if month_thread.is_alive():
             month_thread.join(timeout=5)
+        if laike_thread is not None and laike_thread.is_alive():
+            laike_thread.join(timeout=5)
 
 
 def _run_priority_daily_ticks(factory) -> None:
@@ -698,8 +723,12 @@ def main() -> None:
         target=_clue_follow_up_loop, args=(factory, follow_up_stop), daemon=True,
         name="clue-follow-up-transitions",
     )
+    daily_thread = Thread(target=_clue_daily_loop, args=(factory, follow_up_stop), daemon=True,
+                          name="clue-daily-delivery")
     if not run_once_only and factory is not None:
         follow_up_thread.start()
+        if len(os.getenv("DY_CLUE_DAILY_SECRET", "").strip()) >= 32:
+            daily_thread.start()
     try:
         if resolve_scheduler_mode() == "priority_daily":
             _run_priority_daily_mode(factory)
@@ -716,6 +745,8 @@ def main() -> None:
         follow_up_stop.set()
         if follow_up_thread.is_alive():
             follow_up_thread.join(timeout=5)
+        if daily_thread.is_alive():
+            daily_thread.join(timeout=10)
 
 
 def _run_legacy_scheduler(factory, *, run_once_only: bool, run_on_start: bool) -> None:
@@ -806,6 +837,10 @@ def _process_settlement_and_finance_queue(
     if process_due_auto_confirmations(factory):
         return True
     if discover_month_close:
+        from apps.worker.monthly_ledger_collection import advance_monthly_coupon_ledgers
+
+        if allow_automatic_month_close and advance_monthly_coupon_ledgers(factory):
+            return True
         ensure_month_close_job(factory)
     rebuild_options = {} if allow_automatic_month_close else {"allow_automatic_month_close": False}
     rebuild = process_queued_settlement_rebuilds(factory, **rebuild_options)

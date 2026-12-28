@@ -1,0 +1,8 @@
+Solar Icons (Linear Variant)
+Author: 480 Design
+Source: https://github.com/480-Design/Solar-Icon-Set (via Iconify @iconify-json/solar)
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+URL: https://creativecommons.org/licenses/by/4.0/
+
+This skill bundles the offline linear subset (1,692 icons, 24x24, 1.5px stroke)
+for local zero-CDN HTML report and presentation generation.

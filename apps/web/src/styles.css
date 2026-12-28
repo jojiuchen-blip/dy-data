@@ -2716,14 +2716,14 @@ h2 {
   min-height: var(--control-height);
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: var(--space-3);
   border-radius: var(--control-radius);
-  padding: 7px 14px;
+  padding: var(--control-padding-y) var(--control-padding-x);
   outline: none;
 }
 
 .ui-button--sm {
-  min-height: 32px;
+  min-height: var(--control-height-compact);
   padding: 5px 10px;
   font-size: var(--font-size-caption);
 }
@@ -2860,12 +2860,9 @@ h2 {
 }
 
 .ui-button--primary {
-  min-height: 38px;
   border: 1px solid var(--brand-deep-orange);
-  border-radius: var(--radius-md);
-  padding: 7px 14px;
   background: var(--brand-deep-orange);
-  color: var(--surface);
+  color: var(--on-brand-deep-orange);
   cursor: pointer;
   font-weight: 700;
   transition:
@@ -3782,6 +3779,11 @@ a.metric-card:hover,
   padding: 18px 20px;
 }
 
+.ui-dialog__body > p {
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
 .ui-dialog__body--flush {
   padding: 0;
 }
@@ -3813,7 +3815,14 @@ a.metric-card:hover,
 
 .ui-dialog__actions {
   justify-content: flex-end;
+  flex-wrap: wrap;
   border-top: 1px solid var(--line);
+}
+
+@media (max-width: 640px) {
+  .ui-dialog__actions {
+    gap: var(--space-4);
+  }
 }
 
 .clue-detail-body {

@@ -32,13 +32,20 @@ _CLUE_TASK_SOURCES = (
     "settlement_order_details", "dim_store_poi_mappings", "dim_stores",
 )
 MODULE_SOURCE_TABLES: dict[str, tuple[str, ...]] = {
+    "daily-commission": (
+        "dim_stores", "dim_store_poi_mappings", "dim_sku_product_rules", "raw_douyin_orders",
+        "raw_douyin_order_coupons", "raw_douyin_verify_records", "douyin_refund_event", "raw_douyin_refund_records",
+        "sku_fee_rule", "settlement_scope_rule", "dim_non_commission_owner_accounts", "clue_center_orders",
+        "account_qualification_observation", "account_qualification_snapshot", "monthly_store_evidence_snapshot",
+        "settlement_month_close", "settlement_fee_result", "settlement_fee_result_current", "settlement_fee_adjustment",
+    ),
     "douyin-ranking": _CLUE_TASK_SOURCES + (
         "dim_aweme_accounts", "raw_aweme_bindings",
         "ranking_store_org_history", "ranking_area_corrections", "ranking_store_eligibility", "ranking_lead_org_bindings",
     ),
     "sales": ("settlement_order_details", "dim_stores", "dim_sku_product_rules"),
     "clue-overview": _CLUE_TASK_SOURCES + (
-        "dim_store_org_assignments", "ranking_store_org_history",
+        "dim_store_org_assignments", "ranking_store_org_history", "users", "user_store_scopes",
     ),
     "settlement": _FINANCE_SHARED + (
         "data_quality_issues", "raw_douyin_order_coupons", "store_finance_profile", "monthly_store_evidence_snapshot",
@@ -61,9 +68,10 @@ _SNAPSHOT_COMMON_TABLES = (
     "dashboard_publication_runs", "dashboard_publication_heads",
 )
 _SNAPSHOT_EXTRA_TABLES: dict[str, tuple[str, ...]] = {
+    "daily-commission": (),
     "douyin-ranking": ("dashboard_ranking_lead_bindings", "dashboard_ranking_info"),
     "sales": (),
-    "clue-overview": (),
+    "clue-overview": ("clue_daily_editions", "clue_daily_deliveries"),
     "settlement": (
         "settlement_statement_confirmation", "settlement_dispute", "promotion_invoice_allocation",
         "invoice_record", "settlement_carryforward_source", "settlement_carryforward_application",
@@ -127,6 +135,16 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
     time_token = {}
     if module in {None, "clue-overview"}:
         time_token["clue_organization"] = effective_organization_version(session, cutoff)
+        from ..clue_daily import SHANGHAI, source_window, wecom_revision
+        from ..clue_daily_wecom import previous_revision
+        report_day = cutoff.astimezone(SHANGHAI).date()
+        generations = source_window(session, report_day)
+        # With no new finalized daily pair, midnight alone must not rebuild the clue overview.
+        time_token["daily_v1"] = [(day.isoformat(), revision) for day, revision in generations.items()]
+        if report_day in generations:
+            time_token["wecom_v33"] = (wecom_revision(session, report_day), previous_revision(session, report_day))
+            # Tasks enter the next-24h window even in the absence of business writes.
+            time_token["daily_expiry_window"] = int(cutoff.timestamp()) // 900
     if module in {None, "finance", "settlement"}:
         time_token["shanghai_month"] = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
         from . import period_readiness
@@ -136,6 +154,7 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
         # Observe the first successful post-rollout head even if its sources
         # stayed unchanged. Earlier availability has no durable timestamp.
         payload["statement_visibility"] = "v1"
+        payload["commission_period"] = "redemption-and-posted-adjustments-from-2026-12"
     if module == "douyin-ranking":
         # A rebuild dependency, not a wire-format change: old complete heads
         # remain readable until a new immutable ranking is ready.

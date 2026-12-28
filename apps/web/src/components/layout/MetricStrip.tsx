@@ -5,6 +5,7 @@ export interface MetricStripProps {
   children: ReactNode;
   className?: string;
   columns?: 3 | 4 | 5 | 6;
+  compact?: boolean;
 }
 
 export function MetricStrip({
@@ -12,6 +13,7 @@ export function MetricStrip({
   children,
   className,
   columns = 4,
+  compact = false,
 }: MetricStripProps) {
   return (
     <section
@@ -20,6 +22,7 @@ export function MetricStrip({
         "metric-grid",
         "ui-metric-strip",
         `ui-metric-strip--cols-${columns}`,
+        compact ? "ui-metric-strip--compact" : "",
         className,
       ]
         .filter(Boolean)
