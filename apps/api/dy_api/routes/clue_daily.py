@@ -130,7 +130,7 @@ def read_report(request: Request, response: Response, report_date: date | None =
         secret_ready=delivery.configured(), mail_blocked=mail_blocked,
         report=report,
         preview=preview,
-        robots=[delivery.public_robot(r) for r in session.scalars(select(ClueDailyRobot))],
+        robots=[delivery.public_robot(r) for r in session.scalars(select(ClueDailyRobot).where(ClueDailyRobot.target.in_(("live", "test"))))],
         receipts=[dict(revision=r.revision, part=r.part, status=r.status, group_name=r.group_name,
                        attempts=r.attempts, updated_at=utc(r.updated_at), operator=r.operator) for r in history],
     ))
@@ -223,3 +223,28 @@ def send(request: Request, target: Target, body: SendRequest,
     except delivery.Refused as error:
         raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
     return _response(request, {"queued": True})
+
+class CloudChange(BaseModel):
+    version: int = Field(ge=0)
+    group: str = Field(min_length=1, max_length=80)
+    webhook: SecretStr | None = None
+    enabled: bool
+
+
+@router.get("/cloud", dependencies=[Depends(get_current_global_admin)])
+def cloud_status(request: Request, response: Response, session=Depends(_session),
+                 user: AuthContext = Depends(get_current_user)):
+    from apps.api.dy_api.cloud_push.config import describe
+    response.headers["Cache-Control"] = "no-store"
+    return _response(request, dict(account=user.user_id or user.username, targets=describe(session)))
+
+
+@router.put("/cloud/{target}")
+def cloud_configure(target: str, body: CloudChange, request: Request,
+                    operator: str = Depends(get_current_global_admin), session=Depends(_session)):
+    from apps.api.dy_api.cloud_push.config import save
+    try:
+        save(session, target, body, operator)
+    except delivery.Refused as error:
+        raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
+    return _response(request, {"saved": True})

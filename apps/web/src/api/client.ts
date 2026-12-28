@@ -3565,3 +3565,15 @@ export function fetchClueOrganizationOptions(query: { level: string; q: string; 
     { fallbackOnError: false },
   );
 }
+
+export interface PushTarget {
+  target: string; label: string; areas: string[]; group: string; version: number; enabled: boolean;
+  jobs: { name: string; at: string; last: { day?: string; status?: string; parts?: number; total?: number;
+    count?: number; skipped?: number; unresolved?: number } }[];
+}
+export function fetchCloudPush(signal: AbortSignal) {
+  return requestJson<{ account: string; targets: PushTarget[] }>("/admin/clue-daily/cloud", {}, { signal, forceRefresh: true });
+}
+export function saveCloudPush(target: string, body: {version: number; group: string; webhook?: string; enabled: boolean}) {
+  return sendJson<{saved: boolean}>("/admin/clue-daily/cloud/" + encodeURIComponent(target), {method: "PUT", body});
+}
