@@ -76,34 +76,27 @@ jobs:
                   print('check bindings',s.execute(text("select count(*),count(distinct poi_id) from raw_aweme_bindings where binding_status='认证成功'")).all(),flush=True)
               day=datetime.date(2026,12,28)
               with f() as s:
-                  from collections import Counter
-                  orig=sales.summarize
-                  def inspect(orders,events,links,stores,*args):
-                      print("check states",Counter((r[1],bool(r[2])) for r in links.values()),Counter(links.get(v['certificate_id'],[None,None])[1] for v in events))
-                      for r in links:
-                          if links[r][1] not in ('301','401'):links[r]=(links[r][0],'401',0)
-                      return orig(orders,events,links,stores,*args)
-                  sales.summarize=inspect
                   data=business.snapshot(s,day)
                   print('check trends',[(r["n"],r["amount"]) for r in data["analysis"]["trend"]])
                   print('check rates',[(r["n"],r["verified"]) for r in data["analysis"]["rates"]],data['analysis']['unlinked'])
                   print('check summary',{k:v for k,v in data['summary'].items() if k not in ('ranking','channels')},flush=True)
                   print('check text',len(sales.render(data).encode()))
-              with f() as s:
-                  print('check latest',s.execute(text("select report_date,revision, content ? 'metric_store_counts' from clue_daily_editions order by report_date desc,revision desc limit 1")).all())
               print('check poster',len(posters.render_poster_png(posters.trend_html(data["day"],data["analysis"]))),flush=True)
+              from apps.api.dy_api.cloud_push import runner
+              print("check lanes",len(runner.JOBS))
+              print("check daily",len(business.daily(f,day)),flush=True)
+              print("check comparison",len(business.surge(day)),flush=True)
           ''')
-          inside("api",r'''
+          inside('api',r'''
           from apps.api.dy_api import clue_daily_directory as d,clue_daily
           from apps.api.dy_api.db import get_session_factory
           from datetime import date
-          import os
-          print("check api directory",bool(os.getenv('DY_CLUE_DAILY_DIRECTORY_URL')),flush=True)
           with get_session_factory()() as s:
               r=clue_daily.latest(s,date(2026,12,28))
-              if r:
-                  data=d.read_directory(with_names=True)
-                  print("check owners",len(d.organization_owners(r.content["stores"],data[0])),flush=True)
+              print('check edition',r.revision,'metric_store_counts' in r.content)
+              data=d.read_directory(with_names=True)
+              owners=d.organization_owners(r.content["stores"],data[0])
+              print("check owners",len(owners),flush=True)
           ''')
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"

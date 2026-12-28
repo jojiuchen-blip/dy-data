@@ -19,7 +19,16 @@ class Stores:
         self.names = defaultdict(set)
         self.ids = defaultdict(set)
         self.labels = {}
-        self.regional = set()
+        # Previously confirmed headquarters and regional aliases. Never rank them as stores.
+        self.regional = {
+            "比亚迪汽车销售有限公司",
+            "比亚迪汽车直营用品服务中心",
+            "精诚养车——比亚迪服务于全品牌",
+            "比亚迪汽车售后官方旗舰店",
+            "比亚迪临沂|汽车售后服务中心",
+            "比亚迪新港成都售后服务中心",
+            "比亚迪北方华鹏售后中心",
+        }
         stores = dict(session.execute(select(Poi.poi_id, Poi.store_id)).all())
         names = dict(session.execute(select(DimStore.store_id, DimStore.store_name)).all())
         for row in session.execute(
@@ -78,7 +87,7 @@ and (v.raw_payload->'sku'->>'sku_id'=any(:products) or v.sku_id=any(:products))
 """
 
 
-def snapshot(session, day):
+def snapshot(session, day, api=None):
     cutoff = datetime.combine(day, time(), TZ)
     yesterday = cutoff - timedelta(days=1)
     t, b = int(yesterday.timestamp()), int(cutoff.timestamp())
@@ -109,11 +118,37 @@ def snapshot(session, day):
     verified, excluded = set(), set()
     links, events = {}, []
     missing = 0
-    for v in session.execute(text(VERIFY_SQL), params, execution_options={"yield_per": 1000}).mappings():
+    records = session.execute(text(VERIFY_SQL), params).mappings().all()
+    session.rollback()
+    stale = {
+        v["order_id"]
+        for v in records
+        if v["order_id"] and v["status"] == "1" and v["item_status"] not in ("301", "401")
+    }
+    if len(stale) > 60:
+        raise DataError("券状态等待同步")
+    refreshed = {}
+    if stale:
+        from src.dy_data.douyin_client import ORDER_QUERY_URL
+
+        client = (api or Api()).client
+        for oid in stale:
+            details = client._get_json(
+                ORDER_QUERY_URL,
+                {"account_id": client.credentials.account_id, "order_id": oid, "page_size": 10},
+            )["data"]
+            for order in details["orders"]:
+                if str(order["order_id"]) == oid:
+                    for coupon in order.get("certificate") or []:
+                        refunded = int(coupon.get("refund_time") or 0)
+                        refreshed[str(coupon["certificate_id"])] = (
+                            str(coupon["item_status"]),
+                            datetime.fromtimestamp(refunded, TZ) if refunded else None,
+                        )
+    for v in records:
         oid = v["order_id"]
         cid = v["coupon_id"]
-        status = v["item_status"]
-        refund = v["coupon_refund_time"]
+        status, refund = refreshed.get(cid, (v["item_status"], v["coupon_refund_time"]))
         if v["status"] not in ("1", "2"):
             raise DataError("核销状态未知")
         canceled = v["status"] == "2" or v["cancel_time"] is not None
@@ -146,6 +181,7 @@ def snapshot(session, day):
     if (summary["n"], summary["amount"]) != (data["trend"][-1]["n"], data["trend"][-1]["amount"]):
         raise DataError("图文数据不一致")
     return dict(
+        _event_count=len({v["certificate_id"] for v in events if not v["cancel_time"]}),
         day=str(yesterday.date()),
         roster="经营引擎认证",
         summary=summary,
@@ -156,15 +192,26 @@ def snapshot(session, day):
 
 
 def daily(factory, day):
+    api = Api()
     with factory() as session:
-        snap = snapshot(session, day)
+        snap = snapshot(session, day, api)
     # Guard against the morning batch still being incomplete.
     a = datetime.combine(day - timedelta(days=1), time(), TZ)
     start = int(a.timestamp())
-    api = Api()
     check = sales.aggregate(api.orders(start, start + 86400), start, start + 86400)
     if any(check[k] != snap["summary"][k] for k in ("n", "amount")):
         raise DataError("日批订单待同步")
+    # Do not report fewer coupons because the nightly verification sync was partial.
+    ids = {
+        str(v["certificate_id"])
+        for v in api.verifications(start, start + 86400)
+        if start <= int(v["verify_time"]) < start + 86400
+        and str(v["sku"]["sku_id"]) in PRODUCTS
+        and str(v["status"]) == "1"
+        and not int(v.get("cancel_time") or 0)
+    }
+    if len(ids) != snap.pop("_event_count"):
+        raise DataError("核销日批待同步")
     return [sales.render(snap), render_poster_png(trend_html(snap["day"], snap["analysis"]))]
 
 

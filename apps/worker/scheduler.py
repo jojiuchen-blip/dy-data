@@ -729,6 +729,8 @@ def main() -> None:
         follow_up_thread.start()
         if len(os.getenv("DY_CLUE_DAILY_SECRET", "").strip()) >= 32:
             daily_thread.start()
+            from apps.api.dy_api.cloud_push.runner import start_threads
+            start_threads(factory, follow_up_stop)
     try:
         if resolve_scheduler_mode() == "priority_daily":
             _run_priority_daily_mode(factory)

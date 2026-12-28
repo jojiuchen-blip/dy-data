@@ -1,3 +1,4 @@
+import { CloudPush } from "./CloudPush";
 import { useEffect, useState } from "react";
 import { fetchClueDaily, fetchDailyPoster, saveDailyRobot, sendDailyReport } from "../api/client";
 import { Button } from "../components/Button";
@@ -17,11 +18,12 @@ import { ClueDailyMail } from "./ClueDailyMail";
 import { ClueDailyOverview } from "./ClueDailyOverview";
 import { ClueDailyTable } from "./ClueDailyTable";
 
-type Tab = "overview" | "mail" | "book" | "region" | "robot";
+type Tab = "overview" | "mail" | "book" | "region" | "robot" | "cloud" | "sms";
 const sections = [
   { value: "mail", label: "门店邮件" }, { value: "overview", label: "经营概览" },
   { value: "book", label: "收件名册" },
   { value: "region", label: "企微通报" }, { value: "robot", label: "机器人配置" },
+  { value: "cloud", label: "企微日报" }, { value: "sms", label: "短信名单" },
 ] satisfies { value: Tab; label: string }[];
 const groups = [{ value: "test", label: "测试群" }, { value: "live", label: "正式群" }] satisfies
   { value: DailyTarget; label: string }[];
@@ -235,6 +237,7 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
   const report = active?.report;
   const snapshot = tab === "region" && active?.preview?.mode === "image" ? active.preview.snapshot_at : report?.data_as_of;
   const robot = active?.robots.find(r => r.target === target);
+  const cloud = canManage && (tab === "cloud" || tab === "sms");
   const groupTab = tab === "robot" || tab === "region";
   const blocked = tab === "overview" ? active?.report_blocked : groupTab ? active?.blocked : active?.mail_blocked;
   const reload = (notice = "") => { setMessage(notice); setView(null); setRefresh(n => n + 1); };
@@ -243,7 +246,7 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
   useEffect(() => {
     const request = new AbortController();
     setError("");
-    if (date) fetchClueDaily(date, target, request.signal).then(response => {
+    if (!cloud && date) fetchClueDaily(date, target, request.signal).then(response => {
       if (request.signal.aborted) return;
       if (response.data.account !== account) { setView(null); setError("登录账号已切换，请重新打开页面。"); return; }
       setView(response.data);
@@ -251,7 +254,7 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
       if (!request.signal.aborted) { setView(null); setError(userFacingError(cause)); }
     });
     return () => request.abort();
-  }, [date, target, refresh, account]);
+  }, [date, target, refresh, account, cloud]);
 
   useEffect(() => {
     if (tab !== "region" || !active?.receipts.some(r => r.status === "queued" ||
@@ -262,17 +265,18 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
 
   return <div className="page-stack">
     <PageHeader eyebrow="管理后台" title="线索日报"
-      description={tab === "region" && active?.preview?.mode === "image" ? "精诚养车 · 近 30 天线索跟进与订单去向，按订单核销率排名" : report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
-      actions={<><DateField label="发报日" value={date} min="2026-09-03" disabled={busy}
+      description={cloud ? "在云服务器上定时执行，群机器人链接仅可替换。" : tab === "region" && active?.preview?.mode === "image" ? "精诚养车 · 近 30 天线索跟进与订单去向，按订单核销率排名" : report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
+      actions={!cloud && <><DateField label="发报日" value={date} min="2026-09-03" disabled={busy}
         onChange={event => { if (date !== event.target.value) { setDate(event.target.value); setView(null); setMessage(""); } }} />
         <Button icon="sync" disabled={busy} onClick={() => reload()}>刷新</Button></>}
-      meta={report && <>
+      meta={!cloud && report && <>
         <StatusChip tone={blocked ? "warning" : "success"}>{blocked ? "待核对" : "已发布"} V{report.revision}</StatusChip>
         <span>更新于 {formatDateTime(report.published_at)}</span>
         <span>{snapshot ? "数据截至 " + formatDateTime(snapshot) : "数据截止时间待确认"}</span>
       </>} />
     {canManage && <Tabs<Tab> variant="sections" ariaLabel="日报管理" options={sections.map(item => ({ ...item, disabled: busy }))}
       value={tab} onChange={next => { setTab(next); setMessage(""); }} />}
+    {cloud ? <CloudPush key={account + tab} sms={tab === "sms"} account={account} busy={busy} setBusy={setBusy} /> : <>
     {report && tab === "region" && active?.preview && active.preview.mode !== "image" && <MetricStrip columns={4} compact ariaLabel="区域通报概览">
       <MetricCard label="24 小时跟进率" value={rate(report.total, false)}
         meta={`${report.ranking_date.slice(5)} 分配 · ${formatInteger(report.total.numerator)}/${formatInteger(report.total.denominator)}`} />
@@ -296,5 +300,6 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
       account={account} view={active} directory={tab === "book"} /> :
       tab === "robot" ? <RobotSettings view={active} {...groupActions} /> :
       <RegionPreview key={`${account}:${date}:${target}:${active.preview?.digest}`} view={active} {...groupActions} />)}
+    </>}
   </div>;
 }

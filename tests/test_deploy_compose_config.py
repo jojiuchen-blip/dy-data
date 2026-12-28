@@ -27,10 +27,11 @@ def _compose_service(compose: str, name: str) -> str:
     return match.group(0)
 
 
-def test_clue_daily_directory_is_api_only_and_not_hardcoded():
+def test_clue_daily_directory_limited_to_api_and_delivery_worker():
     compose = (ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8")
     setting = "DY_CLUE_DAILY_DIRECTORY_URL:"
-    assert sum(line.strip().startswith(setting) for line in compose.splitlines()) == 1
+    assert sum(line.strip().startswith(setting) for line in compose.splitlines()) == 2
+    assert setting + " ${DY_CLUE_DAILY_DIRECTORY_URL:-}" in _compose_service(compose, "worker")
     assert setting + " ${DY_CLUE_DAILY_DIRECTORY_URL:-}" in _compose_service(compose, "api")
     assert "/html-report/" not in compose
 
