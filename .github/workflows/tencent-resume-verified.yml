@@ -104,8 +104,16 @@ jobs:
 
 
           check(backups and time.time()-backups[0].stat().st_mtime < 24*3600,'requires recent verified backup')
-          check(usage.free>max(10*2**30,0.15*usage.total)+backups[0].stat().st_size*1.5,'headroom')
-          report('available_gib',usage.free//2**30)
+          def capacity():
+              # deploy/tencent/deploy.sh: separate minimum available percentage and byte reserve.
+              # This release has no migration. Validate the most recent ordinary dump, never create another.
+              for path in {base,backups[0].parent}:
+                  capacity=shutil.disk_usage(path)
+                  reserve=10737418240+backups[0].stat().st_size*150//100
+                  percent=capacity.free*100//capacity.total
+                  report('capacity',capacity.free,'bytes',percent,'percent',reserve,'bytes required','latest',backups[0].stat().st_size)
+                  check(capacity.free>=reserve and percent>=15,'capacity for next backup')
+          capacity()
           def listfiles(root):
               return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
           def matchfile(name):
@@ -359,6 +367,7 @@ jobs:
               return manifest
 
           prepared=prepare()
+          capacity()
           warmcheck(candidate)
           def dryrun(service,script):
               res=compose(candidate,'run','--rm','--no-deps','-T',service,'python','-B','-',feed=script.encode(),limit=480)
