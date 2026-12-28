@@ -7,12 +7,12 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  routing-readonly-plan:
+  routing-web-timeout:
     if: github.ref == 'refs/heads/ops/dydata-150-activation'
     runs-on: ubuntu-latest
     timeout-minutes: 145
     steps:
-      - name: DYDATA-150 readonly-plan
+      - name: DYDATA-150 web-timeout
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -72,18 +72,264 @@ jobs:
               if r.returncode:report('error',re.findall(rb'(\w+Error):?',r.stderr)[-2:],re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:])
               check(r.returncode==0 and b'CHECK FINISHED True' in r.stdout,'worker validation')
               return r.stdout
+          rev='99de94777faddfdfdc6644545275770b460ac704'
+          services=['web']
           check(usage.free>max(10*2**30,usage.total*.15),'reserve')
-          folder=base/'releases'/'ops150-20261228-eligibility'
-          planfile=folder/'preview.json'
-          seal=folder/'preview.sha256'
-          raw=invoke('from apps.api.dy_api.db import get_session_factory\nfrom apps.worker import clue_product_reentry as reentry\nfrom apps.api.dy_api.models import ClueProductRoutingConfig as Product,ClueAllocationRuleVersion as Version,JobRun,StoreScoreSnapshotRun as Scores,ClueAssignmentRound as Round,ClueLeadRuleVersionBinding as Binding\nfrom apps.worker.clue_trial_scores import TRIAL_KEY\nfrom apps.api.dy_api.clue_product_routing_policy import DEFAULT_FOLLOW_UP_POLICY as policy\nfrom datetime import datetime,timezone,timedelta\nfrom sqlalchemy import select,text,func\nfrom collections import Counter\nimport json,hashlib,inspect\nfactory=get_session_factory()\ndef check(name,test):print(\'CHECK\',name,bool(test),flush=True)\nnow=datetime.now(timezone.utc)\ndef precheck(s):\n    s.execute(text(\'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\'))\n    s.execute(text("SET LOCAL statement_timeout=\'20s\'"))\n    assert s.scalar(text("show transaction_read_only"))==\'on\'\ndef configs(s):\n    pairs=list(s.execute(select(Product,Version).join(Version,Product.rule_version_id==Version.rule_version_id).where(Product.routing_enabled.is_(True)).order_by(Product.product_id)))\n    return [(p,v) for p,v in pairs if (v.snapshot or {}).get(\'product_scope\')==\'jingcheng\']\ndef idle(s):\n    return not s.scalar(text("select count(*) from job_runs where status=\'running\' and finished_at is null and (lease_expires_at>now() or (lease_expires_at is null and coalesce(state_updated_at,started_at)>now()-interval \'90 minutes\'))"))\n\ndef sources(s):\n    for model in (reentry.RawDouyinOrder,reentry.RawDouyinOrderCoupon,reentry.RawDouyinVerifyRecord,reentry.RawDouyinRefundRecord,reentry.RawDouyinClue):\n        if hasattr(model,"source_observed_at"):\n            last=s.scalar(select(func.max(model.source_observed_at)))\n            if not last or reentry._utc(last)<datetime.now(timezone.utc)-timedelta(hours=24):return False\n    return True\nwith factory() as s:\n    precheck(s)\n    pairs=configs(s)\n    products={p.product_id:v.snapshot.get(\'routing_profile\') for p,v in pairs}\n    check(\'TWO_SINGLE_SEVEN_RELAY\',Counter(products.values())=={\'single\':2,\'relay\':7})\n    assert reentry._stamp(products)==\'41961eec80a4f21cc057095db71f62601b47065f3b91eb0bceffa7659c50bfc8\'\n    assert reentry._stamp(sorted(v.rule_version_id for p,v in pairs))==\'dee0f9e21d647feeb705df1b6365245006f7f8d840f912cf63420f0b5d83c741\'\n    check(\'PUBLICATION_MATCHES\',True)\n    frozen=reentry._configuration(s,products)\n    assert frozen\n    check(\'VERSIONS_SLA_ROSTERS_SCORE_PROTECTION\',True)\n    for model in (reentry.RawDouyinOrder,reentry.RawDouyinOrderCoupon,reentry.RawDouyinVerifyRecord,reentry.RawDouyinRefundRecord,reentry.RawDouyinClue):\n        if not hasattr(model,\'source_observed_at\'):continue\n        last=s.scalar(select(func.max(model.source_observed_at)))\n        age=now-reentry._utc(last) if last else timedelta(days=9999)\n        for h in (24,36,48):\n            check(model.__name__.upper()+\'_RECENT_\'+str(h),age<timedelta(hours=h))\n            if age<timedelta(hours=h):break\n    for key in (\'order\',\'verify\',\'refund\',\'clue\'):\n        q=s.execute(select(JobRun.finished_at, JobRun.status).where((JobRun.data_source.ilike(\'%\'+key+\'%\')|JobRun.job_name.ilike(\'%\'+key+\'%\')),JobRun.finished_at!=None).order_by(JobRun.finished_at.desc()).limit(1)).first()\n        check(\'SYNC_\'+key.upper(),q and q.status in (\'succeeded\',\'success\',\'completed\') and reentry._utc(q.finished_at)>now-timedelta(hours=24))\n    check(\'IDLE\',idle(s))\n    check(\'SCORE_NONEMPTY\',bool(s.scalar(select(Scores).where(Scores.scheduled_key==TRIAL_KEY)).config_json.get("store_counts")))\n\nplan=reentry.preview(factory,products,now)\nassert plan[\'configuration\']==frozen and not plan[\'counts\'].get(\'new_profile_not_ready\')\nassert len({i[\'key\'] for i in plan[\'items\']})==len(plan[\'items\'])==plan[\'counts\'].get(\'eligible\',0)\ncheck(\'HAS_CANDIDATES\',bool(plan[\'items\']))\ncheck(\'PROTECTED_HISTORY\',bool(plan[\'counts\'].get(\'ever_followed\')))\ncheck(\'ANY_CONFLICT\',bool(plan[\'counts\'].get(\'state_conflict\')))\nprint(\'PLAN \'+json.dumps(plan,ensure_ascii=True))\ncheck(\'FINISHED\',True)',limit=1200)
-          data=next(l[5:] for l in raw.splitlines() if l.startswith(b'PLAN '))
-          check(0<len(data)<16*1024*1024,'preview size')
-          folder.mkdir(mode=0o700,exist_ok=False)
-          with planfile.open("xb") as f:f.write(data)
-          with seal.open('x') as f:f.write(digest(data))
-          check(digest(planfile.read_bytes())==seal.read_text(),'digest')
-          report("PREVIEW_SEALED")
+          prev={"web":"c46365de2123","api":"5160de05e780","worker":"d9639da82c15","publication-worker":"fe0b78c77dfe","proxy":"65645c7bb6a0"}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('3188c903f6d2e75b') and query_revision()=='20261226_0156','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          check(layers('web')==layers('api')==layers('worker'),'active overlays')
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+          folder=base/'releases/cloud159-a4f22867e4689bae/web'
+          check((folder.parent/'active.json').is_file() and folder.resolve()==folder, "prior web release not active")
+          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
+          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
+          report("confirmed_inputs",len(listfiles(folder)))
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
+          report("confirmed_artifact",len(prior))
+
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (modules/'node_modules').resolve()==modules/'node_modules'
+              assert (modules/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              additional['DY_CLUE_DAILY_DIRECTORY_URL']=current['DY_CLUE_DAILY_DIRECTORY_URL']
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("web")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+
+
+          release=base/'releases'/('reason150-'+rev[:16])
+          check(release.parent.resolve()==release.parent and release.parent.is_dir(),'release parent')
+          release.mkdir(mode=0o700,exist_ok=True)
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode&0o077)==0,'release directory')
+          check(not (release/'active.json').exists(),'already deployed')
+          candidate=release/'candidate.json'
+          original=release/'original.json'
+          webdir=release/'web'
+          def write(name,fields):
+              temp=release/(name+'.partial')
+              temp.write_text(json.dumps(fields,sort_keys=True))
+              temp.replace(release/name)
+          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          def tag(s,kind):return 'dy-150-'+s+':'+kind+'-'+rev[:12]
+          def images(kind):return {"services":{"web":{"image":tag("web",kind)}}}
+          def guard():
+              check(all(old[k]['Id']==v['Id'] for k,v in collect_live().items()),'changed deployment')
+              check(query_revision()=='20261226_0156','migration conflict')
+          def validate(override,hashes):
+              check(json.loads(override.read_text())==images('new' if override==candidate else 'old'),'image overlay')
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'compose invalid')
+              config=json.loads(r.stdout)
+              for s in services:
+                  spec=config['services'][s]
+                  check(image_id(spec['image'])==hashes[s],"tag changed")
+                  actual=envmap(old[s])
+                  if s=='worker' and override==candidate:actual['DY_CLUE_DAILY_DIRECTORY_URL']=envmap(old['api'])['DY_CLUE_DAILY_DIRECTORY_URL']
+                  check(all(str(v).replace('$$','$')==actual.get(k) for k,v in spec.get('environment',{}).items()),'environment drift')
+                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),'mount drift')
+                  check(not spec.get('privileged'),'privileged service')
+          guard()
+
+          import signal, urllib.request, urllib.error
+          def proxy_request(path,expected):
+              addr='http://127.0.0.1:8080'
+              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
+              try:
+                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
+                      check(response.status==expected,'HTTP status')
+                      return response.read()
+              except urllib.error.HTTPError as err:
+                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
+                  check(err.code==expected,'auth boundary')
+                  return b""
+          def smoke(live_files):
+              current=proxy_request('/',200)
+              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
+              for k in ['api/v1/clues/overview','api/v1/dashboard/douyin-ranking','api/v1/stores/store-placeholder/monthly-settlement?month=2026-11','api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
+                  proxy_request('/'+k,401)
+              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
+              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
+              verified=0
+              for path,h in live_files.items():
+                  if not path.startswith('assets/'):continue
+                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
+                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
+                  verified+=1
+                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
+              report('web_and_auth_verified',verified,'active_deps',len(referenced))
+          def idle():
+              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
+              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
+              check(r.returncode==0,'workload status')
+              return r.stdout.strip()==b'0'
+          def when_idle():
+              for i in range(60):
+                  if idle():return
+                  if i%10==0:report('waiting_for_business_task')
+                  time.sleep(8)
+              raise RuntimeError('active business task')
+          def wait_service(service,want):
+              for _ in range(42):
+                  state=settings(service)
+                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
+                      before=envmap(old[service]);now=envmap(state)
+                      check(all(before.get(k)==now.get(k) for k in before ),'runtime config parity')
+                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
+                      if want!=prepared['original'][service] and service=='api':
+                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
+                      return
+                  time.sleep(2)
+              raise RuntimeError('unhealthy '+service)
+          def reload_web():
+              docker('proxy','nginx','-t')
+              docker('proxy','nginx','-s','reload')
+              time.sleep(2)
+          def switch(override,service):
+              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
+              if r.returncode:
+                  report('switch_error',service,r.returncode)
+                  raise RuntimeError('service start')
+              kind='created' if override==candidate else 'original'
+              wait_service(service,prepared[kind][service])
+              report('started',service,kind,prepared[kind][service][7:19])
+          def build_image(s,path):
+              check(image_id(tag(s,'old'))==old[s]['Image'],'backup image drift')
+              path.joinpath('Dockerfile').write_text('FROM '+tag(s,'old')+'\nCOPY files/ '+('/usr/share/nginx/html/' if s=='web' else '/app/')+'\n')
+              for f in path.rglob('*'):
+                  check(not f.is_symlink(),"linked build file")
+                  f.chmod(0o755 if f.is_dir() else 0o644)
+              r=subprocess.run(['docker','build','--network=none','--pull=false','-t',tag(s,'new'),str(path)],capture_output=True,timeout=150)
+              check(not r.returncode,'incremental build '+s)
+              report("built",s,image_id(tag(s,'new'))[7:19])
+          def prepare():
+              check(not candidate.exists(),"already staged")
+              for s in services:
+                  call('docker','image','tag',old[s]['Image'],tag(s,'old'))
+              write('original.json',images('old'))
+              with tempfile.TemporaryDirectory(dir=release) as temp:
+                  root=Path(temp)
+                  stage=root/'site'
+                  copy_web(stage)
+                  name='src/utils/userFacingLabels.ts'
+                  target=stage/name
+                  before=target.read_text()
+                  check(digest(before.encode())=='c6b7caa2d519843659bde4b5822aa88575700a7d8d758ec132b2e0a393876223','unexpected reason labels')
+                  patch=before.replace('sla_expired: "首次跟进时限已到",','sla_expired: "首次跟进超时",\n  first_sla_expired: "首次跟进超时",\n  product_reentry: "未跟进线索按新规则重新分配",').replace('    "关键事实不一致，待总部治理",\n    "clue reason",','    "原因待核实",\n    "clue reason",')
+                  check(digest(patch.encode())=='8feb77beebe02c6ec28d35e9093e82dc56f9f4e89ee8cb5abd0ee10b7a68afc4','patch differs from tested source')
+                  target.write_text(patch)
+                  check(listfiles(stage)=={**listfiles(folder),name:digest(patch.encode())},'extra web changes')
+                  compiled=build_web(stage,'reason150')
+                  check(compiled.get('index.html') and compiled['index.html']!=entry,'entry unchanged')
+                  labels=[p for p in (stage/'dist/assets').glob('*.js') if 'first_sla_expired' in p.read_text() and '首次跟进超时' in p.read_text() and '原因待核实' in p.read_text() and '未跟进线索按新规则重新分配' in p.read_text() and '关键事实不一致' in p.read_text()]
+                  check(bool(labels),'bundle lacks reason map')
+                  report('CHECK MAPPING_IN_BUILD True')
+                  global label_assets
+                  label_assets=['assets/'+p.name for p in labels]
+                  shutil.copytree(stage,webdir,ignore=shutil.ignore_patterns('node_modules'))
+                  check(artifact(webdir/'dist')==compiled,'web digest')
+                  shutil.copytree(webdir/'dist',root/'web'/'files')
+                  build_image("web",root/"web")
+              write("candidate.json",images('new'))
+              manifest=dict(rev=rev,original={k:old[k]['Image'] for k in services},created={k:image_id(tag(k,'new')) for k in services},previous_web=live,web=compiled)
+              validate(original,manifest["original"])
+              validate(candidate,manifest["created"])
+              write('prepared.json',manifest)
+              return manifest
+
+          prepared=prepare()
+
+          def activate():
+              guard()
+              validate(original,prepared['original'])
+              validate(candidate,prepared['created'])
+              def abort(*args):raise RuntimeError('interrupted')
+              signal.signal(signal.SIGHUP,abort)
+              signal.signal(signal.SIGTERM,abort)
+              try:
+                  switch(candidate,'web')
+                  reload_web()
+                  smoke(prepared['web'])
+                  for p in label_assets:
+                      check(hashlib.sha256(proxy_request('/'+p,200)).hexdigest()==prepared['web'][p],'live mapping')
+                  proxy_request('/api/v1/admin/clue-daily/cloud',401)
+                  check(all(settings(s)['Id']==old[s]['Id'] for s in ['worker','api','publication-worker','proxy']),'other service drift')
+                  check(query_revision()=='20261226_0156','schema')
+                  write('active.json',dict(rev=rev,verified_at=time.time(),schema=query_revision(),images=prepared['created']))
+                  report('CHECK LIVE_REASON_MAP True')
+                  report('WEB_LIVE',rev,prepared['web']['index.html'][:16])
+              except BaseException:
+                  signal.signal(signal.SIGHUP,signal.SIG_IGN)
+                  signal.signal(signal.SIGTERM,signal.SIG_IGN)
+                  if settings('web')['Image']!=prepared['original']['web']:switch(original,'web')
+                  reload_web()
+                  check(hashlib.sha256(proxy_request('/',200)).hexdigest()==entry,'rollback entry')
+                  report('rollback_verified')
+                  raise
+          activate()
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/routing150.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/routing150.py"
