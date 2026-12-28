@@ -84,13 +84,15 @@ jobs:
               v=s.scalar(select(org.c.mapping_version).where(org.c.publication_id==r.id,org.c.effective_from<=start).order_by(org.c.effective_from.desc()).limit(1))
               stores=set(s.scalars(select(org.c.store_id).where(org.c.publication_id==r.id,org.c.mapping_version==v)))
               cols=o.c
-              sel=select(cols.store_id,cols.order_verified,cols.reason,cols.order_id).where(cols.publication_id==r.id,cols.occurred_at>=start,cols.occurred_at<end,cols.is_jingcheng.is_(True))
+              sel=select(cols.store_id,cols.order_verified,cols.reason,cols.order_id,cols.reason).where(cols.publication_id==r.id,cols.occurred_at>=start,cols.occurred_at<end,cols.is_jingcheng.is_(True))
               stats=defaultdict(lambda:[0,0])
               def add(k,x):
                   stats[k][0]+=1
                   stats[k][1]+=int(x)
               ids={}
-              for sid,x,reason,oid in s.execute(sel):
+              reasons={}
+              for sid,x,reason,oid,_ in s.execute(sel):
+                  reasons[oid]=reason
                   add("all",x)
                   key="included" if sid in stores else "no_roster" if sid else "no_store"
                   add(key,x)
@@ -115,6 +117,56 @@ jobs:
               out['business_comparison']=[len(ref),len(ref-ids.keys()),len(ids.keys()-ref)]
               out['by_center']=[len(snap['orders_30d_centers']),sum(z['total'] for z in snap['orders_30d_centers'].values()),sum(z['verified'] for z in snap['orders_30d_centers'].values())]
               out['has_scope']=snap.get('metric_scope')
+              from apps.api.dy_api.cloud_push import business
+              from apps.api.dy_api.clue_followup_metrics import VERIFY_SUCCESS_STATUSES
+              # Count unmatched orders by known account category without exporting any name or id.
+              exclusions=business.Stores(s).regional
+              grouped=Counter()
+              main=Counter()
+              extras=Counter()
+              for row in s.execute(text("""select order_id,owner_account_name as who,create_order_time,pay_time,
+                     raw_payload->'products'->0->>'product_id' as pid,
+                     raw_payload->'order_sale_info'->>'transfer_nickName' as nick,
+                     raw_payload->'order_sale_info'->>'sale_channel' as ch
+                     from raw_douyin_orders where coalesce(sale_time,pay_time)>=:a and coalesce(sale_time,pay_time)<:b"""),dict(a=start,b=end)):
+                  oid=row.order_id
+                  if oid not in ids:continue
+                  if oid not in ref:
+                      extras[(str(row.create_order_time.astimezone(tz).date()) if row.create_order_time else 'none',str(row.pay_time.astimezone(tz).date()) if row.pay_time else 'none',row.pid in PRODUCTS,ids[oid][1])]+=1
+                  if reasons[oid]=='conflicting_name_binding':
+                      main[row.who]+=1
+                      group="official" if row.who in ("比亚迪汽车销售有限公司","比亚迪汽车直营用品服务中心","精诚养车——比亚迪服务于全品牌","比亚迪汽车售后官方旗舰店") else "regional" if row.who in exclusions else 'other'
+                      grouped[(group,row.who==row.nick,row.ch if row.ch in ('搜索','直播','短视频') else 'other')]+=1
+              out["name_categories"]=[[list(k),v] for k,v in grouped.items()]
+              out["name_counts"]=[len(main),[v for k,v in main.most_common(5)]]
+              out["extras"]=[[list(k),v] for k,v in extras.items()]
+              params=dict(start=start,cut=end,yesterday=end-dt.timedelta(days=1),products=sorted(PRODUCTS))
+              refunds=business.successful_refunds(s.execute(text(business.REFUNDS_SQL),params).mappings(),end)
+              records=s.execute(text(business.VERIFY_SQL),params).mappings()
+              canceled=set()
+              used=set()
+              paid_back=set()
+              after=set()
+              stale=set()
+              all_active={k for k,(_,x) in ids.items() if x}
+              for v in records:
+                  oid=v["order_id"]
+                  if oid not in ids:continue
+                  if v["status"]=="2" or v["cancel_time"] is not None:
+                      canceled.add(oid)
+                  elif v["status"]=="1":
+                      if business.after_redemption(refunds,v) is not None:after.add(oid)
+                      if v["item_status"]=="301" and (not v["coupon_refund_time"] or v["coupon_refund_time"]<end):paid_back.add(oid)
+                      if v["item_status"] not in ("401","301"):stale.add(oid)
+                      used.add(oid)
+              coupon_ids=set(s.scalars(text("""select distinct c.order_id from raw_douyin_order_coupons c inner join raw_douyin_orders o on o.order_id=c.order_id where c.coupon_status_normalized='verified' and coalesce(o.sale_time,o.pay_time)>=:start and coalesce(o.sale_time,o.pay_time)<:cut"""),params))&ids.keys()
+              out['compare_old']=[len(coupon_ids),len(coupon_ids-all_active),len(all_active-coupon_ids),len((all_active-coupon_ids)&paid_back),len((all_active-coupon_ids)&stale)]
+              running=all_active.copy()
+              bridge=[]
+              for label,bucket in [('no_ref',ids.keys()-ref),('later',all_active-used),('cancel',canceled),('item_refund',paid_back),('child_refund',after),('stale',stale)]:
+                  bridge.append([label,len(bucket&all_active),len(bucket&running)])
+                  running-=bucket
+              out['bridge']=[bridge,len(running),len((used&ref)-all_active),len(used&ref),len((used&ref)-paid_back-canceled-after)]
           seal(out)
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-api-1 python -B -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/observed"
