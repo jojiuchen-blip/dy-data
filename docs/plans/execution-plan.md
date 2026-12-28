@@ -1,6 +1,6 @@
 # 线索指标与日报口径统一（2026-12-28）
 
-[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](../verification/dydata-156-metrics.md)。发布结果以生产回读为准。
+[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](../verification/dydata-156-metrics.md)。腾讯云已部署，全国与各中心销售汇总、跟进覆盖及线索核销核对通过。待业务验收。
 
 # 来客核销及成交报表导出修复（2026-12-27）
 

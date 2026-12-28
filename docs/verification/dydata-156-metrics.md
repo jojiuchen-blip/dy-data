@@ -16,3 +16,14 @@
 1. 同笔先在甲店停留 16 小时，换乙店后第 9 小时跟进。乙店及时率 1/1，管理层及时率 0/1、累计 1/1。仅有甲店权限看不到乙店跟进。未入池即核销的订单只计销售指标。
 2. 从 `20261223_0080` 增加三个带默认值的列至 `20261226_0156`。发布前核对运行基线、空间与整库备份可读性。保留所有生产覆盖层和既有财务配置。先更新发布进程并预热，确认线索与榜单新契约分别为 v4、v2，再替换 API、业务进程和静态端。
 3. 核对管理层、门店和导出。日报只读验证，禁止以验证名义补发。既往快照保留原值。若切换失败，保留兼容列，恢复原镜像和配置，按原版重新预热并验证。切勿删除已有版本和历史数据。
+
+## 2026-12-28 生产验证
+
+[主改动](https://github.com/jojiuchen-blip/dy-data/commit/310c6c6fc7d500d19857fbb0133eba6b79ee4f56) · [全量 CI](https://github.com/jojiuchen-blip/dy-data/actions/runs/52246735666) · [隔离构建](https://github.com/jojiuchen-blip/dy-data/actions/runs/52246840272) · [首次发布](https://github.com/jojiuchen-blip/dy-data/actions/runs/52258102016) · [只读核对](https://github.com/jojiuchen-blip/dy-data/actions/runs/52264223048) · [销售归属修正](https://github.com/jojiuchen-blip/dy-data/commit/6b6ab495c98ce335fd9566909f2cdab07337d008) · [修正发布与复核](https://github.com/jojiuchen-blip/dy-data/actions/runs/52265772646)
+
+- 首次发布前完整 CI 通过。主测试阶段 6,613 项通过、645 项跳过，另有独立 PostgreSQL、浏览器和镜像检查。构建前复现原网页资源，保留在用财务与结算配置。完成容量检查、整库备份、归档目录验证及迁移，新版本预热通过。
+- 首次只读对账中，各中心销售订单分子和分母一致。企微全国合计原来额外计入了能匹配销售门店、但不在当期组织名单内的订单。已改为与看板共用统计期首日的组织名单。名单外的订单保留在归属待核项，不计入全国合计。未改变线索分配或跟进的组织归属。
+- 模拟样本包含 5 单。期初在册的两单中一单核销。余下三单分别为期中新加入门店、找不到当期门店和销售归属不明，单独待核。修正前全国误计为 2/4，修正后为 1/2。实际经营数据不进入仓库或工单。
+- 修正后运行 `python -m pytest -q tests/test_dydata156_metrics.py tests/test_clue_daily_directory.py tests/test_clue_daily_operations.py tests/test_clue_daily_poster.py tests/test_clue_daily_wecom.py tests/test_clue_daily.py tests/test_clue_daily_browser.py`，174 项通过。独立 PostgreSQL 迁移、榜单、线索与日报测试 20 项通过。模拟发布和只读回查通过。仓库门禁及 `git diff --check` 通过。
+- 生产按截至昨日的近 30 天同一窗口核对。全国、各中心的销售订单总数及已核销数逐项吻合。核对累计覆盖、线索核销、门店邮件汇总及两张企微图。保留“全部订单去向分布”。未手动触发消息投递，未改动定时任务。
+- 生产使用保留原有覆盖配置的增量发布，业务分支尚未并入主分支。后续整包发布前须整合已部署的业务代码并保留生产财务配置。回退使用对应发布的镜像清单与配置，保留兼容列和历史快照，重新预热并复核。

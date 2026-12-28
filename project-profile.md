@@ -1,4 +1,4 @@
-> **2026-12-28 线索与日报**　[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](docs/verification/dydata-156-metrics.md)。发布结果以生产回读为准。
+> **2026-12-28 线索与日报**　[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](docs/verification/dydata-156-metrics.md)。腾讯云已部署，全国与各中心销售汇总、跟进覆盖及线索核销核对通过。待业务验收。
 
 > **2026-12-27 来客导出修复**　[DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) / S4 / 月结 T1.1。腾讯云采集端已按任务完整行下载并优先复用已有报表。来客拒绝新增时暂停申请 6 小时，纳入现有运维巡检。按用户决定保留全部记录，详见[发布与数据回读](docs/verification/20261227-dydata-157-laike-export.md)。
 
