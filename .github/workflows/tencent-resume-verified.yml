@@ -11,9 +11,9 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-159-read-20261228'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 6
     steps:
-      - name: Read current publication totals only
+      - name: Check national metrics baseline only
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,151 +29,57 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' > "$RUNNER_TEMP/check.py"
-          import base64,zlib,os,json,datetime as dt,re
-          from collections import defaultdict,Counter
-          from sqlalchemy import text,select
-          from apps.api.dy_api import clue_daily,clue_daily_poster
-          from apps.api.dy_api.db import get_session_factory
-          from apps.api.dy_api.dashboard_publications.schema import heads,runs
-          from apps.api.dy_api.dashboard_publications.ranking_schema import orders as o, organizations as org
-          from apps.api.dy_api.models import ClueDailyEdition,ClueDailyDelivery,RawDouyinOrder
-          from apps.api.dy_api.cloud_push.source import PRODUCTS
-          from cryptography.hazmat.primitives.asymmetric import padding
-          from cryptography.hazmat.primitives import hashes,serialization
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          def seal(d):
-              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuWdKiZIjWFd8CSxgLYIkyBEhEQ0m7fBo+AGaMShyVSVQiO/62+eZ8D+47ec9h6jtFGij2qdNrChoUlbc7JugY0El9fmqcMCuZEIXgJywYrF4l9hKEY68WxqWloNnONimksUJwoL0x/37JsUTtTkFukqikKxCN9M+7qPlg7BBq+YZ3mofvks5Jz+/PUQL0Lfkc0ej/TTexgtOMcqd5UVfMiilpY/SxMkjCiHEPhJVgcktvlvR88+qHrVwRGi8UNjMZmByi/vq2aAOsLacxaiT6Yw0DV0ngskN9wyVYK2UKSnuQVugQnuFuomExhNfVdKCDobFD3wMtGzmVXJhbR8qJDhZjCitUtC1oWFr5tg8oziETUj7X9MumqzRpYGiVqTGndRb5YtJOaTjmZEPHDvx3N24dJlNlWfgPJLkmZPKtojzMrLfdiXsLLX6brDIx6IKl1o5DR1PZI80ock8vx/fIIcvZ/VjmysN/K1yrBcmd1XuBUEEt2r9J7eNlU5tQ5tdAgMBAAE='))
-              secret=AESGCM.generate_key(256)
-              nonce=os.urandom(12)
-              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
-              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
-              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("ops159",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','web','worker']
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
           
-          tz=clue_daily.SHANGHAI
-          day=dt.date(2026,12,28)
-          out={}
-          def brief(counts):return [counts.get(k) for k in ('total','verified','refunded','open')]
-          def when(d):return d.astimezone(tz).isoformat(timespec='seconds')
-          with get_session_factory()() as s:
-              s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-              s.execute(text("SET LOCAL statement_timeout='45s'"))
-              assert s.scalar(text('show transaction_read_only'))=='on'
-              R=ClueDailyDelivery
-              E=ClueDailyEdition
-              deliveries=s.execute(select(R.report_date,R.revision,R.part,R.status,R.updated_at).where(R.target.in_(('test','live')),R.report_date>=day-dt.timedelta(days=1)).order_by(R.updated_at)).all()
-              out['deliveries']=[[str(t[0]),t[1],t[2],t[3],when(t[4])] for t in deliveries]
-              history=s.execute(select(E.report_date,E.revision,E.published_at,E.content["wecom_v33"]["orders_30d"],E.content["wecom_v33"]["orders_30d_unmapped"],E.content["wecom_v33"]["metric_scope"],E.content["wecom_v33"]["window_start"],E.content["wecom_v33"]["window_end"]).where(E.report_date>=day-dt.timedelta(days=1)).order_by(E.report_date,E.revision)).all()
-              changes=[]
-              last=None
-              for rd,version,t,a,b,scope,w1,w2 in history:
-                  if not isinstance(a,dict):continue
-                  label=[str(rd),scope,brief(a),brief(b or {}),w1,w2]
-                  if label!=last:changes.append([version,when(t),*label])
-                  last=label
-              out['history']=changes[-26:]
-              ed=clue_daily.latest(s,day)
-              snap=ed.content['wecom_v33']
-              out['latest']=[ed.revision,ed.content['snapshot_at'],brief(snap['orders_30d']),brief(snap['orders_30d_unmapped'])]
-              html=clue_daily_poster.render_wecom_html(ed.content,revision=ed.revision,report_date=day,target="test",correction=False,part=1)
-              out['poster']=re.findall('已核 ([0-9,]+) / ([0-9,]+) 单',html)[:1]+[clue_daily_poster._percent(snap['orders_30d']['verified'],snap['orders_30d']['total'])]
-              info={row.module:row for row in s.execute(select(runs).join(heads,heads.c.publication_id==runs.c.id))}
-              c,r=info['clue-overview'],info['douyin-ranking']
-              out['published']=[when(c.cutoff),when(r.cutoff)]
-              start=dt.datetime.combine(dt.date.fromisoformat(snap['window_start']),dt.time.min,tz)
-              end=dt.datetime.combine(dt.date.fromisoformat(snap['window_end'])+dt.timedelta(days=1),dt.time.min,tz)
-              v=s.scalar(select(org.c.mapping_version).where(org.c.publication_id==r.id,org.c.effective_from<=start).order_by(org.c.effective_from.desc()).limit(1))
-              stores=set(s.scalars(select(org.c.store_id).where(org.c.publication_id==r.id,org.c.mapping_version==v)))
-              cols=o.c
-              sel=select(cols.store_id,cols.order_verified,cols.reason,cols.order_id,cols.reason).where(cols.publication_id==r.id,cols.occurred_at>=start,cols.occurred_at<end,cols.is_jingcheng.is_(True))
-              stats=defaultdict(lambda:[0,0])
-              def add(k,x):
-                  stats[k][0]+=1
-                  stats[k][1]+=int(x)
-              ids={}
-              reasons={}
-              for sid,x,reason,oid,_ in s.execute(sel):
-                  reasons[oid]=reason
-                  add("all",x)
-                  key="included" if sid in stores else "no_roster" if sid else "no_store"
-                  add(key,x)
-                  ids[oid]=(key,x)
-                  if reason:add('reason_'+(reason if re.fullmatch('[a-zA-Z_]{1,80}',reason) else 'other'),x)
-              out['ranking']=stats
-              by_role=defaultdict(lambda:[0,0])
-              groups=Counter()
-              ref=set()
-              sql="""select order_id,raw_payload->'order_sale_info'->>'sale_role' as role,raw_payload->'products'->0->>'product_id' as pid,
-              create_order_time,pay_time,coalesce(sale_time,pay_time) at_sale
-              from raw_douyin_orders where (create_order_time>=:a and create_order_time<:b or coalesce(sale_time,pay_time)>=:a and coalesce(sale_time,pay_time)<:b) and pay_time is not null"""
-              for row in s.execute(text(sql),dict(a=start,b=end)):
-                  if row.order_id in ids:
-                      key,x=ids[row.order_id]
-                      role=row.role if row.role in ['商家','职人','达人','平台','其他'] else '其他或未标记'
-                      by_role[key+'-'+role][0]+=1
-                      by_role[key+'-'+role][1]+=x
-                  if row.pid in PRODUCTS and start<=row.create_order_time<end and row.create_order_time.astimezone(tz).date()==row.pay_time.astimezone(tz).date():
-                      ref.add(row.order_id)
-              out['roles']=by_role
-              out['business_comparison']=[len(ref),len(ref-ids.keys()),len(ids.keys()-ref)]
-              out['by_center']=[len(snap['orders_30d_centers']),sum(z['total'] for z in snap['orders_30d_centers'].values()),sum(z['verified'] for z in snap['orders_30d_centers'].values())]
-              out['has_scope']=snap.get('metric_scope')
-              from apps.api.dy_api.cloud_push import business
-              from apps.api.dy_api.clue_followup_metrics import VERIFY_SUCCESS_STATUSES
-              # Count unmatched orders by known account category without exporting any name or id.
-              exclusions=business.Stores(s).regional
-              grouped=Counter()
-              main=Counter()
-              extras=Counter()
-              for row in s.execute(text("""select order_id,owner_account_name as who,create_order_time,pay_time,
-                     raw_payload->'products'->0->>'product_id' as pid,
-                     raw_payload->'order_sale_info'->>'transfer_nickName' as nick,
-                     raw_payload->'order_sale_info'->>'sale_channel' as ch
-                     from raw_douyin_orders where coalesce(sale_time,pay_time)>=:a and coalesce(sale_time,pay_time)<:b"""),dict(a=start,b=end)):
-                  oid=row.order_id
-                  if oid not in ids:continue
-                  if oid not in ref:
-                      extras[(str(row.create_order_time.astimezone(tz).date()) if row.create_order_time else 'none',str(row.pay_time.astimezone(tz).date()) if row.pay_time else 'none',row.pid in PRODUCTS,ids[oid][1])]+=1
-                  if reasons[oid]=='conflicting_name_binding':
-                      main[row.who]+=1
-                      group="official" if row.who in ("比亚迪汽车销售有限公司","比亚迪汽车直营用品服务中心","精诚养车——比亚迪服务于全品牌","比亚迪汽车售后官方旗舰店") else "regional" if row.who in exclusions else 'other'
-                      grouped[(group,row.who==row.nick,row.ch if row.ch in ('搜索','直播','短视频') else 'other')]+=1
-              out["name_categories"]=[[list(k),v] for k,v in grouped.items()]
-              out["name_counts"]=[len(main),[v for k,v in main.most_common(5)]]
-              out["extras"]=[[list(k),v] for k,v in extras.items()]
-              params=dict(start=start,cut=end,yesterday=end-dt.timedelta(days=1),products=sorted(PRODUCTS))
-              refunds=business.successful_refunds(s.execute(text(business.REFUNDS_SQL),params).mappings(),end)
-              records=s.execute(text(business.VERIFY_SQL),params).mappings()
-              canceled=set()
-              used=set()
-              paid_back=set()
-              after=set()
-              stale=set()
-              all_active={k for k,(_,x) in ids.items() if x}
-              for v in records:
-                  oid=v["order_id"]
-                  if oid not in ids:continue
-                  if v["status"]=="2" or v["cancel_time"] is not None:
-                      canceled.add(oid)
-                  elif v["status"]=="1":
-                      if business.after_redemption(refunds,v) is not None:after.add(oid)
-                      if v["item_status"]=="301" and (not v["coupon_refund_time"] or v["coupon_refund_time"]<end):paid_back.add(oid)
-                      if v["item_status"] not in ("401","301"):stale.add(oid)
-                      used.add(oid)
-              coupon_ids=set(s.scalars(text("""select distinct c.order_id from raw_douyin_order_coupons c inner join raw_douyin_orders o on o.order_id=c.order_id where c.coupon_status_normalized='verified' and coalesce(o.sale_time,o.pay_time)>=:start and coalesce(o.sale_time,o.pay_time)<:cut"""),params))&ids.keys()
-              out['compare_old']=[len(coupon_ids),len(coupon_ids-all_active),len(all_active-coupon_ids),len((all_active-coupon_ids)&paid_back),len((all_active-coupon_ids)&stale)]
-              running=all_active.copy()
-              bridge=[]
-              for label,bucket in [('no_ref',ids.keys()-ref),('later',all_active-used),('cancel',canceled),('item_refund',paid_back),('child_refund',after),('stale',stale)]:
-                  bridge.append([label,len(bucket&all_active),len(bucket&running)])
-                  running-=bucket
-              out['bridge']=[bridge,len(running),len((used&ref)-all_active),len(used&ref),len((used&ref)-paid_back-canceled-after)]
-          seal(out)
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+          
+          def contents(service,name):
+              if service=='web':
+                  p=folder/name.removeprefix("apps/web/")
+                  check(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(folder),'invalid frontend input')
+                  return p.read_bytes().replace(b'\r\n',b'\n')
+              value=subprocess.run(['docker','exec','dy-dashboard-'+service+'-1','cat','/app/'+name],capture_output=True,timeout=12)
+              if value.returncode:
+                  check(b'No such file' in value.stderr,'missing source')
+                  return b''
+              return value.stdout.replace(b'\r\n',b'\n')
+          hashes={"apps/api/dy_api/clue_daily_wecom.py":"c8f226b5cb64b927ef4d300bd48eec0db3edb4905e65abe57c13afed355d932a","apps/api/dy_api/dashboard_publications/ranking_read.py":"6100ca6e5d76e68012b3ec5931e030022ab06178e9f24957da1b3efc347e1c00","apps/api/dy_api/dashboard_publications/sources.py":"0d8a65338b95d1171d9fb2da5eea26cb1bade938bb847668ff2d2ae3c0060edd","apps/api/dy_api/ranking_snapshots.py":"4e5f516ecbcfd679ffc8c247d4d85fb3a5ccb1a21608688f2e3c081058ec22bb"}
+          for service in ['web','proxy','api','worker','publication-worker']:
+              item=settings(service)
+              report(service,item['Image'][7:19],item['State']['Running'],len(item['Config']['Labels']['com.docker.compose.project.config_files'].split(',')))
+              if service not in ['web','proxy']:
+                  for name,h in hashes.items():
+                      sha=digest(contents(service,name).strip())
+                      report(name.rsplit('/',1)[-1],sha==h,sha[:16])
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          report('web',entry[:16], 'schema',query_revision())
+          report('free',usage.free, usage.free*100//usage.total)
+          report('cloudBase',(base/'releases/cloud159-a4f22867e4689bae/active.json').is_file())
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-api-1 python -B -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/observed"
-          python3 - <<'END'
-          import re,os,pathlib
-          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'observed'
-          lines=[s for s in p.read_text().splitlines() if re.fullmatch(r'SEALED[a-zA-Z0-9+/=]{520,30000}',s)]
-          assert len(lines)==1
-          print(lines[0])
-          END
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
