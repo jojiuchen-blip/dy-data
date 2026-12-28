@@ -22,6 +22,7 @@ SHANGHAI_TIMEZONE = ZoneInfo("Asia/Shanghai")
 
 ENDPOINT_ORDERS = "orders"
 ENDPOINT_VERIFY_RECORDS = "verify_records"
+ENDPOINT_COUPON_LEDGER = "coupon_ledger"
 ENDPOINT_CERTIFICATES = "certificates"
 ENDPOINT_REFUNDS = "refunds"
 ENDPOINT_SHOP_POIS = "shop_pois"
@@ -141,6 +142,7 @@ PRODUCTION_ENDPOINT_LIMITS: Mapping[str, EndpointLimit] = MappingProxyType(
     {
         ENDPOINT_ORDERS: EndpointLimit(requests_per_window=20, window_seconds=1),
         ENDPOINT_VERIFY_RECORDS: EndpointLimit(requests_per_window=100, window_seconds=1),
+        ENDPOINT_COUPON_LEDGER: EndpointLimit(requests_per_window=300, window_seconds=1),
         ENDPOINT_CERTIFICATES: EndpointLimit(requests_per_window=35, window_seconds=1),
         ENDPOINT_REFUNDS: EndpointLimit(
             requests_per_window=100,
@@ -173,6 +175,7 @@ _KNOWN_ENDPOINT_PATHS: Mapping[str, str] = MappingProxyType(
         "/oauth/client_token": "oauth_client_token",
         "/goodlife/v1/trade/order/query": ENDPOINT_ORDERS,
         "/goodlife/v1/fulfilment/certificate/verify_record/query": ENDPOINT_VERIFY_RECORDS,
+        "/goodlife/v1/settle/ledger/query_record_by_cert": ENDPOINT_COUPON_LEDGER,
         "/goodlife/v1/fulfilment/certificate/query": ENDPOINT_CERTIFICATES,
         "/goodlife/v1/akte/after_sale/order/query": ENDPOINT_REFUNDS,
         "/goodlife/v1/shop/poi/query": ENDPOINT_SHOP_POIS,

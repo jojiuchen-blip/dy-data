@@ -15,6 +15,8 @@ from .douyin_rate_limits import DouyinApiError, endpoint_key_for_url
 TOKEN_URL = "https://open.douyin.com/oauth/client_token/"
 ORDER_QUERY_URL = "https://open.douyin.com/goodlife/v1/trade/order/query/"
 VERIFY_RECORD_QUERY_URL = "https://open.douyin.com/goodlife/v1/fulfilment/certificate/verify_record/query/"
+COUPON_LEDGER_QUERY_URL = "https://open.douyin.com/goodlife/v1/settle/ledger/query_record_by_cert/"
+COUPON_LEDGER_BATCH_SIZE = 20
 CERTIFICATE_QUERY_URL = "https://open.douyin.com/goodlife/v1/fulfilment/certificate/query/"
 REFUND_QUERY_URL = "https://open.douyin.com/goodlife/v1/akte/after_sale/order/query/"
 SHOP_POI_QUERY_URL = "https://open.douyin.com/goodlife/v1/shop/poi/query/"
@@ -331,6 +333,13 @@ class DouyinOpenApiClient:
         }
         return self._get_json(CERTIFICATE_QUERY_URL, params)
 
+    def query_coupon_ledgers(self, certificate_ids: list[str]) -> dict[str, Any]:
+        if not 1 <= len(certificate_ids) <= COUPON_LEDGER_BATCH_SIZE or any(
+            not isinstance(value, str) or not value or "," in value for value in certificate_ids
+        ):
+            raise ValueError("Invalid coupon ledger query batch")
+        return self._get_json(COUPON_LEDGER_QUERY_URL, {"certificate_ids": ",".join(certificate_ids)})
+
     def query_shop_pois(self, *, relation_type: int = 0, page: int = 1, size: int = 50) -> dict[str, Any]:
         """Query one page of claimed POIs using the upstream page/size contract."""
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:
@@ -490,6 +499,10 @@ def _api_error_code(payload: dict[str, Any]) -> Any:
         data = payload.get("data")
         if isinstance(data, dict):
             code = data.get("error_code")
+    if code in (None, 0, "0"):
+        extra = payload.get("extra")
+        if isinstance(extra, dict):
+            code = extra.get("error_code")
     return code
 
 

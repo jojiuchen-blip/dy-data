@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -15,7 +15,13 @@ from apps.api.dy_api.models import (
 )
 from apps.worker.collectors.refunds import RefundCollectionError, collect_refunds
 from apps.worker.collectors.types import CollectionWindow
-from apps.worker.repositories import payload_fingerprint, upsert_order_coupon, upsert_raw_order, upsert_refund_event
+from apps.worker.repositories import (
+    payload_fingerprint,
+    upsert_order_coupon,
+    upsert_raw_order,
+    upsert_refund_event,
+    upsert_verify_record,
+)
 
 
 def window() -> CollectionWindow:
@@ -831,6 +837,89 @@ def test_platform_initiator_never_becomes_partial_or_full_scope(
     assert db_session.scalar(select(DataQualityIssue).where(DataQualityIssue.issue_type == "refund_scope_unverified")) is not None
     raw = db_session.scalar(select(RawDouyinRefundRecord))
     assert raw.raw_payload == payload
+
+
+def _seed_native_refund_coupon(db_session: Session):
+    order = upsert_raw_order(db_session, "voucher-order", order_status_normalized="verified")
+    upsert_order_coupon(
+        db_session, "voucher", raw_order_id=order.id, order_id=order.order_id,
+        coupon_status_normalized="verified",
+    )
+    # Match the UTC persistence convention even on timezone-naive SQLite.
+    verified_at = datetime.fromisoformat("2026-08-01T10:00:00+08:00").astimezone(timezone.utc)
+    verify = upsert_verify_record(
+        db_session, "redemption", coupon_id="voucher", verify_status="verified", verify_time=verified_at,
+    )
+    ledger_line = {
+        "certificate_id": "voucher", "order_id": order.order_id, "verify_id": verify.verify_id,
+        "verify_time": int(verified_at.timestamp()), "ledger_id": "payout",
+        "amount": {"ledger_total": 16800, "pay": 11800},
+    }
+    return verify, ledger_line
+
+
+def _native_refund_payload(user: int, platform: int, actual: int) -> dict:
+    return {
+        "after_sale_id": "after-sale", "order_id": "voucher-order", "status": 50, "refund_type": 1,
+        "complete_time": datetime.fromisoformat("2026-08-01T16:00:00+08:00").isoformat(),
+        "refund_info_list": [{
+            "refund_id": "native-child", "refund_status": 500, "certificate_id": "voucher",
+            "user_refund_amount": user, "platform_market_refund_amount": platform, "real_refund_amount": actual,
+            "complete_time": datetime.fromisoformat("2026-08-01T15:00:00+08:00").isoformat(),
+        }],
+    }
+
+
+@pytest.mark.parametrize(
+    "user,platform,actual,expected",
+    [(11800, 5000, 11800, (2, 16800)), (2000, 1000, 3000, (1, 3000)),
+     (2000, 1000, 2000, None), (1000, 6000, 7000, None)],
+)
+def test_native_refund_scope_requires_exact_redemption_amounts(
+    db_session: Session, monkeypatch, user, platform, actual, expected,
+) -> None:
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    verify, line = _seed_native_refund_coupon(db_session)
+    verify.settlement_ledger = {
+        **line, "verify_time": verify.verify_time.isoformat(), "ledger_total": 16800,
+        "ledger_ids": ["payout"], "aggregation": "single_record", "records": {"payout": {"amount": line["amount"]}},
+    }
+    client = FakeRefundClient([_native_refund_payload(user, platform, actual)])
+    for source_run_id in ("first", "retry"):
+        collect_refunds(db_session, client, window(), source_run_id=source_run_id)
+    events = list(db_session.scalars(select(DouyinRefundEvent)))
+    if expected is None:
+        assert events == []
+    else:
+        assert len(events) == 1
+        event = events[0]
+        assert event.coupon_id == "voucher"
+        assert (event.refund_type, event.refund_amount_cent) == expected
+        assert event.occurred_at.replace(tzinfo=None).hour == 7
+
+
+def test_ledger_collection_recovers_refund_recorded_before_the_ledger(db_session: Session, monkeypatch) -> None:
+    from apps.worker.collectors.coupon_ledgers import collect_coupon_ledgers
+
+    monkeypatch.setenv("SETTLEMENT_LEDGER_BASIS_REQUIRED", "true")
+    _, line = _seed_native_refund_coupon(db_session)
+    raw = _native_refund_payload(11800, 5000, 16800)
+    collect_refunds(db_session, FakeRefundClient([raw]), window(), source_run_id="raw-refund")
+    assert db_session.query(DouyinRefundEvent).count() == 0
+
+    class FakeLedgerClient:
+        def query_coupon_ledgers(self, certificate_ids: list[str]) -> dict:
+            assert certificate_ids == ["voucher"]
+            return {"data": {"records": [line]}}
+
+    bounds = window()
+    for _ in range(2):
+        collect_coupon_ledgers(
+            db_session, FakeLedgerClient(), start=bounds.start, end=bounds.end, apply=True,
+        )
+    events = list(db_session.scalars(select(DouyinRefundEvent)))
+    assert len(events) == 1
+    assert (events[0].refund_type, events[0].refund_amount_cent) == (2, 16800)
 
 
 def test_identical_accepted_evidence_can_repair_missing_explicit_cent_amount(db_session: Session) -> None:

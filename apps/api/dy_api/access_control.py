@@ -323,6 +323,9 @@ def account_permission_snapshot(session: Any, user: User) -> dict[str, Any]:
 
 
 def required_page_keys_for_api_path(path: str, method: str = "GET") -> tuple[str, ...] | None:
+    if path.startswith("/api/v1/daily-commission/"):
+        from apps.api.dy_api.dashboard_publications.daily import VIEWS
+        return VIEWS.get(path.removeprefix("/api/v1/daily-commission/"), ("__UNREGISTERED__",))
     if path.startswith("/api/v1/dashboard/publications/"):
         module = path.removeprefix("/api/v1/dashboard/publications/").split("/", 1)[0]
         return {

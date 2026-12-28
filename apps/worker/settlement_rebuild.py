@@ -458,6 +458,9 @@ def _lineage_refresh_plan(
         }
         if monthly_scope is not None:
             fingerprint_payload["blocked_stores"] = sorted(monthly_scope.blocked_store_ids)
+            if monthly_scope.laike_review is not None:
+                fingerprint_payload["laike_source"] = monthly_scope.laike_review.checksum
+                fingerprint_payload["laike_eligible"] = sorted(monthly_scope.laike_review.eligible)
         input_fingerprint = hashlib.sha256(
             json.dumps(
                 fingerprint_payload,
@@ -738,6 +741,11 @@ def refresh_active_settlement_lineage(
             raise RuntimeError("pending billing generation blocked; publication was not committed")
         if monthly_scope is not None:
             from apps.worker.monthly_close_scope import record_month_close
+            if monthly_scope.laike_review is not None:
+                from apps.worker.laike_close.review import verify_statements
+                metadata["laike_export"] = verify_statements(
+                    session, monthly_scope.laike_review, metadata["calculation_input_sha256"],
+                )
             record_month_close(session, monthly_scope, job_id=job_id, input_sha256=metadata["calculation_input_sha256"])
             if monthly_scope.verified_amounts_approval_id:
                 metadata["monthly_close_outcome"] = {
@@ -1634,6 +1642,8 @@ def _run_certified_month_close(
                 primary_coupons = select_coupon_ids_by_verify_business_month(session, business_month, monthly=True)
                 refund_coupons = select_coupon_ids_for_monthly_refunds(session, business_month)
                 cancellation_coupons = select_coupon_ids_for_monthly_cancellations(session, business_month)
+                from apps.worker.laike_close.review import begin_review
+                review = begin_review(session, business_month)
                 stats = rebuild_dual_fee_results(
                     session, calculation_run_id=source_run_id,
                     coupon_ids=(*primary_coupons, *refund_coupons, *cancellation_coupons),
@@ -1645,7 +1655,11 @@ def _run_certified_month_close(
                 )
                 if approval_id := metadata.get(VERIFIED_AMOUNTS_APPROVAL_KEY):
                     scope = replace(scope, verified_amounts_approval_id=approval_id)
+                if review is not None:
+                    scope = review.filter_scope(session, scope, job_id, primary_coupons)
                 scope, carryforward_stores = _certify_monthly_balance_inputs(session, scope)
+                if review is not None:
+                    review.withhold_blocked(scope.blocked_store_ids)
                 _verify_month_calculation_input(session, business_month, job)
                 if not scope.can_publish:
                     record_month_close(session, scope, job_id=job_id, input_sha256=metadata["calculation_input_sha256"])

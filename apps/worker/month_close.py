@@ -99,6 +99,8 @@ ACTIVE_REBUILD = "active_rebuild"
 READY = "ready"
 QUALIFICATION_NOT_READY = "account_qualification_not_ready"
 STORE_EVIDENCE_NOT_READY = "store_evidence_not_ready"
+COUPON_LEDGER_NOT_READY = "coupon_ledger_not_ready"
+LAIKE_NOT_READY = "laike_export_not_ready"
 CALCULATION_READY = "calculation_ready"
 CALCULATION_INPUT_PROTOCOL = "month-close-calculation-v1"
 MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
@@ -106,7 +108,10 @@ MONTHLY_CLOSE_POLICY = "monthly-billing-sale-name-v3"
 # Operator-visible readiness alert type.  One row per (business_month, state),
 # removed again as soon as the month becomes dispatchable.
 READINESS_ISSUE_TYPE = "month_close_source_not_ready"
-_NOT_READY_STATES = (WATERMARK_INCOMPLETE, NO_CURRENT_RESULTS, LOCKED, QUALIFICATION_NOT_READY, STORE_EVIDENCE_NOT_READY)
+_NOT_READY_STATES = (
+    WATERMARK_INCOMPLETE, NO_CURRENT_RESULTS, LOCKED, QUALIFICATION_NOT_READY,
+    STORE_EVIDENCE_NOT_READY, COUPON_LEDGER_NOT_READY, LAIKE_NOT_READY,
+)
 
 _logger = logging.getLogger("apps.worker.month_close")
 
@@ -332,6 +337,7 @@ def _calculation_inputs_digest(
 ) -> str:
     """Stream only the month's source graph; fee outputs never advance this key."""
     from apps.worker.monthly_personal_exclusions import load_reviewed_coupon_exclusions
+    from apps.worker.receipt_amounts import settlement_ledger_basis_required
     from apps.worker.standalone_month_close import standalone_close_month
 
     version = frozen_version(session, business_month)
@@ -472,7 +478,8 @@ def _calculation_inputs_digest(
         # the source records and the frozen billing contract are identical.
         digest.update(b"\0unbooked_cancellation_rule_v2")
         digest.update(json.dumps(
-            {"commission_sale_channels": sorted(COMMISSION_SALE_CHANNELS)}, separators=(",", ":"),
+            {"commission_sale_channels": sorted(COMMISSION_SALE_CHANNELS),
+             "excluded_sale_role": "职人"}, separators=(",", ":"),
         ).encode())
     if store_evidence is not None:
         digest.update(json.dumps(store_evidence.as_context(), sort_keys=True).encode())
@@ -507,17 +514,21 @@ def _calculation_inputs_digest(
             rows.close()
 
     feed(RawDouyinOrder, order_scope_condition,
-         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_raw"),
+         ("order_id", "order_status", "order_status_normalized", "sku_id", "pay_time", "sale_time", "owner_account_id", "owner_douyin_uid", "owner_account_name", "sale_channel", "sale_channel_raw", "sale_role"),
          (("receipt_amount",), ("sub_order_amount_infos",), ("count",), ("owner_account_id",), ("owner_douyin_uid",),
           ("sale_info", "transfer_uid"), ("sale_info", "account_id"), ("sale_info", "transfer_douyin_uid"),
           ("order_sale_info", "transfer_uid"), ("order_sale_info", "transfer_douyin_uid"),
           *(tuple(path.split(".")) for path in (*SALE_NAME_PATHS, *ORDER_SALE_ROLE_PATHS, *ORDER_SALE_CHANNEL_PATHS))))
     feed(RawDouyinOrderCoupon, in_ids(RawDouyinOrderCoupon.order_id, orders),
          ("coupon_id", "order_id", "raw_order_id", "order_item_id", "coupon_status", "coupon_status_normalized", "coupon_refunded_cent", "coupon_refunded_amount_cent", "coupon_refund_time", "latest_refund_at"), (("receipt_amount",),))
+    verify_digest_fields = (func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",)
+    if settlement_ledger_basis_required():
+        digest.update(b"\0coupon_verified_ledger_total_v2")
+        verify_digest_fields += (RawDouyinVerifyRecord.settlement_ledger,)
     feed(RawDouyinVerifyRecord, verify_scope_condition,
          ("verify_id", "coupon_id", "verify_status", "verify_time", "poi_id", "sku_id", "cancel_time"),
          tuple((key,) for key in ("verify_id", "id", "coupon_id", "certificate_id", "code", "verify_time", "cancel_time")),
-         extra=(func.coalesce(RawDouyinVerifyRecord.source_run_id, "") != "",))
+         extra=verify_digest_fields)
     feed(clue, clue_scope, ("clue_row_key", "order_id", "author_nickname", "create_time_detail"),
          (("order_id",), ("author_nickname",), ("author_douyin_id",)))
     pairing_fields = tuple(tuple(path.split(".")) for path in ("owner_account_id", "sale_info.account_id",
@@ -526,6 +537,7 @@ def _calculation_inputs_digest(
         feed(RawDouyinOrder, pairing_scope, ("order_id", "owner_account_id", "owner_douyin_uid"), pairing_fields)
     feed(DouyinRefundEvent, in_ids(DouyinRefundEvent.order_id, orders),
          ("refund_event_id", "order_id", "coupon_id", "refund_type", "refund_status", "refund_amount_cent", "occurred_at"),
+         (("ledger_refund_evidence", "verify_id"), ("ledger_refund_evidence", "verify_time")),
          extra=(func.coalesce(DouyinRefundEvent.successful_observed_at, DouyinRefundEvent.created_at),))
     sku_scope = in_ids(DimSkuProductRule.sku_id, skus)
     feed(DimSkuProductRule, sku_scope,
@@ -624,6 +636,14 @@ def _calculation_inputs_digest(
         feed(InvoiceRecord, InvoiceRecord.invoice_id.in_(
              select(ManagementCarryforwardApplication.invoice_id).where(carried)),
              ("invoice_id", "invoice_status", "invoice_amount_cent", "is_current", "is_tombstone"))
+    if monthly:
+        from apps.worker.laike_close.batch import enabled, proof
+
+        if enabled(business_month):
+            receipt = proof(business_month)
+            if receipt is None:
+                raise ValueError("missing Laike source during close")
+            digest.update(b"laike-monthly-v1:" + receipt[1].encode())
     return digest.hexdigest()
 
 
@@ -701,8 +721,11 @@ def ensure_month_close_job(
     if factory is None or not MONTH_CLOSE_ENABLED:
         return None
     from src.dy_data.settlement_schedule import monthly_settlement_enabled
+    from apps.worker.laike_close.batch import enabled as laike_enabled
 
     certified = monthly_settlement_enabled()
+    if not certified and laike_enabled(previous_business_month(now)):
+        raise ValueError("Laike close cannot fall back to legacy settlement")
     if bounded:
         return _discover_month_close(factory, now=now, certified=certified)
     if certified:
@@ -911,13 +934,23 @@ def _certified_month_inputs(
     from apps.worker.monthly_store_evidence import (
         MissingStoreEvidenceError, StoreEvidenceError, freeze_store_evidence, frozen_store_evidence,
     )
+    from apps.worker.monthly_ledger_collection import monthly_coupon_ledgers_collected
+    from apps.worker.receipt_amounts import settlement_ledger_basis_required
 
     prior = session.get(SettlementMonthClose, month)
     if prior is not None and prior.is_complete:
         return prior
+    from apps.worker.laike_close.batch import enabled, proof
+
+    if enabled(month) and (not settlement_ledger_basis_required() or not proof(month)):
+        _sync_readiness_issue(session, month, LAIKE_NOT_READY)
+        return None
     revisions = published_days_revisions(session, month)
     if revisions is None:
         _sync_readiness_issue(session, month, WATERMARK_INCOMPLETE)
+        return None
+    if settlement_ledger_basis_required() and not monthly_coupon_ledgers_collected(session, month, revisions):
+        _sync_readiness_issue(session, month, COUPON_LEDGER_NOT_READY)
         return None
     qualification = _qualification_for_discovery(session, month, now=now, phase=phase)
     if qualification is None:

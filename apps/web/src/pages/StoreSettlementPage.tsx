@@ -1,3 +1,5 @@
+import { currentEstimateMonth } from "../utils/statementMonth";
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { replaceBusinessFiltersInUrl } from "../utils/businessFilters";
 import { usePublishedView } from "../hooks/usePublishedView";
 import { useEffect, useRef, useState } from "react";
@@ -324,11 +326,6 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
   return (
     <div className="page-stack finance-page">
       <PageHeader className="finance-heading" title="单店分账" />
-      <ResourceNotice analysis
-        loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
-        fallbackReason={periodBlocked ? unavailableNotice : monthlyClose?.status === "partial" && view ? "本账期部分账单已发布，累计金额暂不可用。" : undefined}
-        error={(periodBlocked ? undefined : settlementError ?? metaError) ?? billingError}
-      />
       <FilterBar>
         <SelectField
           disabled={!meta}
@@ -336,11 +333,11 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
           value={activeMonth}
           placeholder={activeMonth || undefined}
           onChange={(value) => { setMonth(value); setInvalidatedStatementKey(null); }}
-          options={Array.from(new Set([activeMonth, ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))}
+          options={Array.from(new Set([activeMonth, currentEstimateMonth(), ...(meta?.statementMonths ?? [])])).map((value) => ({ value, label: value }))}
         />
         <FilterField label="门店">
           <SearchableStoreSelect
-            disabled={!meta || currentUser.role === "store"}
+            disabled={!meta || (currentUser.role === "store" && storeOptions.length < 2)}
             value={activeStoreId}
             onChange={(value) => { setStoreId(value); setInvalidatedStatementKey(null); }}
             options={storeOptions.map((store) => ({ value: store.storeId, label: store.storeName }))}
@@ -348,6 +345,15 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
         </FilterField>
         <SelectField disabled={!meta} label="商品类型" value={activeProductType} onChange={(value) => setProductType(value)} options={Array.from(new Set(["all", ...(meta?.productTypes ?? []), activeProductType])).map((value) => ({ value, label: value === "all" ? "全部商品" : value }))} />
       </FilterBar>
+      {activeMonth !== currentEstimateMonth() && <div><Button variant="secondary" size="sm" onClick={() => {
+        setMonth(currentEstimateMonth()); setProductType("all"); setInvalidatedStatementKey(null);
+      }}>查看本月分佣预估</Button></div>}
+      <DailyCommissionPanel view="store" month={activeMonth} storeId={activeStoreId} productType={activeProductType}>
+      <ResourceNotice analysis
+        loading={metaResource.loading || settlementResource.loading || settlementResource.refreshing || billingResource.loading}
+        fallbackReason={periodBlocked ? unavailableNotice : monthlyClose?.status === "partial" && view ? "本账期部分账单已发布，累计金额暂不可用。" : undefined}
+        error={(periodBlocked ? undefined : settlementError ?? metaError) ?? billingError}
+      />
       {monthlyClose?.status !== "partial" && availability?.monthlyReady && availability.cumulativeReady === false ? <ResourcePanel>本月数据已完整；累计数据{incompleteMonths ? `因 ${incompleteMonths} 尚未完成` : "尚未完成"}，暂不可用。</ResourcePanel> : null}
 
       <MetricStrip ariaLabel="分账指标" className="store-summary-metrics" columns={6}>
@@ -523,6 +529,7 @@ export function StoreSettlementPage({ currentUser, searchParams }: StoreSettleme
               {disputeMessage ? <p className="store-finance-action-message" role="alert">{disputeMessage}</p> : null}
             </div>
           </Dialog>
+      </DailyCommissionPanel>
     </div>
   );
 }

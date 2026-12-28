@@ -1,3 +1,5 @@
+import { currentEstimateMonth } from "../utils/statementMonth";
+import { DailyCommissionPanel } from "../components/DailyCommissionPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiRequestError,
@@ -623,6 +625,7 @@ export function AdminSyncPage({ canManageGlobalSettings }: AdminSyncPageProps) {
         title="数据同步管理"
       />
 
+      <DailyCommissionPanel view="status" month={currentEstimateMonth()} />
       {statusText ? (
         <div
           aria-atomic="true"

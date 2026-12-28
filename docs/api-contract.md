@@ -4,6 +4,12 @@
 
 ## 1. 基础约定
 
+### 每日分佣预估（DYDATA-142）
+
+`GET /api/v1/daily-commission/{view}` 只读静态结果。视图 `store/details/ranking` 分别校验 B02/B03/B01，`promotion/management/finance` 分别校验 FIN01/FIN02/FIN03，`status` 校验 D10。必填 `month`，单店必填 `storeId`。支持明细日期 `day`、方向 `direction`、商品类型 `productType`、搜索 `q`、`sort`、分页 `page/pageSize` 和固定版本 `publication_id`。每次按当前授权过滤，越权 403，失效版本 410。列表的日期筛选不改变当月汇总。金额均为分。
+
+`status` 分为 `pending`、`estimate`、`formal`。预估返回 `through`、`rosterAt`、`totals` 及分页列表。以 `meta.publication` 标注版本、来源截至时间及发布时间。管理视图只返回进度和汇总。详见[日常预估](api/laike-month-close.md)。
+
 ### 正式账单账期与生成时间（DYDATA-104）
 
 `GET /api/v1/store-settlements` 列表项和 `GET /api/v1/store-settlements/{statement_id}`
