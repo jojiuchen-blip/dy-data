@@ -11,7 +11,10 @@ from hashlib import sha256
 from io import StringIO, TextIOWrapper
 from urllib.parse import quote
 from uuid import uuid4
+from typing import Literal
 from zoneinfo import ZoneInfo
+
+from apps.api.dy_api.finance_archive import ArchiveQuery
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
@@ -4320,6 +4323,54 @@ def register_promotion_invoice(
             )
         _raise_reporting_error(request, status.HTTP_409_CONFLICT, "PROMOTION_INVOICE_CONFLICT", "发票号码或账期分配已存在")
     return _reporting_success(request, _promotion_invoice_header_item(session, invoice))
+
+
+def _registered_query(
+    request: Request,
+    month: Literal["2026-08", "2026-09", "2026-10", "2026-11"],
+    fee_direction: Literal["PROMOTION", "MANAGEMENT"] = Query(alias="feeDirection"),
+    metric_scope: Literal["MONTH", "CUMULATIVE"] = Query("MONTH", alias="metricScope"),
+    q: str = Query("", max_length=255),
+    current_user: AuthContext = Depends(get_current_user),
+):
+    _require_finance_admin(current_user, request, page_key=FINANCE_DIRECTION_PAGE_KEYS[fee_direction])
+    return ArchiveQuery(month, fee_direction, metric_scope, q, _finance_scope_store_ids(current_user))
+
+
+@router.get("/admin/finance/registered-fees")
+def get_registered_fees(
+    request: Request, page: int = Query(1, ge=1, le=1000000),
+    page_size: int = Query(50, alias="pageSize", ge=1, le=500),
+    query: ArchiveQuery = Depends(_registered_query),
+):
+    data = query.read(page=page, page_size=page_size)
+    result = _reporting_success(request, data)
+    result["meta"]["source"] = "financial_history"
+    return result
+
+
+@router.get("/admin/finance/registered-fees/export")
+def export_registered_fees(
+    request: Request, version: str = Query(..., min_length=64, max_length=64),
+    query: ArchiveQuery = Depends(_registered_query),
+):
+    from apps.api.dy_api.download_localization import spreadsheet_text
+
+    data = query.read(export_version=version)
+    rows = data["list"]
+    if not chinese_download(request):
+        for row in rows:
+            for field in ("subject", "store_id", "store_name"):
+                row[field] = spreadsheet_text(row[field])
+    return _finance_csv_download(
+        request=request, filename_prefix=f"finance-registered-{query.direction.lower()}",
+        fieldnames=["statement_month", "store_id", "store_name", "subject", "source_rows", "amount_cent"],
+        header_labels={
+            "subject": "财务主体", "source_rows": "原表行号",
+            "amount_cent": "推广费（元）" if query.direction == "PROMOTION" else "管理费（元）",
+        } if chinese_download(request) else None,
+        rows=rows,
+    )
 
 
 @router.get("/admin/finance/summary")

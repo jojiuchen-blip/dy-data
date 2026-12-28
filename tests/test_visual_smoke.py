@@ -1392,6 +1392,11 @@ def contrast_ratio(first: str, second: str) -> float:
 
 
 def install_api_routes(page: Page) -> None:
+    page.route(
+        "**/api/v1/admin/finance/registered-fees?*",
+        lambda route: route.fulfill(status=200, content_type="application/json",
+                                    body=api_payload({"available": False})),
+    )
     admin_user = {
         "username": "visual-admin",
         "user_id": "visual-admin",

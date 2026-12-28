@@ -5,6 +5,9 @@ import {
   correctManagementInvoice,
   downloadFinanceImportTemplate,
   downloadFinanceInvoices,
+  exportRegisteredFees,
+  fetchRegisteredFees,
+  type RegisteredFeeRow,
   fetchFinanceInvoices,
   fetchCurrentManagementInvoice,
   fetchFinanceSummary,
@@ -21,6 +24,7 @@ import { ResourceNotice } from "../components/ResourceState";
 import { Tabs } from "../components/SelectionControls";
 import { TablePagination } from "../components/TablePagination";
 import { usePublishedResource } from "../hooks/usePublishedResource";
+import { useApiResource } from "../hooks/useApiResource";
 import type {
   BillingMetricScope,
   AdminUser,
@@ -203,13 +207,27 @@ function FinanceBillingWorkspace({
     ...commonQuery,
     includeHistory: feeDirection === "MANAGEMENT" && showHistory,
   };
+  const [originalMonth, setOriginalMonth] = useState(initiallyShowImport || invoiceStatus ? month : "");
+  const historical = ["2026-08", "2026-09", "2026-10", "2026-11"].includes(month);
+  const preferRegister = historical && originalMonth !== month;
+  const registerQuery = { month, feeDirection, metricScope, q: search.trim() || undefined };
+  const registerResource = useApiResource(
+    () => fetchRegisteredFees({ ...registerQuery, page, pageSize }),
+    [month, feeDirection, metricScope, search, page, pageSize],
+    { enabled: preferRegister, clearOnReload: true },
+  );
+  const result = registerResource.data?.data;
+  const useRegister = preferRegister && result?.available !== false;
+  const registered = result?.available && result.month === month && result.feeDirection === feeDirection
+    && result.metricScope === metricScope && result.page === page && result.pageSize === pageSize
+    && (result.source !== "STORE_HISTORY" || result.q === search.trim()) ? result : undefined;
   const financeResource = usePublishedResource(async (publication_id) => {
     const summary = await fetchFinanceSummary({ ...commonQuery, publication_id });
     const id = summary.meta.publication?.id;
     const invoices = await fetchFinanceInvoices({ ...invoiceQuery, page, pageSize, publication_id: id });
     if (id && invoices.meta.publication?.id !== id) throw new Error("财务汇总与列表版本不一致，请刷新后重试。");
     return { ...summary, data: { summary: summary.data, invoices: invoices.data } };
-  }, [month, feeDirection, metricScope, search, invoiceStatus, showHistory, page, pageSize]);
+  }, [month, feeDirection, metricScope, search, invoiceStatus, showHistory, page, pageSize], { enabled: !useRegister });
   const summaryResource = { ...financeResource, data: financeResource.data ? { ...financeResource.data, data: financeResource.data.data.summary } : undefined };
   const invoiceResource = { ...financeResource, data: financeResource.data ? { ...financeResource.data, data: financeResource.data.data.invoices } : undefined };
   const metrics = summaryResource.data?.data.metrics;
@@ -342,7 +360,23 @@ function FinanceBillingWorkspace({
   // The month control is the one filter the operator expects to survive a
   // refresh or a shared link, so it also updates the address bar. Local state
   // stays authoritative for the summary, list and export requests below.
+  const changeSource = (original: boolean) => {
+    setOriginalMonth(original ? month : "");
+    setSearch("");
+    setInvoiceStatus("");
+    setMetricScope("MONTH");
+    setNotice("");
+    setPage(1);
+    setShowImport(false);
+    closeCorrection();
+  };
   const updateMonth = (value: string) => {
+    setOriginalMonth("");
+    setMetricScope("MONTH");
+    setInvoiceStatus("");
+    setShowHistory(false);
+    setShowImport(false);
+    setNotice("");
     setMonth(value);
     replaceStatementMonthInUrl(value);
   };
@@ -352,7 +386,10 @@ function FinanceBillingWorkspace({
     setNotice("");
     setNoticeIsError(false);
     try {
-      const result = await downloadFinanceInvoices({ ...invoiceQuery, publication_id: financeResource.data?.meta.publication?.id });
+      if (useRegister && !registered) return;
+      const result = useRegister && registered
+        ? await exportRegisteredFees({ ...registerQuery, version: registered.version })
+        : await downloadFinanceInvoices({ ...invoiceQuery, publication_id: financeResource.data?.meta.publication?.id });
       setNotice(result.result === "EMPTY" ? "当前筛选无记录，已下载仅含表头的文件。" : `已导出当前筛选结果：${result.fileName}`);
     } catch (error) {
       setNoticeIsError(true);
@@ -421,11 +458,67 @@ function FinanceBillingWorkspace({
         { value: "APPROVED_SETTLED", label: "已开票" },
       ];
 
+  if (useRegister) {
+    const items = registered?.list ?? [];
+    const busy = registerResource.loading || registerResource.refreshing;
+    const fee = feeDirection === "PROMOTION" ? "推广费" : "管理费";
+    const byStore = registered?.source === "STORE_HISTORY";
+    const columns: Column<RegisteredFeeRow>[] = [
+      ...(byStore ? [{
+        key: "store", title: "门店", sticky: true, minWidth: 200,
+        render: (row: RegisteredFeeRow) => <span><strong>{row.storeName}</strong><br /><small>{row.storeId}</small></span>,
+      }] : []),
+      { key: "subject", title: "财务主体", align: "left", sticky: !byStore, minWidth: 210, render: (row) => row.subject },
+      ...(!byStore ? [{ key: "sap", title: "SAP 编码", mono: true, nowrap: true, render: (row: RegisteredFeeRow) => row.sapCode }] : []),
+      { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
+      { key: "source", title: "原表行号", align: "right", numeric: true, render: (row) => row.sourceRows ?? row.sourceRow },
+      { key: "amount", title: fee, align: "right", numeric: true, render: (row) => row.amountCent === null ? "—" : formatCurrency(row.amountCent) },
+    ];
+    return (
+      <div className="page-stack finance-page">
+        <PageHeader title={title} className="finance-heading" actions={
+          <Button variant="secondary" onClick={() => changeSource(true)}>查看原账单与发票</Button>
+        } />
+        {viewSwitcher}
+        <MetricStrip columns={3}>
+          <MetricCard label={`财务原表${fee}总额`} value={currencyMetric(registered?.amountCent)} />
+          <MetricCard label={byStore ? (metricScope === "MONTH" ? "门店数" : "门店月度记录数") : "原表行数"} value={registered?.total ?? "—"} />
+          <MetricCard label="登记账期" value={metricScope === "MONTH" ? month : `2026-08 至 ${month}`} />
+        </MetricStrip>
+        <section className="finance-workbench" aria-label="财务登记筛选与操作">
+          <div className="finance-workbench__filters">
+            <TextField label="搜索" type="search" value={search} placeholder={byStore ? "搜索门店、门店 ID 或财务主体" : "搜索财务主体或 SAP 编码"}
+              onChange={(event) => setSearch(event.target.value)} />
+            <TextField label="筛选账期" type="month" value={month} onChange={(event) => updateMonth(event.target.value)} />
+            <SelectField label="指标口径" value={metricScope} onChange={(value) => setMetricScope(value as BillingMetricScope)}
+              options={[{ value: "MONTH", label: "单月" }, { value: "CUMULATIVE", label: "累计" }]} />
+          </div>
+          <div className="finance-workbench__actions">
+            <Button disabled={!registered?.total || busy} loading={exportBusy} onClick={handleExport} variant="secondary">导出当前筛选结果</Button>
+            <Button onClick={() => { setMetricScope("MONTH"); setSearch(""); setPage(1); setNotice(""); }} variant="text">重置筛选</Button>
+          </div>
+        </section>
+        <ResourceNotice loading={busy} error={registerResource.error} />
+        {registerResource.error && <Button onClick={registerResource.reload} variant="secondary">重新读取财务原表</Button>}
+        {notice ? <p role={noticeIsError ? "alert" : "status"}>{notice}</p> : null}
+        <SectionCard title={`财务原表 · ${fee}明细`} className="content-section">
+          <p>{byStore ? "同店同月的金额已合并，原表空栏显示为“—”。" : "同一编码的多行分别保留。"}开票状态请查原账单与发票。</p>
+          <DataTable columns={columns} rows={items} stickyHeader="container" emptyText="当前筛选下暂无记录"
+            state={busy ? "loading" : registerResource.error ? "error" : "ready"} />
+          <TablePagination loading={busy} onPageChange={setPage} onPageSizeChange={setPageSize}
+            page={page} pageSize={pageSize} pageSizeOptions={[20, 50]} rowsOnPage={items.length}
+            total={registered?.total ?? 0} totalPages={Math.max(1, Math.ceil((registered?.total ?? 0) / pageSize))} />
+        </SectionCard>
+      </div>
+    );
+  }
+
   return (
     <div className="page-stack finance-page">
       <PageHeader
         actions={
           <div className="finance-heading__actions">
+            {historical && !preferRegister && <Button onClick={() => changeSource(false)} variant="secondary">返回财务登记</Button>}
             <Button loading={downloadBusy} onClick={handleTemplateDownload} variant="secondary">
               {feeDirection === "PROMOTION" ? "下载推广服务费厂家导入模板" : "下载管理服务费厂家导入模板"}
             </Button>

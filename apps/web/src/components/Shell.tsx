@@ -1,5 +1,5 @@
 import { PagePublicationTime } from "./PublicationTime";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { changeCurrentUserPassword, submitFeedback } from "../api/client";
 import type { AdminUser, FeedbackCategory } from "../types/dashboard";
 import { CommissionRulesButton } from "./CommissionRulesButton";
@@ -298,6 +298,15 @@ function roleLabel(user: AdminUser): string {
   return user.role === "admin" ? "管理员" : "门店账号";
 }
 
+function subscribeStatementMonth(refresh: () => void) {
+  window.addEventListener("statementmonthchange", refresh);
+  window.addEventListener("popstate", refresh);
+  return () => {
+    window.removeEventListener("statementmonthchange", refresh);
+    window.removeEventListener("popstate", refresh);
+  };
+}
+
 export function Shell({
   currentPath,
   currentSearch = "",
@@ -332,9 +341,12 @@ export function Shell({
     sectionNavItems,
     currentPath,
   );
+  const financeSearch = useSyncExternalStore(
+    subscribeStatementMonth, () => window.location.search, () => currentSearch,
+  );
   const currentMonth =
     section === "finance"
-      ? new URLSearchParams(currentSearch).get("month")
+      ? new URLSearchParams(financeSearch).get("month")
       : null;
   const pageFrameClassName = [
     "page-frame",

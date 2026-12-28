@@ -262,7 +262,9 @@ def test_web_month_control_mirrors_the_selection_into_the_url(
         compiled,
         "url",
         "const calls = [];"
+        " const events = [];"
         " globalThis.window = {"
+        "   dispatchEvent: event => events.push([event.type, globalThis.window.location.search]),"
         "   location: { pathname: '/finance/promotion', search: '?q=SAP&month=2026-08' },"
         "   history: { replaceState: (_state, _title, href) => {"
         "     calls.push(href);"
@@ -273,11 +275,15 @@ def test_web_month_control_mirrors_the_selection_into_the_url(
         " util.replaceStatementMonthInUrl('2026-07');"
         " util.replaceStatementMonthInUrl('2026-07');"
         " util.replaceStatementMonthInUrl('');"
-        " return calls;",
+        " return { calls, events };",
     )
 
     # The second identical selection is a no-op, so no duplicated history write.
-    assert result == [
+    assert result["calls"] == [
         "/finance/promotion?q=SAP&month=2026-07",
         "/finance/promotion?q=SAP",
+    ]
+    assert result["events"] == [
+        ["statementmonthchange", "?q=SAP&month=2026-07"],
+        ["statementmonthchange", "?q=SAP"],
     ]

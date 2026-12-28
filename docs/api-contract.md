@@ -291,3 +291,8 @@ DYDATA-104 的账号、渠道生效月延续及显式停用接口见 [结算范�
 十月起，授权总部及财务用户可独立读取已计算的月度费用。内部试算的汇总、逐券明细与下载固定到同一发布版本，每次请求均按当前门店及页面权限校验。覆盖、待核范围和中文导出字段见[月度费用内部试算](api/monthly-fee-trial.md)。
 
 网页发起用户下载时传 `locale=zh-CN`。响应通过 `Content-Disposition` 的 `filename*` 提供中文文件名。中文 CSV 对应业务表头、费用方向和当前状态，分值精确换算为标明单位的元，时间以 Asia/Shanghai 展示。待出账明细仍可有费用，已确认金额和发票字段按实际单据显示。未知状态保留原代码。旧机器下载和回导继续使用原有字段与单位。
+
+
+## 财务历史费用只读查询（DYDATA-141）
+
+2026 年 8 至 11 月，财务页 GET /api/v1/admin/finance/registered-fees 和 /export 读取与单店分账相同的核准原表。传 month、feeDirection、metricScope、q、includeStoreHistory=true；列表使用 page 和 pageSize，导出携带列表 version 并按本次权限复查。返回数据含 source、amountCent、total、list，金额为分，原表空值保留为空。权限按 FIN01 或 FIN02 及当前门店范围执行。版本、筛选或权限变化返回 409。缺少指定原表或摘要不匹配时停止展示。无凭证、开票或付款写入。
