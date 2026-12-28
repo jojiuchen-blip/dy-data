@@ -1,3 +1,4 @@
+import type { DailyOwners, DailyRecipients, DailyRobot, DailySendRequest, DailyTarget, DailyView } from "../types/clueDaily";
 import { previousShanghaiStatementMonth } from "../utils/statementMonth";
 import type { ClueListFilters, ClueStoreResolution } from "../types/clueFilters";
 import type { PublicationModule } from "../types/dashboard";
@@ -489,6 +490,30 @@ async function requestDownloadResult(
     fileName,
     result: response.headers.get("X-Export-Result") === "EMPTY" ? "EMPTY" : "SUCCESS",
   };
+}
+
+export function fetchClueDaily(date: string, target: DailyTarget, signal: AbortSignal) {
+  return requestJson<DailyView>("/admin/clue-daily", { report_date: date || undefined, target }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyOwners(date: string, revision: number, publicationId: string, signal: AbortSignal) {
+  return requestJson<DailyOwners>("/admin/clue-daily/owners", {
+    report_date: date, revision, publication_id: publicationId,
+  }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyRecipients(date: string, revision: number, publicationId: string, signal: AbortSignal) {
+  return requestJson<DailyRecipients>("/admin/clue-daily/recipients", {
+    report_date: date, revision, publication_id: publicationId,
+  }, { signal, forceRefresh: true });
+}
+
+export function saveDailyRobot(target: DailyTarget, body: Omit<DailyRobot, "target">) {
+  return sendJson<DailyRobot>(`/admin/clue-daily/robots/${target}`, { method: "PUT", body });
+}
+
+export function sendDailyReport(target: DailyTarget, body: DailySendRequest) {
+  return sendJson<{ queued: boolean }>(`/admin/clue-daily/send/${target}`, { body });
 }
 
 async function sendJson<T>(

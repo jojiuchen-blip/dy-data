@@ -74,7 +74,7 @@ def test_highest_admin_can_read_page_registry_and_role_defaults(client: TestClie
     data = response.json()["data"]
     assert [row["page_key"] for row in data["pages"]] == [
         "A01", "A02", "A03", "B01", "B02", "B03", "C01",
-        "D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10",
+        "D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10", "D11",
         "FIN01", "FIN02", "FIN03", "FIN04", "FIN05", "FIN06",
     ]
     assert data["role_permissions"]["admin"] == [row["page_key"] for row in data["pages"]]

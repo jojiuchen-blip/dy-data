@@ -29,7 +29,7 @@
       "states": ["default", "hover", "active", "focus-visible", "loading", "disabled"],
       "tokens": ["control.height.*", "color.brand.*", "radius.md", "focus.ring"],
       "accessibility": "保留原生按钮语义；加载时同时禁用并设置 aria-busy。",
-      "responsive": "桌面默认 38px；移动主操作使用 44px 触控尺寸。",
+      "responsive": "桌面默认 38px，紧凑按钮 32px。主次操作保持相同尺寸，移动操作使用 44px 触控高度。",
       "previewAnchor": "catalog-button"
     },
     {
@@ -157,7 +157,7 @@
       "family": "Navigation",
       "category": "selection",
       "status": "stable",
-      "description": "统一页内视图切换、互斥模式和汇总筛选的键盘与选中状态。",
+      "description": "统一页内视图切换、互斥模式和汇总筛选的键盘与选中状态。密集的门店状态筛选使用 SummaryFilter 的 compact 模式。",
       "implementationPath": "apps/web/src/components/SelectionControls.tsx",
       "exportName": "Tabs",
       "useWhen": "同一上下文中切换少量互斥视图、模式或汇总条件。",
@@ -165,7 +165,7 @@
       "states": ["default", "selected", "focus-visible", "disabled"],
       "tokens": ["control.height.*", "brand.orange", "focus.ring"],
       "accessibility": "Tabs 支持方向键、Home 和 End；汇总筛选使用 aria-pressed 表达状态。",
-      "responsive": "标签不足一行时允许横向滚动或换用紧凑模式，不挤压文字。",
+      "responsive": "Tabs 的 sections 变体用于页内分区，允许横向滚动。SegmentedControl 的 compact 变体桌面贴合内容，手机等分宽度。",
       "previewAnchor": "catalog-selection-controls"
     },
     {
@@ -437,7 +437,7 @@
       "states": ["default"],
       "tokens": ["typography.scale.pageTitle", "space.*", "color.ink", "color.muted"],
       "accessibility": "保证每个页面只输出唯一主 H1 标题，操作区按钮具备清晰名称。",
-      "responsive": "窄屏下标题区与操作区自动换行，主标题回落到移动端 H1 字号。",
+      "responsive": "带标签的日期字段与同排按钮底边对齐。窄屏操作区换行，日期与按钮保持相同触控高度。",
       "previewAnchor": "catalog-page-header"
     },
     {
@@ -446,7 +446,7 @@
       "family": "Layout",
       "category": "layout",
       "status": "stable",
-      "description": "标准业务板块容器，支持默认白卡、无边框内嵌微暖层（recessed）与定高明细工作台模式。",
+      "description": "标准业务板块容器，支持默认白卡、无边框内嵌微暖层（recessed）与定高明细工作台模式。article 段落保留阅读间距，footer 槽位用于补充说明与板块操作。",
       "implementationPath": "apps/web/src/components/layout/SectionCard.tsx",
       "exportName": "SectionCard",
       "useWhen": "承载表格、表单、规则配置或汇总视图等独立业务板块。",
@@ -471,7 +471,7 @@
       "states": ["default"],
       "tokens": ["space.*"],
       "accessibility": "提供语义 section 与可选 aria-label，内部 MetricCard 保持完整可读标签。",
-      "responsive": "平板自动折为 2 列，移动端折为 1 列。",
+      "responsive": "平板自动折为 2 列。移动端默认 1 列，短数值指标可用 compact 以 2 列紧凑展示。同排标签、数值、说明按行对齐。",
       "previewAnchor": "catalog-metric-strip"
     },
     {

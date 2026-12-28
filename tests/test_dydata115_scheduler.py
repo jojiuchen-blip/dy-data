@@ -6,7 +6,8 @@ from apps.worker import clue_follow_up_state, scheduler
 
 
 @pytest.mark.parametrize("mode", ["legacy", "priority_daily"])
-def test_main_starts_independent_follow_up_consumer_in_each_scheduler_mode(monkeypatch, mode):
+@pytest.mark.parametrize("daily_enabled", [False, True])
+def test_main_starts_independent_follow_up_consumer_in_each_scheduler_mode(monkeypatch, mode, daily_enabled):
     threads = []
     class Thread:
         def __init__(self, **kwargs):
@@ -26,11 +27,14 @@ def test_main_starts_independent_follow_up_consumer_in_each_scheduler_mode(monke
     from apps.worker import resource_monitor
     monkeypatch.setattr(resource_monitor, "start_resource_monitor", lambda *_: None)
     monkeypatch.delenv("WORKER_RUN_ONCE", raising=False)
+    monkeypatch.setenv("DY_CLUE_DAILY_SECRET", "x" * 32 if daily_enabled else "")
     scheduler.main()
-    assert len(threads) == 1 and threads[0].started
-    assert threads[0].options["target"] is scheduler._clue_follow_up_loop
-    assert threads[0].options["name"] == "clue-follow-up-transitions"
-    assert threads[0].options["args"][1].is_set()
+    follow_up, = [t for t in threads if t.options["target"] is scheduler._clue_follow_up_loop]
+    assert follow_up.started and follow_up.options["name"] == "clue-follow-up-transitions"
+    assert follow_up.options["args"][1].is_set()
+    daily, = [t for t in threads if t.options["target"] is scheduler._clue_daily_loop]
+    assert daily.started is daily_enabled
+    assert daily.options["args"][1] is follow_up.options["args"][1]
 
 
 def test_deadline_loop_consumes_a_bounded_batch_before_waiting(monkeypatch):

@@ -14,11 +14,12 @@ interface TabsProps<T extends string> {
   onChange: (value: T) => void;
   options: SelectionOption<T>[];
   value: T;
-  variant?: "underline" | "segmented";
+  variant?: "underline" | "sections" | "segmented";
 }
 
 interface SummaryFilterProps<T extends string> {
   ariaLabel: string;
+  compact?: boolean;
   className?: string;
   itemClassName?: string;
   onChange: (value: T) => void;
@@ -112,12 +113,16 @@ export function Tabs<T extends string>({
   );
 }
 
-export function SegmentedControl<T extends string>(props: Omit<TabsProps<T>, "variant">) {
-  return <Tabs {...props} variant="segmented" />;
+export function SegmentedControl<T extends string>({
+  compact, className, ...props
+}: Omit<TabsProps<T>, "variant"> & { compact?: boolean }) {
+  const classes = [compact ? "ui-tabs--compact" : "", className].filter(Boolean).join(" ");
+  return <Tabs {...props} className={classes} variant="segmented" />;
 }
 
 export function SummaryFilter<T extends string>({
   ariaLabel,
+  compact,
   className,
   itemClassName,
   onChange,
@@ -127,7 +132,7 @@ export function SummaryFilter<T extends string>({
   return (
     <div
       aria-label={ariaLabel}
-      className={["ui-summary-filter", className].filter(Boolean).join(" ")}
+      className={["ui-summary-filter", compact && "ui-summary-filter--compact", className].filter(Boolean).join(" ")}
       role="group"
     >
       {options.map((option) => (

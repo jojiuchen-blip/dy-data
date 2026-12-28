@@ -4047,21 +4047,23 @@ def test_finance_primary_navigation_precedes_admin_and_has_exclusive_current_sta
             if navigation_name
             else page.locator(".rail-nav")
         )
-        labels = [
-            text.splitlines()[0]
-            for text in navigation.locator("a").all_inner_texts()
-        ]
-        assert labels.index("财务") + 1 == labels.index("后台")
-        for label in ("财务", "后台"):
-            link_box = navigation.locator("a").nth(labels.index(label)).bounding_box()
+        # Desktop links also contain descriptions; route identity is stable
+        # across responsive text wrapping and expanded/collapsed navigation.
+        for href, label in (("/finance/promotion", "财务"), ("/admin", "后台")):
+            link = navigation.locator(f'a[href="{href}"]')
+            expect(link).to_be_visible()
+            expect(link).to_contain_text(label)
+        links = navigation.locator("a")
+        destinations = links.evaluate_all("nodes => nodes.map(node => node.getAttribute('href'))")
+        assert destinations.index("/finance/promotion") + 1 == destinations.index("/admin")
+        for href in ("/finance/promotion", "/admin"):
+            link_box = navigation.locator(f'a[href="{href}"]').bounding_box()
             assert link_box is not None
             assert link_box["y"] >= 0
             assert link_box["y"] + link_box["height"] <= height
-        current_labels = [
-            text.splitlines()[0]
-            for text in navigation.locator('a[aria-current="page"]').all_inner_texts()
-        ]
-        assert current_labels == ["财务"]
+        current_links = navigation.locator('a[aria-current="page"]')
+        expect(current_links).to_have_count(1)
+        expect(current_links).to_have_attribute("href", "/finance/promotion")
         page.screenshot(
             path=tmp_path / f"dydata-81-finance-navigation-{width}x{height}.png",
             full_page=False,
@@ -4069,11 +4071,8 @@ def test_finance_primary_navigation_precedes_admin_and_has_exclusive_current_sta
 
         page.goto(f"{vite_base_url}/admin", wait_until="domcontentloaded")
         page.get_by_role("heading", name="抖音经营中枢后台", exact=True).wait_for(timeout=30000)
-        current_labels = [
-            text.splitlines()[0]
-            for text in navigation.locator('a[aria-current="page"]').all_inner_texts()
-        ]
-        assert current_labels == ["后台"]
+        expect(current_links).to_have_count(1)
+        expect(current_links).to_have_attribute("href", "/admin")
     finally:
         context.close()
 

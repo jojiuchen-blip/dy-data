@@ -52,6 +52,9 @@ const AdminSkuRulesPage = lazy(() =>
     default: module.AdminSkuRulesPage,
   })),
 );
+const AdminClueDailyPage = lazy(() =>
+  import("./pages/AdminClueDailyPage").then((module) => ({ default: module.AdminClueDailyPage })),
+);
 const AdminSyncPage = lazy(() =>
   import("./pages/AdminSyncPage").then((module) => ({
     default: module.AdminSyncPage,
@@ -175,6 +178,7 @@ const pageKeyByPath: Array<[string, string]> = [
   ["/admin/rules", "D03"],
   ["/rule-admin", "D03"],
   ["/admin/sync", "D10"],
+  ["/admin/clue-daily", "D11"],
   ["/sync-admin", "D10"],
   ["/admin", "D01"],
   ["/finance/promotion", "FIN01"],
@@ -202,6 +206,7 @@ function firstAccessiblePath(user: AdminUser): string {
 }
 
 export function hasPageAccess(user: AdminUser, pathname: string): boolean {
+  if (pathname === "/admin/clue-daily" && user.role !== "admin") return false;
   const match = pageKeyByPath.find(
     ([path]) => pathname === path,
   );
@@ -390,6 +395,9 @@ export function App() {
           ) : location.pathname === "/rule-admin" ||
             location.pathname === "/admin/rules" ? (
             <AdminSkuRulesPage />
+          ) : location.pathname === "/admin/clue-daily" ? (
+            <AdminClueDailyPage key={`${user.user_id ?? user.username}:${user.can_manage_global_settings}`}
+              account={user.user_id ?? user.username} canManage={user.can_manage_global_settings === true} />
           ) : location.pathname === "/sync-admin" ||
             location.pathname === "/admin/sync" ? (
             <AdminSyncPage canManageGlobalSettings={user.can_manage_global_settings === true} />

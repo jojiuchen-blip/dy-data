@@ -27,9 +27,19 @@
 
   /* Brand and interaction */
   --brand-deep-orange: #d63b00;
+  --on-brand-deep-orange: #ffffff;
   --brand-deep-orange-hover: #c73700;
   --brand-deep-orange-active: #ad3000;
   --brand-orange: #fe5205;
+  /* JCYC v0.3 report palette, resolved to inline values for offline messages. */
+  --jcyc-flame: #fe5205;
+  --jcyc-onyx: #0b130f;
+  --jcyc-linen: #faf1e8;
+  --jcyc-flame-wash: #fff1ea;
+  --jcyc-warm-white: #fffcf8;
+  --jcyc-warm-stone: #d8d2c8;
+  --jcyc-graphite: #3a3a35;
+  --jcyc-sunset-amber: #ff9a2e;
   --brand-orange-soft: #fff4ef;
   --brand-orange-ink: #7a2600;
   --brand-attribution-accent: var(--brand-orange);
@@ -126,6 +136,7 @@
     var(--workspace-topbar-height) + var(--table-sticky-gap)
   );
   --control-height: 38px;
+  --control-height-compact: var(--space-16);
   --control-height-touch: 44px;
   --control-padding-x: 14px;
   --control-padding-y: 7px;

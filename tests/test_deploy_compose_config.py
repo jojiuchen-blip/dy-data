@@ -27,6 +27,14 @@ def _compose_service(compose: str, name: str) -> str:
     return match.group(0)
 
 
+def test_clue_daily_directory_is_api_only_and_not_hardcoded():
+    compose = (ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8")
+    setting = "DY_CLUE_DAILY_DIRECTORY_URL:"
+    assert sum(line.strip().startswith(setting) for line in compose.splitlines()) == 1
+    assert setting + " ${DY_CLUE_DAILY_DIRECTORY_URL:-}" in _compose_service(compose, "api")
+    assert "/html-report/" not in compose
+
+
 def test_nginx_compresses_text_responses_without_caching_private_api_data():
     nginx = (ROOT / "deploy" / "nginx.conf").read_text(encoding="utf-8")
     api_location = nginx.split("location /api/ {", 1)[1].split("}", 1)[0]
@@ -271,7 +279,7 @@ def test_release_workflow_gates_target_database_and_keeps_migration_explicit():
 
 
 def test_postgres_release_gates_track_the_current_alembic_head():
-    expected_head = 'EXPECTED_HEAD = "20261221_0079"'
+    expected_head = 'EXPECTED_HEAD = "20261223_0080"'
     for relative_path in (
         "scripts/verify_postgres_release_gate.py",
         "scripts/verify_postgres_populated_release_gate.py",

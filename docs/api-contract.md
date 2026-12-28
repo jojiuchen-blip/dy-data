@@ -4,6 +4,14 @@
 
 ## 1. 基础约定
 
+### 线索日报的商品与权限范围（DYDATA-149）
+
+`product_scope=jingcheng` 固定使用指标看板的商品分区。激活率按范围内所有有效门店统计。管理员及最高管理员可进入 D11。指定范围管理员仅读取自己所辖门店及重算的组织汇总、排名和负责人，返回中不含全国比较基线、推送正文、回执及机器人信息。名单、群配置与发送仅限全门店管理员。
+
+`GET /api/v1/admin/clue-daily/recipients` 仅核对昨日有新分配的门店。`data.mail.ranking` 包含邮箱核对通过的门店 ID `store_id` 及本次名次 `rank`，无样本为 `null`。`data.mail.total` 为同范围的汇总。全部未匹配时排名为空，不生成正文。`issues` 只供核对，门店与管理人员邮箱只从核对通过的门店提取。区域激活按所有有效门店统计，展开的未激活门店不受邮箱和昨日下发筛选限制。组织跟进按精诚养车分区汇总，不因邮箱缺失而减少。邮件跟进榜及其合计、密送名单才使用核对后的门店范围。
+
+新版日报提供 `snapshot_at`、`centers`、`districts`、`regions` 及门店级激活、昨日下发进度、跨日待办、同批跟进及有效轮次内自店核销数据。新增 `GET /api/v1/admin/clue-daily/owners`，同收件接口按发报日、版本和发布 ID 校验，返回大区督导及区域负责人姓名。收件接口 `mail.owners` 使用相同路径映射。姓名不进入持久化快照或企微正文。详见[线索日报说明](api/clue-daily.md)。
+
 ### 每日分佣预估（DYDATA-142）
 
 `GET /api/v1/daily-commission/{view}` 只读静态结果。视图 `store/details/ranking` 分别校验 B02/B03/B01，`promotion/management/finance` 分别校验 FIN01/FIN02/FIN03，`status` 校验 D10。必填 `month`，单店必填 `storeId`。支持明细日期 `day`、方向 `direction`、商品类型 `productType`、搜索 `q`、`sort`、分页 `page/pageSize` 和固定版本 `publication_id`。每次按当前授权过滤，越权 403，失效版本 410。列表的日期筛选不改变当月汇总。金额均为分。

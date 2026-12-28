@@ -32,6 +32,7 @@ from dy_api.routes import (
     auth,
     cli,
     cli_auth,
+    clue_daily,
     clue_routing_products,
     clues,
     dashboard,
@@ -181,6 +182,7 @@ def create_app(
     app.include_router(finance_submitted_invoices.router, prefix="/api/v1", tags=["finance"])
     app.include_router(finance_trial.router, prefix="/api/v1", tags=["finance-trial"])
     app.include_router(publications.router, prefix="/api/v1", tags=["dashboard-publications"])
+    app.include_router(clue_daily.router, prefix="/api/v1", tags=["clue-daily"])
     app.include_router(clues.router, prefix="/api/v1", tags=["clues"])
     app.include_router(feedback.router, prefix="/api/v1", tags=["feedback"])
     app.include_router(jobs.router, prefix="/api/v1", tags=["jobs"])
@@ -198,6 +200,7 @@ def create_app(
 def _is_structured_contract_path(path: str) -> bool:
     return path.startswith(
         (
+            "/api/v1/admin/clue-daily",
             "/api/v1/admin/sku-products",
             "/api/v1/admin/sku-fee-rules",
             "/api/v1/admin/sku-fee-rule-imports",

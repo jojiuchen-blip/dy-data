@@ -44,6 +44,7 @@ PAGE_DEFINITIONS = (
     PageDefinition("D08", "总部线索池", "管理后台", ("/admin/clue-allocation/headquarters",)),
     PageDefinition("D09", "用户建议", "管理后台", ("/admin/feedback",)),
     PageDefinition("D10", "数据同步", "管理后台", ("/admin/sync", "/sync-admin")),
+    PageDefinition("D11", "线索日报", "管理后台", ("/admin/clue-daily",)),
     PageDefinition("FIN01", "推广服务费", "财务", ("/finance/promotion",)),
     PageDefinition("FIN02", "管理服务费", "财务", ("/finance/management",)),
     PageDefinition(
@@ -99,7 +100,7 @@ def ensure_access_control_seed(session: Any) -> None:
             allowed = role == "admin" or page_key in STORE_DEFAULT_PAGE_KEYS
             existing_default = existing_defaults.get((role, page_key))
             if existing_default is not None:
-                if role == "store" and page_key == "D10" and existing_default.is_allowed:
+                if role == "store" and page_key in {"D10", "D11"} and existing_default.is_allowed:
                     existing_default.is_allowed = False
                     existing_default.updated_by = "system-seed"
                     existing_default.updated_at = now
@@ -141,7 +142,7 @@ def role_default_page_keys(session: Any, role: str) -> tuple[str, ...]:
         ).all()
     )
     values.add("A03")
-    values.discard("D10")
+    values.difference_update({"D10", "D11"})
     return tuple(key for key in ALL_PAGE_KEYS if key in values)
 
 
@@ -175,7 +176,7 @@ def effective_page_keys(session: Any, user: User | None, *, role: str | None = N
     ))):
         values.add("D05")
     values.add("A03")
-    values.discard("D10")
+    values.difference_update({"D10", "D11"})
     return tuple(key for key in ALL_PAGE_KEYS if key in values)
 
 
@@ -199,6 +200,8 @@ def replace_user_overrides(
         raise ValueError("Administrator permissions are fixed")
     allow = validate_page_keys(extra_allow)
     deny = validate_page_keys(extra_deny)
+    if "D11" in allow:
+        raise ValueError("D11 is reserved for administrators")
     if "D10" in allow:
         raise ValueError("D10 is reserved for administrators")
     if allow & deny:
@@ -242,6 +245,8 @@ def update_role_defaults_preserving_customizations(
     if role != "store":
         raise ValueError("Administrator defaults are fixed")
     desired = validate_page_keys(page_keys)
+    if "D11" in desired:
+        raise ValueError("D11 is reserved for administrators")
     if "D10" in desired:
         raise ValueError("D10 is reserved for administrators")
     ensure_access_control_seed(session)
@@ -337,6 +342,8 @@ def required_page_keys_for_api_path(path: str, method: str = "GET") -> tuple[str
         }.get(module, ("__UNREGISTERED__",))
     if path.startswith("/api/v1/auth/") or path.startswith("/api/v1/meta/") or path == "/api/v1/feedback":
         return None
+    if path.startswith("/api/v1/admin/clue-daily"):
+        return ("D11",)
     if path.startswith("/api/v1/admin/account") or path.startswith("/api/v1/admin/access-control"):
         return ("D02",)
     if path.startswith("/api/v1/admin/feedback"):

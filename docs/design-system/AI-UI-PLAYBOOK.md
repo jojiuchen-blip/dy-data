@@ -25,8 +25,8 @@
 ```tsx
 import {
   PageHeader,     // 页眉：eyebrow / 唯一 H1 title / description / meta / actions
-  SectionCard,    // 板块容器：title / description / actions / tone="default|recessed" / workspace
-  MetricStrip,    // 指标卡栅格：columns={3|4|5|6}，内部放 MetricCard
+  SectionCard,    // 板块容器：title / description / actions / footer / tone="default|recessed" / workspace
+  MetricStrip,    // 指标卡栅格：columns={3|4|5|6}，内部放 MetricCard。短数值指标可选 compact 在手机上保留两列
   CalloutBanner,  // 提醒横幅：tone="neutral|info|warm|warning|success|danger|brand"
   SplitWorkspace, // 双栏工作区：ratio="balanced|detail-form|main-aside"
   KeyValueGrid,   // 只读资料清单：支持 mono / numeric / SolarIcon 单行复制
@@ -67,7 +67,8 @@ import {
 ```
 
 ### 配方 3：多区块后台配置页（如 `AdminSkuRulesPage`）
-- 按任务频次使用 `Tabs` 或 `SegmentedControl` 分区，**禁止在一页竖排超过 3 张高操作密度大卡**；低频历史兼容区默认收口到独立 Tab 或折叠区。
+- 按任务频次使用 `Tabs variant="sections"` 分区，互斥模式用 `SegmentedControl compact`。**禁止在一页竖排超过 3 张高操作密度大卡**。低频历史兼容区默认收口到独立 Tab 或折叠区。
+- 日期和同排按钮放入 `PageHeader.actions`，同一组按钮统一尺寸。字段操作放入 `meta`，连续段落用 `article`，区块说明或表单提交按钮放入 `SectionCard.footer`。切换主次操作或显示帮助图标时，核对控件边缘与同排数值是否保持对齐。
 - 批量文件导入统一放进 `Dialog` 抽屉或独立 `SectionCard`，内部文件选择必须使用 `FileDropzone`。
 
 ### 配方 4：桌面定高明细工作台（如 `/clues/details`、`/details`）

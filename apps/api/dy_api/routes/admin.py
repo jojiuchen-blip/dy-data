@@ -4300,27 +4300,8 @@ def _unactivated_store_account_rows(
     if not store_ids:
         return []
 
-    activated_store_ids = set(
-        session.execute(
-            select(UserStoreScope.store_id)
-            .join(User, User.user_id == UserStoreScope.user_id)
-            .where(User.role == "store")
-            .where(User.is_initialized.is_(True))
-            .where(UserStoreScope.store_id.in_(store_ids))
-        )
-        .scalars()
-        .all()
-    )
-    activated_store_ids.update(
-        session.execute(
-            select(User.external_account_id)
-            .where(User.role == "store")
-            .where(User.is_initialized.is_(True))
-            .where(User.external_account_id.in_(store_ids))
-        )
-        .scalars()
-        .all()
-    )
+    from apps.api.dy_api.clue_daily_snapshot import initialized_store_ids
+    activated_store_ids = initialized_store_ids(session, store_ids)
 
     account_ids_by_store: dict[str, set[str]] = {
         store_id: {store_id} for store_id in store_ids

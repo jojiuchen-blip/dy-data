@@ -228,6 +228,9 @@ def test_runtime_catalog_examples_match_real_field_usage_and_do_not_trap_scroll(
     assert "<CheckboxField" in catalog_source
     assert "<Tabs" in catalog_source
     assert "<SegmentedControl" in catalog_source
+    assert 'variant="sections"' in catalog_source
+    assert 'label="业务日期"' in catalog_source
+    assert 'footer={' in catalog_source
     assert "<SummaryFilter" in catalog_source
     assert "<ThemePicker" in catalog_source
     assert len(re.findall(r'channel: "1\d{2}\*{4}\d{4}"', catalog_source)) >= 6
@@ -473,6 +476,7 @@ def test_core_app_css_tokens_match_design_system_tokens() -> None:
         ("--line", tokens["color"]["line"]["value"]),
         ("--line-strong", tokens["color"]["lineStrong"]["value"]),
         ("--brand-deep-orange", tokens["color"]["brandDeepOrange"]["value"]),
+        ("--on-brand-deep-orange", tokens["color"]["onBrandDeepOrange"]["value"]),
         ("--brand-deep-orange-hover", tokens["color"]["brandDeepOrangeHover"]["value"]),
         ("--brand-deep-orange-active", tokens["color"]["brandDeepOrangeActive"]["value"]),
         ("--brand-orange", tokens["color"]["brandOrange"]["value"]),

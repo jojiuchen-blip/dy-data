@@ -34,6 +34,7 @@ const adminPaths = new Set([
   "/admin/accounts",
   "/admin/rules",
   "/admin/sync",
+  "/admin/clue-daily",
   "/admin/clue-allocation",
   "/admin/clue-routing/products",
   "/admin/feedback",
@@ -107,7 +108,7 @@ const moduleNavItems: ModuleNavItem[] = [
   {
     href: "/admin",
     pageKey: "D01",
-    pageKeys: ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10"],
+    pageKeys: ["D01", "D02", "D03", "D04", "D05", "D06", "D07", "D08", "D09", "D10", "D11"],
     icon: "admin",
     label: "后台",
     section: "admin",
@@ -152,6 +153,7 @@ const adminNavItems: NavItem[] = [
   { href: "/admin/clue-allocation/records", label: "分配记录", pageKey: "D07" },
   { href: "/admin/clue-allocation/headquarters", label: "总部线索池", pageKey: "D08" },
   { href: "/admin/feedback", label: "用户建议", pageKey: "D09" },
+  { href: "/admin/clue-daily", label: "线索日报", pageKey: "D11" },
   { href: "/admin/sync", label: "数据同步", pageKey: "D10" },
 ];
 
@@ -266,6 +268,7 @@ const pageKeyByNavHref: Record<string, string> = {
   "/admin/clue-routing/products": "D05",
   "/admin/feedback": "D09",
   "/admin/sync": "D10",
+  "/admin/clue-daily": "D11",
 };
 
 const defaultHrefByPageKey: Record<string, string> = Object.fromEntries(
@@ -326,6 +329,7 @@ export function Shell({
   const sectionNavItems = secondaryNav(section).filter((item) => {
     if (currentUser?.role === "store" && item.pageKey === "D05" && item.href !== "/admin/clue-routing/products") return false;
     const pageKey = item.pageKey ?? pageKeyByNavHref[item.href];
+    if (pageKey === "D11" && currentUser?.role !== "admin") return false;
     return pageKey ? currentUser?.page_keys.includes(pageKey) : false;
   });
   const activeSecondaryHref = activeSecondaryNavHref(

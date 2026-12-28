@@ -899,6 +899,7 @@ export function AdminAccountsPage({ currentUser }: AdminAccountsPageProps) {
                     <span><strong>{page.page_key}</strong> {page.page_name}</span>
                     <label>
                       <FieldInput
+                        disabled={page.page_key === "D11"}
                         checked={extraAllow.has(page.page_key)}
                         onChange={() => toggleAccountPermission(page.page_key, "allow")}
                         type="checkbox"
@@ -999,7 +1000,7 @@ export function AdminAccountsPage({ currentUser }: AdminAccountsPageProps) {
                 />
                 <FieldInput
                   aria-label={`${page.page_name} 门店账号`}
-                  disabled={!currentUser.can_manage_global_settings || page.page_key === "A03"}
+                  disabled={!currentUser.can_manage_global_settings || page.page_key === "A03" || page.page_key === "D11"}
                   checked={page.page_key === "A03" || roleDrafts.store.has(page.page_key)}
                   onChange={() => toggleRolePermission("store", page.page_key)}
                   type="checkbox"

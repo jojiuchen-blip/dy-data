@@ -85,6 +85,11 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
     from ..clue_task_metrics import load_clue_task_facts
     from .verifications import build as build_verifications
 
+    from ..clue_daily import DailyRollup, publication_days
+    from ..clue_task_metrics_sources import utc
+
+    day = utc(cutoff).astimezone(SHANGHAI).date()
+    rollups = publication_days(session, day, cutoff)
     source = ClueAssignmentRound.__table__
     center = ClueCenterOrder.__table__.alias("c")
     lead = ClueMasterLead.__table__
@@ -114,11 +119,18 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
         source.c.execution_mode == "formal", source.c.assigned_at >= _bind_time(session, VISIBLE_START),
         source.c.assigned_at <= _bind_time(session, cutoff), source.c.assigned_store_id.is_not(None),
         source.c.assigned_store_id != "")
+    if rollups:
+        query = query.add_columns(func.coalesce(source.c.first_sla_expires_at, source.c.expires_at),
+                                  source.c.protection_expires_at, source.c.auto_expiry_enabled)
     base_columns = [name for name in rounds.c.keys() if name not in TASK_FIELDS]
     row_count = 0
     for batch in session.execute(query.execution_options(yield_per=500)).partitions(500):
         values = [dict(zip(base_columns, row)) for row in batch]
         facts = load_clue_task_facts(session, {row["order_id"] for row in values}, observed_through=cutoff)
+        if rollups:
+            DailyRollup.add_batch(rollups, session, values, facts,
+                                  {value["assignment_round_id"]: (utc(row[-3]), utc(row[-2]), row[-1])
+                                   for value, row in zip(values, batch)})
         frozen = []
         for row in values:
             fact = facts.get(row["assignment_round_id"])
@@ -146,6 +158,19 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
         literal(publication_id), store.c.store_id, store.c.store_name,
         *(func.coalesce(organization_source.c[field], "") for field in ("group_name", "service_center_name", "district_name", "area_name"))
     ).select_from(store.outerjoin(organization_source, organization_join)).where(store.c.is_active.is_(True))))
+    for daily in rollups:
+        # Use the roster in force at the report-day boundary even if a late day is repaired.
+        mode, version = effective_organization_version(session, daily.end)
+        if mode == "history":
+            roster_query = select(org_history).where(
+                org_history.c.mapping_version == version if version is not None else false()
+            )
+        else:
+            # Retain the store-ID-based name as independent evidence if the code is incorrect.
+            roster_query = select(organizations, store.c.service_store_code).join_from(
+                organizations, store, organizations.c.store_id == store.c.store_id
+            ).where(organizations.c.publication_id == publication_id)
+        daily.publish(session, publication_id, session.execute(roster_query))
     verification_count = build_verifications(session, publication_id, cutoff)
     return {"row_count": row_count + verification_count, "rounds": row_count,
             "self_store_verifications": verification_count, "data_as_of": None}
