@@ -217,7 +217,7 @@ def _table(content: dict, *, district: bool) -> str:
         <th scope="col" class="ta-left">{"大区 · 中心" if district else "服务中心"}</th>
         <th scope="col" class="th-act-col">账号激活率</th>
         <th scope="col" class="th-follow">近30天线索跟进率</th>
-        <th scope="col" class="th-seg"><div class="th-seg-flex"><span>全部订单去向分布</span>
+        <th scope="col" class="th-seg"><div class="th-seg-flex"><span>售出订单去向<span style="font-size:11px;font-weight:400">（含未生成线索的订单）</span></span>
           <span class="th-seg-legend">{_legend("bar" if district else "tile")}</span></div></th>
       </tr></thead>
       <tbody data-slot="rows">{"".join(rows)}</tbody>{footer}
@@ -268,7 +268,7 @@ def _summary(content: dict, cut: str, *, district: bool) -> str:
   <section class="pool-card">
     <div class="pool-well">
       <div class="pool-head">
-        <span class="pool-title">近 30 天销售归属订单去向（共 {_number(orders["total"])} 单，含当日核销）</span>
+        <span class="pool-title">近 30 天售出订单去向（共 {_number(orders["total"])} 单，含未生成线索的订单）</span>
         <span class="pool-legend-top">
           {_legend("tile")}
         </span>
@@ -304,7 +304,7 @@ def _notes(content: dict, snapshot: datetime, window: str, *, district: bool) ->
     end = date.fromisoformat(report["window_end"])
     return (
         f'<div><b>口径说明</b>　按订单核销率降序。近 30 天（{window}）按下单日和销售归属统计精诚养车订单'
-        '，含未入池订单，跨店、跨期核销均计入销售方。'
+        '，含下单当天已核销、未生成线索的订单。跨店、跨期核销均计入销售方。'
         '线索跟进率按辖区内订单去重，统计累计有效跟进覆盖率。</div>'
         f'<div><b>数据范围</b>　订单截至 {end.month}月{end.day}日，跟进与激活截至 '
         f'{snapshot.month}月{snapshot.day}日 {snapshot:%H:%M}{note}。各大区明细见附图。</div>'

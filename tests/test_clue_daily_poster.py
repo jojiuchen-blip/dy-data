@@ -71,6 +71,11 @@ def test_first_day_assets_fingerprint_and_mode_labels(part, count):
     assert 'data-report-date="2031-01-04"' in compact
     assert f"图 {part} / 2" in compact and "Powered by SPACE AI Native" in compact
     assert "数据快照 2031.01.04 08:43" in compact and "统计周期 12.05–01.03" in compact
+    assert "售出订单去向" in compact and "（含未生成线索的订单）" in compact
+    assert "全部订单去向分布" not in compact
+    if part == 1:
+        assert "下单当天已核销、未生成线索" in compact
+        assert "跨店、跨期核销均计入销售方" in compact
     assert compact.count('data-icon="minus"') == compact.count('aria-label="暂无昨日对比"') == count
     assert all(text not in compact for text in ("24h", "模拟", "历史", "回算", "试发", "更正", "达标", "低于均线"))
     assert "【试发】" in _render(content, part, target="test", fingerprint=True)
