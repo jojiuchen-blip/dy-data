@@ -14,14 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4dae60e72b0a501e94f58f6f896b68596c6a549e
-          fetch-depth: 4
+          ref: 890155bc4c3c95095eb795f65a12e622c4b92e22
+          fetch-depth: 5
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-      - name: Verify the final sale label on both daily images without sending
+      - name: Verify the retained order heading on both daily images without sending
         run: |
           python -m pip install -q -r requirements.txt
           python -m playwright install chromium
@@ -45,19 +45,19 @@ jobs:
           import base64,json,subprocess,zlib
           from pathlib import Path
           def git(*args):return subprocess.check_output(['git',*args])
-          assert git('rev-parse','HEAD^{tree}').decode().strip()=='28060a75b363ff63a42aa70dcb1532ad01fdd33e'
-          assert git('rev-parse','HEAD~3').decode().strip()=='c67a7a52840f80d460ef1495e94caaf14e22761e'
-          files=git('diff','--name-only','HEAD~3','HEAD','--','apps/api','apps/web/src','alembic').decode().splitlines()
+          assert git('rev-parse','HEAD^{tree}').decode().strip()=='1e394055c4e19f12e519cea0c69002d51fd21981'
+          assert git('rev-parse','HEAD~4').decode().strip()=='c67a7a52840f80d460ef1495e94caaf14e22761e'
+          files=git('diff','--name-only','HEAD~4','HEAD','--','apps/api','apps/web/src','alembic').decode().splitlines()
           assert len(files)==35
           inputs={}
           for f in files:
               assert f.startswith(('apps/api/dy_api/','apps/web/src/','alembic/versions/')) and '..' not in f
-              old=git('show','HEAD~3:'+f) if git('ls-tree','HEAD~3',f) else b''
+              old=git('show','HEAD~4:'+f) if git('ls-tree','HEAD~4',f) else b''
               inputs[f]=dict(before=old.decode(),after=git('show','HEAD:'+f).decode())
           print(base64.b64encode(zlib.compress(json.dumps(inputs,ensure_ascii=False).encode(),9)).decode())
           INPUTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/metrics156.py"
-          rev="4dae60e72b0a501e94f58f6f896b68596c6a549e"
+          rev="890155bc4c3c95095eb795f65a12e622c4b92e22"
           # Exact, reviewed product tree, different from the operational wrapper commit.
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
