@@ -252,7 +252,16 @@ jobs:
               check(not result.returncode,'incremental build failed '+s)
               report('isolated_image',s,image_id(tag(s,'new'))[7:19])
           
-          check(layers('api')==layers('worker') and layers('worker')[:-1]==layers('publication-worker'),'layer lineage')
+          check(layers('api')==layers('worker'),'active layer mismatch')
+          if layers('worker')[:-1]!=layers('publication-worker'):
+              # A recovered publisher has one explicit original-image-only overlay.
+              restored=base/'releases/national-e876f3d8746cdeb1/original.json'
+              check(layers('publication-worker')==layers('worker')+[str(restored)],'unexpected recovered layer')
+              check(restored.is_file() and restored.resolve()==restored and restored.stat().st_uid==0,'recovery manifest')
+              expected={'services':{s:{'image':'dy-national-'+s+':old-e876f3d8746c'} for s in services}}
+              check(json.loads(restored.read_text())==expected,'recovery manifest format')
+              check(all(image_id(expected['services'][s]['image'])==old[s]['Image'] for s in services),'restored images')
+              report('recovered_overlay_verified')
           source_hash={"apps/api/dy_api/clue_daily_wecom.py":"c8f226b5cb64b927ef4d300bd48eec0db3edb4905e65abe57c13afed355d932a","apps/api/dy_api/dashboard_publications/ranking_read.py":"6100ca6e5d76e68012b3ec5931e030022ab06178e9f24957da1b3efc347e1c00","apps/api/dy_api/dashboard_publications/sources.py":"0d8a65338b95d1171d9fb2da5eea26cb1bade938bb847668ff2d2ae3c0060edd","apps/api/dy_api/ranking_snapshots.py":"4e5f516ecbcfd679ffc8c247d4d85fb3a5ccb1a21608688f2e3c081058ec22bb"}
           check(set(files)==set(source_hash),'patch scope')
           for name,h in source_hash.items():
