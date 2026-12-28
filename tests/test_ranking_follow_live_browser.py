@@ -166,7 +166,7 @@ def test_ranking_live_api_independent_follow_rates_and_empty_filter(
             assert metrics["selfStoreVerificationCount"] == 1
         card = page.locator(".metric-card").filter(has_text="24小时跟进率")
         expect(card).to_contain_text("33.33%")
-        expect(card).to_contain_text("有效 1 / 接收 3")
+        expect(card).to_contain_text("有效 1 / 样本 3")
         expect(card).to_contain_text("33.33%（1/3）")
         row = page.locator("tbody tr").first if width == 1440 else page.locator(".data-table-mobile-card").first
         expect(row).to_contain_text("33.33%（1/3）")

@@ -2937,7 +2937,7 @@ def test_douyin_board_dates_levels_and_auxiliary_follow(browser, vite_real_api_b
         dialog.get_by_role("checkbox", name="大区", exact=True).check()
         dialog.get_by_role("checkbox", name="区域", exact=True).check()
         dialog.get_by_role("checkbox", name="门店", exact=True).uncheck()
-        expect(dialog.get_by_text("将生成 3 个工作表，每个工作表包含 2 张层级排行附表。", exact=False)).to_be_visible()
+        expect(dialog.get_by_text("将生成 4 个工作表，每个工作表包含 2 张层级排行附表。", exact=False)).to_be_visible()
         # Published exports keep the page period immutable; an empty level selection is invalid.
         expect(dialog.get_by_label("导出开始日期", exact=True)).to_be_disabled()
         expect(dialog.get_by_label("导出结束日期", exact=True)).to_be_disabled()
