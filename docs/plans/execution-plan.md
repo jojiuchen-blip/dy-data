@@ -1,3 +1,11 @@
+# 线索日报 01 区域激活明细（2026-12-25）
+
+[DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) 属于[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 的邮件展示改进。基于已发布的 Web 模板实现默认收起，保留全国摘要，支持在长表内查看和整体收起。[已更新腾讯云 Web](../verification/20261225-dydata-154-release.md)，待内网复验，未投递。
+
+# 线索日报 02 筛选行高（2026-12-25）
+
+[DYDATA-153](https://linear.app/keith-lim/issue/DYDATA-153) 接入[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 的邮件模板。生产 Web 已发布 `3e5c6e45`，01 原文及 02 数据不变。API、Worker 和数据库保持 12 月 24 日版本。待内网办公客户端复验。见[发布核对](../verification/20261225-dydata-153-release.md)和[执行记录](../devlog/20261225_refactor_log_Keith_Chen.md)。
+
 # 线索日报生产发布（2026-12-23）
 
 [DYDATA-149](https://linear.app/keith-lim/issue/DYDATA-149) 的 [T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 已在腾讯云发布，待业务验收。管理员和最高管理员可查看授权范围。线索统一使用精诚养车分区，激活率仍按全部有效门店计算。门店榜和密送只纳入昨日有分配且邮箱核对通过的门店及对应管理人员。企微仅通报组织汇总，当前有 7 家门店缺少组织归属，发送受阻。无真实投递。见[本地验证](../devlog/20261223_clue_daily_report.md)和[上线记录](../verification/20261223-dydata-149-release.md)。

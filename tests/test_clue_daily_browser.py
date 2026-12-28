@@ -131,10 +131,11 @@ def _stub(page, *, size=3, global_admin=True, state=None):
         target = q["target"][0]
         report = DailyRollup(date.fromisoformat(day), "ready")
         roster = {}
+        area_count = state.get("area_count", 2)
         for idx in range(size):
             report.today[str(idx)].update(assigned=2, followed=1, pending=1, numerator=1, denominator=2,
                                           actions=1, tasks=1, further_follow_up=1)
-            roster[str(idx)] = (f"模拟门店{idx}", f"服务中心 / 华东大区 / 运营{idx % 2 + 1}区")
+            roster[str(idx)] = (f"模拟门店{idx}", f"服务中心 / 华东大区 / 运营{idx % area_count + 1}区")
             if state.get("snapshot"):
                 report.today[str(idx)].update(eligible=1, activated=int(idx % 3 != 0),
                     month_numerator=3, month_cumulative=4, month_denominator=5, cumulative=2,
@@ -220,10 +221,27 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
         expect(mail).to_contain_text("自店核销率 10.0%")
         expect(mail).to_contain_text("模拟经理")
         expect(mail).to_contain_text("模拟督导")
+        toggle = mail.get_by_role("button", name="区域激活明细 2 个区域")
+        search = mail.get_by_label("查找区域或未激活门店")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(search).to_be_hidden()
+        expect(mail.get_by_text("潜在影响")).to_be_visible()
         page.screenshot(path=tmp_path / f"mail-overview-{width}-{theme}.png", full_page=True)
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        search.fill("模拟门店1")
+        toggle.click()
+        expect(search).to_be_hidden()
+        toggle.click()
+        expect(search).to_have_value("模拟门店1")
         with page.expect_popup() as popup:
             mail.get_by_role("button", name="预览 HTML").click()
         preview = popup.value
+        fold = preview.locator(".dy149-area-fold > summary")
+        expect(fold).to_have_text("区域激活明细 2 个区域")
+        expect(preview.locator(".dy149-regions")).to_be_hidden()
+        fold.press("Enter")
+        expect(preview.locator(".dy149-regions")).to_be_visible()
         expect(preview.locator("article tr[data-level='1']")).not_to_contain_text("负责人")
         expect(preview.locator("article tr[data-level='2']")).to_contain_text("模拟督导")
         assert preview.locator("article .comparison-table").evaluate_all("""tables => tables.every(table => {
@@ -233,13 +251,13 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
             return bottom <= table.tBodies[0].rows[0].getBoundingClientRect().top + .5;
         })""")
         preview.locator("article .dy149-activation details summary").first.click()
-        expect(preview.locator("article details[open]")).to_contain_text("有效待办")
+        expect(preview.locator(".dy149-activation details[open]")).to_contain_text("有效待办")
         detail = preview.locator("article .dy149-detail").filter(has_text="模拟门店1昨日下发")
         expect(detail.locator("b").first).to_have_text("0")
         expect(preview.locator("[data-brand-logo] img")).to_be_visible()
         expect(preview.locator(".metrics .metric")).to_have_count(4)
         assert preview.locator("[data-brand-logo] img").evaluate("img => img.naturalWidth > 0")
-        assert preview.locator("article details[open] .dy149-detail").first.evaluate(
+        assert preview.locator(".dy149-activation details[open] .dy149-detail").first.evaluate(
             "el => el.clientWidth > el.closest('table').clientWidth * .8")
         expect(preview.locator("article #store-board")).not_to_contain_text("模拟门店1服务中心")
         expect(preview.locator("article #store-board tr")).to_have_count(19)
@@ -250,6 +268,10 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
         preview.locator("#dy149-s2").check()
         expect(preview.locator(".dy149-grid tbody tr:visible")).to_have_count(19)
         expect(preview.locator(".dy149-activation tr:visible")).to_have_count(2)
+        fold.click()
+        expect(preview.locator(".dy149-area-scroll")).to_be_hidden()
+        expect(preview.locator(".dy149-detail:visible")).to_have_count(0)
+        expect(preview.locator(".dy149-grid tbody tr:visible")).to_have_count(19)
         assert preview.evaluate("document.documentElement.scrollWidth <= innerWidth")
         preview.screenshot(path=tmp_path / f"mail-html-{width}-{theme}.png")
         preview.close()
@@ -265,6 +287,9 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
         assert "模拟门店1</span>" in body and "昨日下发　<b>0</b>" in body
         reader = context.new_page()
         reader.set_content(body)
+        expect(reader.locator(".dy149-regions")).to_be_hidden()
+        reader.locator(".dy149-area-fold > summary").click()
+        expect(reader.get_by_text("查看各中心及大区激活情况")).to_be_visible()
         reader.locator("#dy149-l3").check()
         expect(reader.locator(".dy149-grid tbody tr:visible")).to_have_count(2)
         reader.locator("#dy149-s2").check()
@@ -284,6 +309,113 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
             assert "模拟督导" in text and "模拟经理" in text
             assert "@" not in re.sub(r"<style>.*?</style>", "", text, flags=re.DOTALL)
             assert "24 小时内到期" in text and "轮次内自店核销率" in text
+        assert all(hit.method == "GET" for hit in hits)
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_activation_collapses_from_middle_of_quoted_mail(browser, vite_real_api_base_url, width):
+    with browser.new_page() as page:
+        _stub(page, size=55, state={"snapshot": True, "area_count": 53})
+        page.goto(vite_real_api_base_url + "/admin/clue-daily")
+        with page.expect_download() as event:
+            page.get_by_role("button", name="下载 EML").click()
+        body = BytesParser(policy=policy.default).parsebytes(event.value.path().read_bytes()).get_body("html").get_content()
+    with browser.new_page(viewport={"width": width, "height": 820}, java_script_enabled=False) as reader:
+        reader.set_content(f"<blockquote>{body}</blockquote>")
+        reader.set_content(reader.content())
+        toggle = reader.locator(".dy149-area-fold > summary")
+        table = reader.locator(".dy149-activation")
+        expect(toggle).to_have_text("区域激活明细 53 个区域")
+        expect(table).to_be_hidden()
+        toggle.click()
+        expect(table.locator("tr")).to_have_count(53)
+        table.locator("summary").first.click()
+        expect(table.locator(".dy149-detail:visible").first).to_be_visible()
+        table.locator("tr").nth(26).evaluate("row => row.scrollIntoView({block: 'center'})")
+        expect(toggle).to_be_in_viewport(ratio=1)
+        assert reader.locator(".dy149-area-scroll").evaluate("el => el.scrollTop > 0")
+        toggle.click()
+        expect(table).to_be_hidden()
+        heading = reader.locator("#follow-board h2")
+        expect(heading).to_be_in_viewport(ratio=1)
+        rect = toggle.bounding_box()
+        assert 0 <= heading.bounding_box()["y"] - rect["y"] - rect["height"] <= 30
+        # Readers that unwrap the disclosures must still show the complete static report.
+        reader.locator("style, input, label").evaluate_all("els => els.forEach(el => el.remove())")
+        reader.locator("details, summary").evaluate_all("els => els.forEach(el => el.replaceWith(...el.childNodes))")
+        expect(table.locator("tr:visible")).to_have_count(53)
+        expect(table.locator(".dy149-detail:visible")).to_have_count(20)
+
+
+def test_activation_rich_paste_keeps_unactivated_stores(browser, vite_real_api_base_url):
+    with browser.new_context(permissions=["clipboard-write", "clipboard-read"]) as context:
+        page = context.new_page()
+        _stub(page, size=20, state={"snapshot": True})
+        page.goto(vite_real_api_base_url + "/admin/clue-daily")
+        page.get_by_role("button", name="复制正文").click()
+        expect(page.get_by_text("已复制排版正文", exact=False)).to_be_visible()
+        # The raw clipboard can be intact while paste discards every closed disclosure's children.
+        editor = context.new_page()
+        editor.set_content('<main contenteditable="true"></main>')
+        editor.locator("main").focus()
+        editor.keyboard.press("Control+v")
+        editor.set_content(editor.content())
+        expect(editor.locator(".dy149-regions")).to_be_hidden()
+        editor.locator(".dy149-area-fold > summary").click()
+        expect(editor.locator(".dy149-activation tr:visible")).to_have_count(2)
+        expect(editor.locator(".dy149-detail")).to_have_count(8)
+        editor.locator(".dy149-activation summary").first.click()
+        expect(editor.locator(".dy149-detail:visible").first).to_be_visible()
+        expect(editor.locator("#store-board tr:visible")).to_have_count(19)
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_follow_board_shrinks_after_quoted_draft_reopens(browser, vite_real_api_base_url, tmp_path, width):
+    with browser.new_context(viewport={"width": width, "height": 820}) as context:
+        page = context.new_page()
+        hits = _stub(page, size=20, state={"snapshot": True})
+        page.goto(vite_real_api_base_url + "/admin/clue-daily")
+        with page.expect_download() as event:
+            page.get_by_role("button", name="下载 EML").click()
+        dest = tmp_path / "follow.eml"
+        event.value.save_as(dest)
+        body = BytesParser(policy=policy.default).parsebytes(dest.read_bytes()).get_body("html").get_content()
+        reader = context.new_page()
+        reader.set_content(body)
+        grid = reader.locator("#follow-board .dy149-grid")
+        original = grid.locator("tbody tr").all_text_contents()
+        activation = reader.locator(".dy149-activation").inner_html()
+        # Some editors freeze the full unfiltered height when quoting or saving the draft.
+        grid.evaluate("""grid => {
+            const quote = document.createElement('blockquote');
+            document.body.append(quote);
+            quote.append(grid.closest('.dy149'));
+            const h = grid.offsetHeight;
+            for (const el of [grid, ...grid.querySelectorAll('.table-wrap,table,thead,tbody,tr,th,td')]) {
+                el.setAttribute('height', h);
+                el.style.height = el.style.minHeight = h + 'px';
+            }
+        }""")
+        reader.set_content(reader.content())
+        for options, count in [(("l1", "c1"), 1), (("l3",), 2), (("a3",), 0), (("a0", "c0", "l0"), len(original))]:
+            for option in options:
+                reader.locator(f"#dy149-{option}").check()
+            expect(grid.locator("tbody tr:visible")).to_have_count(count)
+            assert grid.evaluate("""grid => {
+                window.scrollTo(0, 0);
+                const t = grid.querySelector('table');
+                const rows = [...t.querySelectorAll('tbody tr')].filter(r => r.offsetHeight);
+                let end = t.tHead.getBoundingClientRect().bottom;
+                for (const r of rows) {
+                    const box = r.getBoundingClientRect();
+                    if (Math.abs(box.top - end) > 1 || box.height > 110 || r.cells.length !== 9) return false;
+                    end = box.bottom;
+                }
+                return t.tHead.offsetHeight < 90 && Math.abs(grid.getBoundingClientRect().bottom - end) <= 1;
+            }"""), options
+        assert grid.locator("tbody tr:visible").all_text_contents() == original
+        assert reader.locator(".dy149-activation").inner_html() == activation
+        assert reader.locator(".dy149-regions table").get_attribute("cellpadding") == "8"
         assert all(hit.method == "GET" for hit in hits)
 
 

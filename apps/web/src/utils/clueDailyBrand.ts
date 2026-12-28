@@ -27,6 +27,14 @@ const variables = `
   --page-bg:color-mix(in srgb,var(--warm-white) 78%,var(--flame-wash));
   --sunset-accent:linear-gradient(90deg,var(--flame),var(--sunset-amber));`;
 
+// Chromium drops unrendered details during rich-text paste. Keep the closed
+// content in layout only for the clipboard, without opening the disclosure.
+export const activationClipboardStyles = `<style>
+.dy149-area-fold:not([open])::details-content,.dy149-area-fold details:not([open])::details-content{
+  content-visibility:visible;max-height:0;overflow:hidden;interactivity:inert
+}
+</style>`;
+
 // The compact local font subsets cover the fixed headings and labels. Store and
 // person names use the system CJK fallback, never a remote font request.
 export const reportStyles = `
@@ -46,6 +54,16 @@ export const reportStyles = `
 .dy149 .table-wrap{overflow-x:auto}
 .dy149 .comparison-table th{position:sticky;top:0;z-index:1}
 .dy149 .comparison-table td{border-bottom:1px solid color-mix(in srgb,var(--warm-stone) 55%,transparent)}
+.dy149 .dy149-area-fold,.dy149 .dy149-area-scroll{height:auto!important;min-height:0!important}
+.dy149 .dy149-area-fold>summary{scroll-margin-block:calc(var(--dy149-top,0px) + 12px) calc(var(--dy149-bottom,0px) + 12px)}
+.dy149 .dy149-area-fold>summary::marker{color:var(--flame)}
+.dy149 .dy149-area-fold>summary::after{content:"展开";float:right;color:var(--graphite)}
+.dy149 .dy149-area-fold[open]>summary::after{content:"收起"}
+@media screen{
+  .dy149 .dy149-area-fold[open]>.dy149-area-scroll{max-height:min(65vh,640px);overflow:auto}
+  .dy149 .dy149-area-fold[open] .dy149-regions{overflow:visible!important}
+  .dy149 .dy149-area-scroll .comparison-table th{top:0}
+}
 .dy149 .dy149-activation summary{list-style:none}
 .dy149 .dy149-activation summary::-webkit-details-marker{display:none}
 .dy149 .dy149-disclosure:before{content:"＋ ";color:var(--flame)}

@@ -38,6 +38,10 @@ Exit Criteria：静态读、边界样本、模拟投递与页面核验通过。
 [任务看板](task-kanban-dydata-149.md)
 
 ## 5. 发布闸门
+2026-12-25 [DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) 已确认开发 01 默认收起。后台及邮件保留全国摘要和完整明细，02 沿用下述发布版本。[邮件 01 已上线](../../verification/20261225-dydata-154-release.md)，待内网复验。
+
+2026-12-25 [DYDATA-153 邮件跟进榜修复](../../verification/20261225-dydata-153-release.md)已单独更新 Web。01 原文、02 名次与名单已对照，办公客户端复验仍待确认。
+
 [本地验证](../../devlog/20261223_clue_daily_report.md)及[腾讯云生产核对](../../verification/20261223-dydata-149-release.md)通过。已核对备份、五个看板模块、精诚养车数据和管理员分级访问。待核对门店资料、内网客户端及业务验收。业务群试发和定时启用另行授权。
 
 ## 6. 风险与依赖

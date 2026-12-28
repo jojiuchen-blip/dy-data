@@ -71,10 +71,42 @@ function activation(group: Group) {
   return `${group.path}${group.owner ? " · " + group.owner : ""}　激活 ${count(r.activated)} / ${count(r.eligible)}（${ratio(r.activated, r.eligible)}），未激活 ${r.eligible - r.activated} 家，其中昨日下发 ${count(r.inactive_assigned)} 轮，当前有效待办 ${count(r.inactive_todo)} 轮`;
 }
 
+// DYDATA-153 · compact.css at e4e691f2. Keep these rules inside the follow-up section.
+const followBoardStyles = `/* 仅作用于 02 跟进榜。筛选隐藏行后让容器和原生表格按内容重新计算高度。 */
+.dy149-grid,.dy149-grid .table-wrap,.dy149-grid table,.dy149-grid thead,.dy149-grid tbody,
+.dy149-grid tr,.dy149-grid th,.dy149-grid td{
+  height:auto!important;min-height:0!important;max-height:none!important
+}
+.dy149-grid,.dy149-grid .table-wrap{
+  display:block!important;padding-top:0!important;margin-top:0!important
+}
+.dy149-grid .comparison-table{
+  margin:0!important;border-spacing:0!important;table-layout:fixed
+}
+.dy149-grid .comparison-table th,.dy149-grid .comparison-table td{
+  line-height:18px!important;vertical-align:top!important
+}
+.dy149-grid .comparison-table th{padding:6px!important}
+.dy149-grid .comparison-table td{padding:3px 6px!important}
+.dy149-grid .comparison-table td small{
+  font-size:12px;line-height:16px!important;display:inline!important;vertical-align:baseline
+}
+.dy149-grid td p,.dy149-grid th p{
+  padding:0!important;margin:0!important;line-height:inherit!important
+}
+.dy149-grid #store-board{scroll-margin-top:54px}
+`;
+const autoHeight = "height:auto!important;min-height:0!important;";
+
 function tableStart(columns: [number, string][], left: number[], width: number, activation = false) {
+  // Some mail editors only keep inline styles. Preserve the activation table's original spacing.
+  const height = activation ? "" : `;${autoHeight}`;
+  const padding = activation ? "12px 8px" : "6px";
   const headers = columns.map(([size, text], index) =>
-    `<th scope="col" width="${size}%" align="${left.includes(index) ? "left" : "right"}" style="background:${warm};font-size:13px;padding:12px 8px;border-bottom:1px solid ${line}">${text}</th>`).join("");
-  return `<div class="table-wrap${activation ? " dy149-regions" : ""}" style="overflow-x:auto"><table class="comparison-table" width="100%" cellpadding="8" cellspacing="0" style="border-collapse:separate;border-spacing:0;table-layout:fixed;min-width:${width}px;font:14px/1.55 ${bodyFont};color:${ink}">` +
+    `<th scope="col" width="${size}%" align="${left.includes(index) ? "left" : "right"}" style="background:${warm};font-size:13px;padding:${padding};border-bottom:1px solid ${line}">${text}</th>`).join("");
+  return `<div class="table-wrap${activation ? " dy149-regions" : ""}" style="overflow-x:auto${height}">` +
+    `<table class="comparison-table" width="100%" cellpadding="${activation ? 8 : 3}" cellspacing="0" ` +
+    `style="border-collapse:separate;border-spacing:0;table-layout:fixed;min-width:${width}px;font:14px/${activation ? "1.55" : "18px"} ${bodyFont};color:${ink}${height}">` +
     `<thead><tr bgcolor="${warm}">${headers}</tr></thead>`;
 }
 
@@ -104,6 +136,19 @@ function activationTable(areas: Group[]) {
     return `<tr bgcolor="${paper}"><td colspan="7" style="padding:0">${row}</td></tr>`;
   });
   return head + '<tbody class="dy149-activation">' + lines.join("") + "</tbody></table></div>";
+}
+
+export const activationLabel = (total: number) => `区域激活明细　${count(total)} 个区域`;
+
+function activationDetails(areas: Group[], parents: Group[]) {
+  const overview = parents.length ? `<details style="margin:12px 0;font-size:13px;color:${graphite}"><summary style="cursor:pointer">查看各中心及大区激活情况</summary>` +
+    parents.map(g => `<div style="padding:8px 0;border-bottom:1px solid ${line}">${esc(activation(g))}</div>`).join("") + "</details>" : "";
+  if (!areas.length) return overview;
+  // Keep the content in the document even when the mail client strips disclosure tags or styles.
+  return `<details class="dy149-area-fold" style="margin-top:12px">` +
+    `<summary style="cursor:pointer;padding:10px 12px;border:1px solid ${line};border-radius:8px;font-size:14px">` +
+    `<strong>${activationLabel(areas.length)}</strong></summary>` +
+    `<div class="dy149-area-scroll">${overview}${activationTable(areas)}</div></details>`;
 }
 
 function metrics(row: DailyCounts) {
@@ -152,10 +197,12 @@ function followTable(groups: Group[], rows: MailRow[]) {
   const storeRows = rows.map(({ store, rank, name, region }) =>
     `<tr class="${tags(store, region, 4)}" bgcolor="${paper}" align="right"><td>${esc(rank)}</td>` +
     `<td align="left">${esc(name)}<br><small>${esc(region)}</small></td>` + metrics(store) + "</tr>");
+  css.push(followBoardStyles);
+  const bodyAttrs = `valign="top" style="${autoHeight}"`;
   return `<div class="dy149-filters" style="margin:12px 0 0"><style>${css.join("\n")}</style>${controls}` +
     `<div class="dy149-meta dy149-filter-help" style="margin:12px 0">筛选保留原名次。若结果为空，请切回各项「全部」。客户端不支持时可直接查找店名。　<a style="color:${graphite}" href="#store-board">跳至门店排名</a></div>` +
-    `<div class="dy149-grid">${header}<tbody>${groupRows.join("")}</tbody>` +
-    `<tbody id="store-board">${storeRows.join("")}</tbody></table></div></div></div>`;
+    `<div class="dy149-grid" style="${autoHeight}">${header}<tbody ${bodyAttrs}>${groupRows.join("")}</tbody>` +
+    `<tbody id="store-board" ${bodyAttrs}>${storeRows.join("")}</tbody></table></div></div></div>`;
 }
 
 function heading(num: string, text: string, note: string) {
@@ -238,13 +285,11 @@ export function organizationMail(report: DailyReport, scope: MailScope, rows: Ma
     `<style>${reportStyles}</style><div class="dy149-bar" style="width:52px;height:3px;background:${accent}"></div>` +
     masthead(report, snapshot) +
     `<section data-component="comparison-table" class="section">` +
-    heading("01", "区域账号激活", `${count(areas.length)} 个区域按激活率从低到高排列。展开查看全部未激活门店，昨日有下发的优先。`) +
+    heading("01", "区域账号激活", "按全部有效门店统计。区域按激活率从低到高排列，展开区域可查看未激活门店，昨日有下发的优先。") +
     `<div style="padding:12px 16px;background:${wash};font-size:14px;border-radius:8px"><strong>未激活 ${count(t.eligible - t.activated)} 家</strong>　` +
     `其中 ${count(t.inactive_new_stores)} 家昨日分到 <strong>${count(t.inactive_assigned)} 轮</strong>线索，全部未激活门店仍有 <strong>${count(t.inactive_todo)} 轮</strong>有效待办。` +
     `<small> 两项可能重叠，不代表实际流失。</small></div>` +
-    `<details style="margin:12px 0;font-size:13px;color:${graphite}"><summary style="cursor:pointer">查看各中心及大区激活情况</summary>` +
-    parents.map(g => `<div style="padding:8px 0;border-bottom:1px solid ${line}">${esc(activation(g))}</div>`).join("") + "</details>" +
-    activationTable(areas) + `</section><section id="follow-board" class="section" data-component="comparison-table">` +
+    activationDetails(areas, parents) + `</section><section id="follow-board" class="section" data-component="comparison-table">` +
     heading("02", "线索下发与跟进", "中心、大区、区域按全部门店汇总。线索按分配轮次统计，跟进表现按 24 小时跟进率筛选。") +
     followSummary(report, rows, scope) + followTable(groups, rows) + "</section></div>";
   return { paragraphs, plain, html, groups, areas, ranking, rankSummary };

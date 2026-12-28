@@ -1,5 +1,5 @@
 import { userFacingError } from "../utils/userFacingError";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { fetchClueDaily, fetchDailyRecipients } from "../api/client";
 import { Button } from "../components/Button";
 import type { Column } from "../components/DataTable";
@@ -14,7 +14,8 @@ import { formatInteger, formatPercent } from "../utils/format";
 import type { DailyRecipients, DailyReport, DailyView } from "../types/clueDaily";
 import { download, eml, mailBody, mailSubject, validAddress, type MailRow } from "../utils/clueDailyMail";
 import { mailPreviewDocument } from "../utils/clueDailyPreview";
-import { ratio } from "../utils/clueDailyOrganizationMail";
+import { activationLabel, ratio } from "../utils/clueDailyOrganizationMail";
+import { activationClipboardStyles } from "../utils/clueDailyBrand";
 
 interface Props {
   view: DailyView;
@@ -22,10 +23,12 @@ interface Props {
   directory: boolean;
 }
 
-async function copyBody(mail: ReturnType<typeof mailBody>) {
+type ReportMail = ReturnType<typeof mailBody>;
+
+async function copyBody(mail: ReportMail) {
   if (!window.ClipboardItem || !navigator.clipboard?.write) throw new Error();
   await navigator.clipboard.write([new ClipboardItem({
-    "text/html": new Blob([mail.html], { type: "text/html" }),
+    "text/html": new Blob([mail.current ? activationClipboardStyles : "", mail.html], { type: "text/html" }),
     "text/plain": new Blob([mail.plain], { type: "text/plain" }),
   })]);
 }
@@ -55,7 +58,7 @@ const currentColumns: Column<MailRow>[] = [
   { key: "due", title: "24h 内到期", align: "right", numeric: true, width: 120, render: row => row.store.due_soon },
 ];
 
-type MailGroup = ReturnType<typeof mailBody>["groups"][number];
+type MailGroup = ReportMail["groups"][number];
 const activationColumns: Column<MailGroup>[] = [
   { key: "area", title: "区域 / 负责人", align: "left", sticky: true, minWidth: 242,
     render: row => <><strong>{row.name}</strong> · {row.owner}
@@ -94,43 +97,64 @@ const groupColumns: Column<MailGroup>[] = [
     render: ({ data }) => ratio(data.verified, data.received) },
 ];
 
+function ActivationPreview({ mail }: { mail: ReportMail }) {
+  const [search, setSearch] = useState("");
+  const [open, setOpen] = useState(false);
+  const areaId = useId();
+  const lookup = search.trim();
+  const areas = lookup ? mail.areas.filter(row => row.path.includes(lookup) || row.owner.includes(lookup) ||
+    row.supervisor.includes(lookup) || row.inactive.some(s => s.name.includes(lookup))) : mail.areas;
+  const parents = mail.groups.filter(g => g.level < 3 && g.data.eligible);
+  const overview = parents.length > 0 && <details><summary>查看各中心及大区激活情况</summary>
+    {parents.map(g => <p key={g.path}>
+      {g.path} {g.owner}　{g.data.activated} / {g.data.eligible}（{ratio(g.data.activated, g.data.eligible)}）
+    </p>)}
+  </details>;
+
+  return <article className="page-stack" aria-label="区域账号激活">
+    <div>
+      <h3>01　区域账号激活</h3>
+      {mail.paragraphs.slice(0, 2).map(([title, text]) => <p key={title}><strong>{title}</strong>　{text}</p>)}
+    </div>
+    {mail.areas.length ? <>
+      <div>
+        <Button size="sm" icon={open ? "eyeClosed" : "eye"} aria-controls={areaId}
+          aria-expanded={open} onClick={() => setOpen(value => !value)}>
+          {open ? "收起" : "展开"}{activationLabel(mail.areas.length)}
+        </Button>
+      </div>
+      <div id={areaId} hidden={!open}>
+        <div className="page-stack">
+          {overview}
+          <TextField label="查找区域或未激活门店" placeholder="组织名称、负责人、店名或编码" type="search"
+            value={search} onChange={event => setSearch(event.target.value)} />
+          {areas.length ? <ClueDailyTable key={lookup} rows={areas} columns={activationColumns} /> :
+            <ResourcePanel>没有符合条件的区域。</ResourcePanel>}
+        </div>
+      </div>
+    </> : overview}
+  </article>;
+}
+
 function MailPreview({ subject, mail, actions }: {
   subject: string;
-  mail: ReturnType<typeof mailBody> | null;
+  mail: ReportMail | null;
   actions: ReactNode;
 }) {
   const [filter, setFilter] = useState("");
-  const [areaSearch, setAreaSearch] = useState("");
   const [section, setSection] = useState<"groups" | "stores">("groups");
   if (!mail) return <SectionCard title={subject} eyebrow="邮件正文" actions={actions} ariaLabel="邮件正文">
     <ResourcePanel>确认门店邮箱后才会显示昨日有新分配的门店榜单。</ResourcePanel>
   </SectionCard>;
   const query = filter.trim();
   const groupMode = mail.current && section === "groups";
-  const lookup = areaSearch.trim();
-  const areas = mail.areas.filter(row => !lookup || row.path.includes(lookup) || row.owner.includes(lookup) ||
-    row.supervisor.includes(lookup) || row.inactive.some(s => s.name.includes(lookup)));
   const groups = query ? mail.groups.filter(row => row.path.includes(query) || row.owner.includes(query)) : mail.groups;
   const rows = query ? mail.rows.filter(row => row.name.includes(query) || row.store.store_id.includes(query) ||
     row.region.includes(query)) : mail.rows;
   return <SectionCard title={mail.subject} eyebrow="邮件正文" actions={actions} ariaLabel="邮件正文"
     description={mail.current ? "正文包含全国概览、各级组织表现和门店跟进榜。切换、查找和翻页不影响完整邮件。"
       : "仅列昨日有新分配且邮箱已核对的门店。查找和翻页不影响预览、复制或下载。"}>
-    {mail.current && <>
-      <article aria-label="区域账号激活">
-        <h3>01　区域账号激活</h3>
-        {mail.paragraphs.slice(0, 2).map(([title, text]) => <p key={title}><strong>{title}</strong>　{text}</p>)}
-        <details><summary>查看各中心及大区激活情况</summary>
-          {mail.groups.filter(g => g.level < 3 && g.data.eligible).map(g => <p key={g.path}>
-            {g.path} {g.owner}　{g.data.activated} / {g.data.eligible}（{ratio(g.data.activated, g.data.eligible)}）
-          </p>)}
-        </details>
-      </article>
-      <TextField label="查找区域或未激活门店" placeholder="组织名称、负责人、店名或编码" type="search"
-        value={areaSearch} onChange={event => setAreaSearch(event.target.value)} />
-      {areas.length ? <ClueDailyTable key={"activation" + lookup} rows={areas} columns={activationColumns} /> :
-        <ResourcePanel>没有符合条件的区域。</ResourcePanel>}
-    </>}
+    {mail.current && <ActivationPreview key={mail.subject} mail={mail} />}
     <article aria-label="邮件概览">
       {mail.current && <h3>02　线索下发与跟进</h3>}
       {mail.paragraphs.slice(mail.current ? 2 : 0).map(([title, text]) => <p key={title}><strong>{title}</strong><br />{text}</p>)}
@@ -358,7 +382,8 @@ export function ClueDailyMail({ view, account, directory }: Props) {
       <div className="page-stack">
         <p>打开 EML 后点「回复全部」，核对发件账号、密送地址数、首末门店和排版。收件和抄送栏应为空，正文不能出现邮箱。清理回复前缀和引用头后再手动发送。</p>
         <p>如果地址丢失或正文被截断，请新建邮件，将收件人粘贴到密送栏，再复制主题和排版正文。请勿转发原文件。</p>
-        <p>区域激活明细包含所有未激活门店。跟进榜可按层级、服务中心、昨日下发和跟进情况组合筛选。客户端若移除筛选功能，请直接查找店名。</p>
+        <p>区域激活明细默认收起。点开后可查看各中心、大区及各区域的未激活门店，再点一次收起。保存草稿后请重新打开，确认区域明细完整。</p>
+        <p>跟进榜可按层级、服务中心、昨日下发和跟进情况组合筛选。客户端若移除筛选功能，请直接查找店名。</p>
       </div>
     </Dialog>
     {!directory && report && <MailPreview subject={mailSubject(report)} mail={mail} actions={<>
