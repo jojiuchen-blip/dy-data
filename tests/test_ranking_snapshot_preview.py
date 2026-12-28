@@ -108,9 +108,9 @@ def test_snapshot_uses_real_owner_evidence(preview, identity_kind):
 def test_auxiliary_follow_rate_counts_late_once_without_changing_24h(preview, level):
     calculate(preview)
     result = report(preview, level=level)
-    assert result["totals"]["follow_rate"] == .4  # 25h follow counts; duplicates/deleted do not
-    assert result["totals"]["follow_any_numerator"] == 4
-    assert result["totals"]["follow_24h_rate"] == .3
+    assert result["totals"]["follow_rate"] == 1  # All three leads are covered, one after 24 hours.
+    assert result["totals"]["follow_any_numerator"] == 3
+    assert result["totals"]["follow_24h_rate"] == .666667
     if level == "store":
         rows = {r["key"]: r for r in result["rows"]}
         assert rows["B"]["follow_rate"] == .25
@@ -135,7 +135,7 @@ def test_auxiliary_follow_respects_cutoff_and_assignment_store(preview):
             order_id="O3", round_no=3, assigned_store_id=store, created_at=created, follow_result="appointment"))
     preview.commit()
     calculate(preview)
-    assert report(preview)["totals"]["follow_any_numerator"] == 4
+    assert report(preview)["totals"]["follow_any_numerator"] == 3
 
 
 def test_live_reader_auxiliary_follow_counts_after_24h(db_session):
@@ -214,8 +214,8 @@ def test_confirmed_arithmetic_and_zero_sales_eligibility(preview, level):
     assert totals["store_count"] == 3  # D is in Laike but not the eligibility list
     assert totals["order_count"] == 10  # Includes refunded/all-channel/craftsman orders
     assert totals["order_average"] == 3.333333
-    assert (totals["follow_numerator"], totals["follow_denominator"], totals["follow_24h_rate"]) == (3, 10, .3)
-    assert (totals["verification_numerator"], totals["verification_denominator"], totals["verification_rate"]) == (2, 10, .2)
+    assert (totals["follow_numerator"], totals["follow_denominator"], totals["follow_24h_rate"]) == (2, 3, .666667)
+    assert (totals["verification_numerator"], totals["verification_denominator"], totals["verification_rate"]) == (2, 3, .666667)
     if level == "store":
         rows = {row["key"]: row for row in result["rows"]}
         assert rows["A"]["verification_numerator"] == 1
@@ -303,7 +303,7 @@ def test_large_attribution_groups_are_shared_without_losing_evidence(preview, mo
     assert len(identifiers)==40
     assert all(fact['evidence_json']['source_identifier_count']==40 for fact in facts)
     assert all(fact['evidence_json']['source_identifiers']==identifiers[:16] for fact in facts)
-    assert report(preview)['totals']['follow_denominator']==10
+    assert report(preview)['totals']['follow_denominator']==3
     assert report(preview)['totals']['order_count']==8
 
 
@@ -363,7 +363,7 @@ def test_history_late_evidence_and_idempotent_batches(preview):
     assert facts["RA2"]["mapping_version"] == "synthetic-org-v1"
     assert facts["NEW-R"]["mapping_version"] == "v2"
     assert report(preview, run_id="baseline")["totals"] == original["totals"]
-    assert report(preview, run_id="updated")["totals"]["verification_numerator"] == 3
+    assert report(preview, run_id="updated")["totals"]["verification_numerator"] == 2  # O2 already credited to B.
     with pytest.raises(ValueError, match="another configuration"):
         calculate(preview, "baseline", roster_at=AT)
 
@@ -400,7 +400,7 @@ def test_raw_numeric_verification_status_preserves_self_store_and_cancellation(p
     preview.commit()
     calculate(preview)
     assert report(preview)["totals"]["verification_numerator"] == 2
-    assert report(preview)["totals"]["verification_denominator"] == 10
+    assert report(preview)["totals"]["verification_denominator"] == 3
 
 
 def test_business_reader_never_returns_synthetic_snapshots(preview):
@@ -428,8 +428,8 @@ def test_period_query_keeps_old_assigned_order_without_loading_all_sales(preview
     assert "O1" not in loaded
     totals = report(preview)["totals"]
     assert totals["order_count"] == 9
-    assert totals["follow_denominator"] == 10
-    assert totals["verification_denominator"] == 10
+    assert totals["follow_denominator"] == 3
+    assert totals["verification_denominator"] == 3
 
 
 @pytest.mark.parametrize("level", ["store", "area", "district", "service_center", "group"])
@@ -459,10 +459,10 @@ def test_business_follow_denominator_is_shared_in_snapshot_and_live(preview, lev
     for item in [totals, *result["rows"]]:
         assert item["follow_any_denominator"] == item["follow_denominator"]
         assert item["follow_numerator"] <= item["follow_any_numerator"] <= item["follow_denominator"]
-    assert (totals["follow_numerator"], totals["follow_denominator"], totals["follow_24h_rate"]) == (3, 4, .75)
+    assert (totals["follow_numerator"], totals["follow_denominator"], totals["follow_24h_rate"]) == (2, 3, .666667)
     # The six later O3 tasks and EARLY end within 24 hours without a valid
     # submission. Their post-terminal actions cannot restore the denominator.
-    assert (totals["follow_any_numerator"], totals["follow_any_denominator"], totals["follow_rate"]) == (4, 4, 1)
+    assert (totals["follow_any_numerator"], totals["follow_any_denominator"], totals["follow_rate"]) == (3, 3, 1)
     assert (totals["follow_action_numerator"], totals["follow_action_denominator"], totals["follow_action_rate"]) == (5, 11, .454545)
     live = build_douyin_ranking_report(preview, period_start=START, period_end=END, level=level)["totals"]
     for key in ["follow_numerator", "follow_denominator", "follow_24h_rate", "follow_any_numerator",

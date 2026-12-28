@@ -32,6 +32,7 @@ Index("ix_dashboard_ranking_eligibility_date", eligibility.c.publication_id, eli
 orders = Table("dashboard_ranking_orders", metadata, _publication_column(),
     Column("order_id", Text, primary_key=True), Column("occurred_at", DateTime(timezone=True), nullable=False),
     Column("store_id", Text), Column("is_jingcheng", Boolean, nullable=False),
+    Column("order_verified", Integer, nullable=False, server_default="0"),
     Column("reason", Text), Column("historical_unverified", Boolean, nullable=False))
 Index("ix_dashboard_ranking_orders_date", orders.c.publication_id, orders.c.occurred_at, orders.c.store_id)
 
@@ -40,6 +41,7 @@ rounds = Table("dashboard_ranking_rounds", metadata, _publication_column(),
     Column("lead_key", Text, nullable=False), Column("store_id", Text), Column("mapping_version", Text),
     Column("assigned_at", DateTime(timezone=True), nullable=False), Column("is_jingcheng", Boolean, nullable=False),
     Column("follow_24h", Integer, nullable=False), Column("follow_any", Integer, nullable=False),
+    Column("management_follow_24h", Integer, nullable=False, server_default="0"),
     Column("task_follow_24h_numerator", Integer, nullable=False, server_default="0"),
     Column("task_follow_any_numerator", Integer, nullable=False, server_default="0"),
     Column("task_verification_numerator", Integer, nullable=False, server_default="0"),

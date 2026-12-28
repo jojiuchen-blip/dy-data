@@ -268,7 +268,7 @@ def _summary(content: dict, cut: str, *, district: bool) -> str:
   <section class="pool-card">
     <div class="pool-well">
       <div class="pool-head">
-        <span class="pool-title">近 30 天全部已支付订单去向（共 {_number(orders["total"])} 单，含当日核销）</span>
+        <span class="pool-title">近 30 天销售归属订单去向（共 {_number(orders["total"])} 单，含当日核销）</span>
         <span class="pool-legend-top">
           {_legend("tile")}
         </span>
@@ -300,12 +300,12 @@ def _notes(content: dict, snapshot: datetime, window: str, *, district: bool) ->
         unmatched.append(f"{_number(orders)} 单近 30 天订单")
     if stores:
         unmatched.append(f"{_number(stores)} 家门店")
-    note = f"。{'、'.join(unmatched)}归属待核，已计入全国" if unmatched else ""
+    note = f"。{'、'.join(unmatched)}归属待核" if unmatched else ""
     end = date.fromisoformat(report["window_end"])
     return (
-        f'<div><b>口径说明</b>　按订单核销率降序。近 30 天（{window}）统计全部已支付精诚养车订单'
-        '（已剔除未支付关闭订单），按核销门店 &gt; 线索门店 &gt; 销售门店 &gt; 意向 POI 归属中心。'
-        '线索跟进率统计近 30 天去重线索的累计跟进比例。</div>'
+        f'<div><b>口径说明</b>　按订单核销率降序。近 30 天（{window}）按下单日和销售归属统计精诚养车订单'
+        '，含未入池订单，跨店、跨期核销均计入销售方。'
+        '线索跟进率按辖区内订单去重，统计累计有效跟进覆盖率。</div>'
         f'<div><b>数据范围</b>　订单截至 {end.month}月{end.day}日，跟进与激活截至 '
         f'{snapshot.month}月{snapshot.day}日 {snapshot:%H:%M}{note}。各大区明细见附图。</div>'
     )

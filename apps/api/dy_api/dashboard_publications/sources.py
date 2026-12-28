@@ -45,6 +45,7 @@ MODULE_SOURCE_TABLES: dict[str, tuple[str, ...]] = {
     ),
     "sales": ("settlement_order_details", "dim_stores", "dim_sku_product_rules"),
     "clue-overview": _CLUE_TASK_SOURCES + (
+        "dim_aweme_accounts", "raw_aweme_bindings",
         "dim_store_org_assignments", "ranking_store_org_history", "users", "user_store_scopes",
     ),
     "settlement": _FINANCE_SHARED + (
@@ -95,7 +96,7 @@ MODULE_CONTRACT_VERSIONS = {
     "clue-overview": "product-type-v2",
     "settlement": "commission-product-type-v5-monthly-ranking",
 }
-TASK_METRICS_CONTRACT_VERSIONS = {"clue-overview": "clue-task-v3", "douyin-ranking": "clue-task-v1"}
+TASK_METRICS_CONTRACT_VERSIONS = {"clue-overview": "clue-task-v4", "douyin-ranking": "clue-task-v2"}
 
 
 def effective_organization_version(session: Session, cutoff: datetime) -> tuple[str, str | None]:

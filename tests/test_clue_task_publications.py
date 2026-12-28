@@ -100,7 +100,7 @@ def test_new_publication_remains_readable_by_frozen_old_resolver_and_sql(db_sess
     # product-type-v2 check, against the freshly published candidate head.
     assert old_clue.resolve_publication(db_session, "clue-overview").id == clue_id
     header = db_session.scalar(select(runs.c.stats_json).where(runs.c.id == clue_id))
-    assert header["contract_version"] == "product-type-v2" and header["task_metrics_contract"] == "clue-task-v3"
+    assert header["contract_version"] == "product-type-v2" and header["task_metrics_contract"] == "clue-task-v4"
     old_view = old_clue.read(db_session, clue_id, {})
     assert old_view["total_clues"] == 7 and old_view["verified_count"] == 1
     assert old_view["follow_rate"] == 0.1429
@@ -139,7 +139,7 @@ def board_client(db_session, monkeypatch):
 
 
 @pytest.mark.parametrize("scope,follow_den,any_num,fast_num,verify_den,verify_num,volume", [
-    ("all", 7, 2, 1, 8, 3, 6), ("jingcheng", 6, 1, 0, 7, 2, 5), ("byd", 1, 1, 1, 1, 1, 1),
+    ("all", 6, 2, 1, 7, 3, 6), ("jingcheng", 5, 1, 0, 6, 2, 5), ("byd", 1, 1, 1, 1, 1, 1),
 ])
 def test_normal_api_boards_share_task_counts_for_all_three_scopes(
     board_client, scope, follow_den, any_num, fast_num, verify_den, verify_num, volume,
@@ -162,8 +162,8 @@ def test_normal_api_boards_share_task_counts_for_all_three_scopes(
     assert overview["follow_any_rate"] == totals["followAnyRate"] == round(any_num / follow_den, 6)
     assert overview["verification_rate"] == totals["verificationRate"] == round(verify_num / verify_den, 6)
     if scope == "all":
-        # 1/7 is recomputed from combined counts, never averaged from 0/6 and 1/1.
-        assert totals["follow24hRate"] == 0.142857
+        # Two transfers for one order contribute one eligible management sample.
+        assert totals["follow24hRate"] == 0.166667
 
 
 def test_store_scope_org_and_actual_verification_store_do_not_expand_access(board_client, db_session):
@@ -283,7 +283,7 @@ def test_get_and_export_are_pinned_read_only_and_export_new_metrics(board_client
         workbook = load_workbook(BytesIO(exported.content))
         assert len(workbook.worksheets) == 3
         assert all(ids["douyin-ranking"] in sheet["A3"].value for sheet in workbook)
-        assert any("自店核销量" in str(cell.value) for row in workbook.worksheets[0] for cell in row)
+        assert any("抖音核销量（非考核）" in str(cell.value) for row in workbook.worksheets[0] for cell in row)
     finally:
         event.remove(db_session.bind, "before_cursor_execute", guard)
     assert statements
@@ -295,13 +295,13 @@ def test_default_export_preserves_follow_headers_and_shared_denominator_order(bo
         "periodStart": "2026-11-17", "periodEnd": "2026-11-26", "levels": "store"})
     assert response.status_code == 200, response.text[:200]
     workbook = load_workbook(BytesIO(response.content))
-    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "任务核销率排行"]
+    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索核销率排行（考核）", "订单核销率排行（非考核）"]
     sheet = workbook.worksheets[1]
     rows = list(sheet.values)
     header_at = next(index for index, row in enumerate(rows) if row[0] == "排名")
     headers = list(rows[header_at])
     assert len(headers) == len(set(headers))
-    assert headers[3:] == ["24小时有效跟进率", "24小时有效跟进轮次", "24小时有效跟进分母",
+    assert headers[3:] == ["24小时有效跟进率", "24小时有效跟进数", "24小时有效跟进分母",
                            "跟进率", "跟进率分子", "跟进率分母"]
     at_24h, at_any = headers.index("24小时有效跟进分母"), headers.index("跟进率分母")
     by_name = {row[1]: row for row in rows[header_at + 1:] if row[1]}

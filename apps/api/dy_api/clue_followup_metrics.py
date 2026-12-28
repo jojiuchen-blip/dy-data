@@ -228,6 +228,9 @@ class AssignmentRoundEvidence:
     reassigned_at: datetime | None = None
     round_status: str | None = None
     terminal_reason: str | None = None
+    reporting_due: datetime | None = None
+    reporting_protection: datetime | None = None
+    auto_expiry: bool = False
 
     @classmethod
     def from_row(cls, row: Any) -> "AssignmentRoundEvidence":
@@ -246,6 +249,10 @@ class AssignmentRoundEvidence:
             reassigned_at=_aware(_optional_loaded_attr(row, "reassigned_at")),
             round_status=_text(_optional_loaded_attr(row, "round_status")),
             terminal_reason=_text(_optional_loaded_attr(row, "terminal_reason")),
+            reporting_due=_aware(_optional_loaded_attr(row, "first_sla_expires_at")
+                                 or _optional_loaded_attr(row, "expires_at")),
+            reporting_protection=_aware(_optional_loaded_attr(row, "protection_expires_at")),
+            auto_expiry=bool(_optional_loaded_attr(row, "auto_expiry_enabled")),
         )
 
 

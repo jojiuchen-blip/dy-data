@@ -51,7 +51,7 @@ const currentColumns: Column<MailRow>[] = [
   { key: "progress", title: "已跟 / 待首跟 / 已结束未跟", align: "right", numeric: true, width: 225,
     render: ({ store }) => [store.asof_followed, store.asof_pending, store.asof_ended].join(" / ") },
   { key: "cumulative", title: "累计跟进率", align: "right", numeric: true, width: 122, render: row => row.cumulative },
-  { key: "verified", title: "轮次内自店核销率", align: "right", numeric: true, width: 160, render: row => row.verification },
+  { key: "verified", title: "近30天线索核销率（考核）", align: "right", numeric: true, width: 160, render: row => row.verification },
   { key: "todo", title: "待办（首跟 / 续跟 / 未联）", align: "right", numeric: true, width: 214,
     render: row => <>{row.store.todo}<br /><small>{row.breakdown}</small></> },
   { key: "appointment", title: "另有预约", align: "right", numeric: true, width: 102, render: row => row.store.open_appointments },
@@ -93,7 +93,7 @@ const groupColumns: Column<MailGroup>[] = [
     render: ({ data }) => ratio(data.numerator, data.denominator) },
   { key: "cumulative", title: "累计跟进率", align: "right", numeric: true, width: 124,
     render: ({ data }) => ratio(data.cumulative, data.denominator) },
-  { key: "verification", title: "轮次内自店核销率", align: "right", numeric: true, width: 160,
+  { key: "verification", title: "近30天线索核销率（考核）", align: "right", numeric: true, width: 160,
     render: ({ data }) => ratio(data.verified, data.received) },
 ];
 

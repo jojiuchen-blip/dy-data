@@ -98,7 +98,7 @@ def test_same_batch_live_status_and_cross_day_inventory(db_session):
     assert (b["assigned"], b["todo"], b["waiting_first"], b["waiting_contact"], b["due_soon"]) == (0, 4, 2, 1, 0)
     assert (b["numerator"], b["cumulative"], b["denominator"]) == (0, 1, 1)
     assert (b["month_numerator"], b["month_cumulative"], b["month_denominator"]) == (0, 2, 3)
-    assert b["received"] == 4 and b["activated"] == 1
+    assert b["received"] == 3 and b["activated"] == 1
     assert c["todo"] == c["activated"] == 0 and c["eligible"] == 1
     assert (data["total"]["eligible"], data["total"]["activated"]) == (3, 1)
     assert len(data["centers"]) == len(data["districts"]) == len(data["regions"]) == 1
@@ -111,7 +111,7 @@ def test_same_batch_live_status_and_cross_day_inventory(db_session):
     parts = delivery.messages(edition, "test", False)
     assert all(len(part.encode()) <= 2048 for part in parts)
     group_text = "".join(parts)
-    assert "有效待办 6" in group_text and "9 月以来轮次内" in group_text and "区域 第1名" in group_text
+    assert "有效待办 6" in group_text and "近 30 天线索核销率" in group_text and "区域 第1名" in group_text
     assert "模拟A" not in group_text and "private" not in group_text and "before-sept" not in str(data)
     assert _publish(s, "same", NOW + timedelta(minutes=5)).revision == 1
     shifted = _publish(s, "shift", NOW + timedelta(hours=1))
@@ -120,7 +120,7 @@ def test_same_batch_live_status_and_cross_day_inventory(db_session):
     assert _publish(s, "activation", NOW + timedelta(hours=1)).content["total"]["activated"] == 0
 
 
-def test_strict_verification_counts_only_receiving_round_and_once(db_session):
+def test_verification_backcredits_closed_received_order_only_once(db_session):
     s = db_session
     for order in ("late", "own", "cross"):
         _order(s, order)
@@ -133,11 +133,11 @@ def test_strict_verification_counts_only_receiving_round_and_once(db_session):
     s.flush()
     facts = load_clue_task_facts(s, ["late", "own", "cross"], observed_through=NOW)
     assert facts["late"].verification_numerator == 1
-    daily = reports.DailyRollup(DAY, "ready")
-    daily.capture(s, NOW)
+    daily = reports.DailyRollup(DAY - 10 * reports.DAY, "ready")
+    daily.capture(s, NOW - 10 * reports.DAY)
     for fact in facts.values():
         daily._observe(fact)
-    assert daily.today["A"]["received"] == 3 and daily.today["A"]["verified"] == 1
+    assert daily.today["A"]["received"] == 3 and daily.today["A"]["verified"] == 2
 
 
 def test_strict_verification_honors_deadline_even_if_closure_worker_is_late(db_session):
@@ -147,13 +147,13 @@ def test_strict_verification_honors_deadline_even_if_closure_worker_is_late(db_s
     metadata.create_all(s.get_bind())
     for name in ("expired", "protected", "direct"):
         _order(s, name)
-        row = _task(s, name, order_id=name)
+        row = _task(s, name, order_id=name, hour=240)
         row.auto_expiry_enabled = name != "direct"
-        row.first_sla_expires_at = AT + timedelta(hours=48)
+        row.first_sla_expires_at = AT + timedelta(hours=288)
         if name == "protected":
-            row.protection_expires_at = AT + timedelta(days=7)
-            _fact_follow(s, task=name, order_id=name)
-        _verify(s, name, order_id=name, hour=49)
+            row.protection_expires_at = AT + timedelta(days=17)
+            _fact_follow(s, task=name, order_id=name, hour=241)
+        _verify(s, name, order_id=name, hour=289)
     s.flush()
     facts = load_clue_task_facts(s, ["expired", "protected", "direct"], observed_through=NOW)
     assert sum(f.verification_numerator for f in facts.values()) == 3

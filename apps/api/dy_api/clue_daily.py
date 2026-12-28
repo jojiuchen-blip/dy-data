@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import inspect, select
 
+from .dashboard_publications.daily_metrics import DailyCoverage, scoped_counts
 from .clue_daily_wecom import WINDOW, RollingReport, window_revision
 from .clue_task_metrics_sources import utc
 from .clue_daily_snapshot import activation_roster, add_snapshot, current_pool, older_pool_facts
@@ -41,7 +42,7 @@ def source_window(session, day: date, count: int = RECOVERY_DAYS) -> dict[date, 
         if state.state == "success" and len(final) == 1:
             ready[actual] = final[0]
     # Never reuse an all-product edition for the Jingcheng report.
-    return {b + DAY: sha256(f"jingcheng-v5|{ready[a]}|{ready[b]}".encode()).hexdigest()
+    return {b + DAY: sha256(f"jingcheng-v6|{ready[a]}|{ready[b]}".encode()).hexdigest()
             for a, b in zip(days, days[1:]) if a in ready and b in ready}
 
 
@@ -81,9 +82,9 @@ def _empty():
     return dict.fromkeys(COUNTS, 0)
 
 
-def _total(rows):
+def _total(rows, coverage=None):
     inactive = [r for r in rows if r.get("eligible") and not r.get("activated")]
-    return {key: sum(row.get(key, 0) for row in rows) for key in COUNTS} | {
+    return {key: sum(row.get(key, 0) for row in rows) for key in COUNTS} | scoped_counts(rows, coverage) | {
         "stores": len(rows), "affected": sum(row["overdue"] > 0 for row in rows),
         "inactive_leads": sum(bool(r["assigned"] or r.get("todo")) for r in inactive),
         "inactive_new_stores": sum(r["assigned"] > 0 for r in inactive),
@@ -109,11 +110,11 @@ def _rank(rows, key="store_id"):
         previous = rate
 
 
-def mail_summary(stores: list[dict]) -> dict:
+def mail_summary(stores: list[dict], coverage=None) -> dict:
     """Rank confirmed stores without changing the published rows used by regional reports."""
     rows = [dict(store) for store in stores]
     _rank(rows)
-    return {"total": _total(rows),
+    return {"total": _total(rows, coverage),
             "ranking": [{"store_id": row["store_id"], "rank": row["rank"]} for row in rows]}
 
 
@@ -123,7 +124,7 @@ def scoped_content(content, store_ids):
     current = [dict(row) for row in content["stores"] if row["store_id"] in allowed]
     dates = {key: content[key] for key in ("activity_date", "ranking_date", "month_start", "snapshot_at",
                                           "backfill_only", "product_scope") if key in content}
-    return dates | DailyRollup.summarize(current)
+    return dates | DailyRollup.summarize(current, coverage=content.get("metric_store_counts"))
 
 
 class DailyRollup:
@@ -135,6 +136,7 @@ class DailyRollup:
         self.source = source
         self.cutoff = None
         self.rolling = RollingReport(self.end)
+        self.coverage = DailyCoverage()
         self.backfill = False
         self.pool = {}
         self.month_start = (self.end - 2 * DAY).replace(day=1)
@@ -150,12 +152,13 @@ class DailyRollup:
             self.names[fact.store_id] = name or fact.store_id
             self._observe(fact)
 
-    def _observe(self, fact, *, first_follow=None, limits=None):
+    def _observe(self, fact, *, credit=None):
         add_snapshot(self.today[fact.store_id], fact, self.pool.get(fact.assignment_round_id),
-                     self.cutoff, self.end, self.month_start, first_follow=first_follow, limits=limits)
+                     self.cutoff, self.end, self.month_start,
+                     credit=fact.verification_numerator if credit is None else credit)
 
     @staticmethod
-    def add_batch(rollups, session, values, facts, deadlines):
+    def add_batch(rollups, session, values, facts, deadlines, flags):
         # A partition holds at most 500 rounds. Never load notes or operator identities.
         # Apply the same partition as the clue dashboard, without narrowing its shared publication.
         values = [row for row in values if (fact := facts.get(row["assignment_round_id"])) and fact.is_jingcheng]
@@ -171,13 +174,15 @@ class DailyRollup:
             fact = facts[rid]
             valid = sorted(actions[key] for key in fact.follow_any_record_ids)
             for daily in rollups:
+                daily.coverage.observe(fact, flags[rid], end=daily.end, month_start=daily.month_start,
+                                       snapshot=daily.cutoff is not None)
                 if daily.cutoff:
                     daily.rolling.observe(fact)
-                    daily._observe(fact, first_follow=valid[0][0] if valid else None, limits=deadlines[rid])
+                    daily._observe(fact, credit=flags[rid].verification_numerator)
                 if daily.cutoff or fact.assigned_at < daily.end:
                     daily.names[fact.store_id] = row["assigned_store_name"] or fact.store_id
                 if fact.assigned_at < daily.end:
-                    daily.add(fact, valid, deadlines[rid][0])
+                    daily.add(fact, valid, deadlines[rid])
 
     def add(self, fact, valid, deadline):
         store = fact.store_id
@@ -227,12 +232,14 @@ class DailyRollup:
                     continue
                 name, path = roster.get(store_id, (self.names.get(store_id, store_id), ""))
                 rows.append(dict(counts, store_id=store_id, name=name or store_id, region=path))
-        return self.summarize(current, prior) | {
+        coverage = self.coverage.buckets() or None
+        return self.summarize(current, prior, coverage=coverage) | {
+            "metric_store_counts": coverage,
             "product_scope": "jingcheng", "ranking_date": (self.day - 2 * DAY).isoformat(),
             "month_start": self.month_start.date().isoformat(), "activity_date": (self.day - DAY).isoformat()}
 
     @staticmethod
-    def summarize(current, prior=None):
+    def summarize(current, prior=None, *, coverage=None):
         _rank(current)
         paths = defaultdict(list)
         baseline = defaultdict(list)
@@ -243,14 +250,14 @@ class DailyRollup:
                     grouped[depth, " / ".join(parts[:depth])].append(row)
         levels = {1: [], 2: [], 3: []}
         for depth, path in sorted(paths.keys() | baseline.keys()):
-            entry = dict(_total(paths[depth, path]), region=path)
+            entry = dict(_total(paths[depth, path], coverage), region=path)
             if prior is not None:
                 entry["previous"] = _total(baseline[depth, path])
             levels[depth].append(entry)
         for rows in levels.values():
             _rank(rows, "region")
             rows.sort(key=lambda r: (-r["overdue"], -r["todo"], -r["assigned"], r["region"]))
-        summary = {"stores": current, "total": _total(current),
+        summary = {"stores": current, "total": _total(current, coverage),
                    "centers": levels[1], "districts": levels[2], "regions": levels[3]}
         if prior is not None:
             summary["previous"] = _total(prior)

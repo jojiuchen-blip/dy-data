@@ -147,7 +147,7 @@ def organization_owners(stores, rows):
     return result
 
 
-def match_recipients(stores, rows, source_date, lead_store_counts):
+def match_recipients(stores, rows, source_date, lead_store_counts, coverage=None):
     """Build the mailing list and ranking together from the same confirmed stores."""
     by_code = defaultdict(list)
     owners = defaultdict(set)
@@ -211,7 +211,7 @@ def match_recipients(stores, rows, source_date, lead_store_counts):
     # Version only the reconciliation fields. Unrelated phone or style changes are immaterial.
     version = sha256(json.dumps([source_date, rows], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     result = dict(version=version, source_date=source_date, branches=sorted(branches), managers=sorted(managers),
-                  matched=len(confirmed), missing=missing, issues=issues, mail=mail_summary(confirmed))
+                  matched=len(confirmed), missing=missing, issues=issues, mail=mail_summary(confirmed, coverage))
     candidate_ids = {store["store_id"] for store in candidates}
     return with_impact(result, (group for group in lead_store_counts if not candidate_ids.isdisjoint(group[0])))
 

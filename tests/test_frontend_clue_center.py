@@ -299,9 +299,9 @@ def test_clue_followup_detail_modal_scrolls_on_mobile() -> None:
     ]
     tablet_rules = styles_source[
         styles_source.index("@media (max-width: 920px)") :
-        styles_source.index("@media (max-width: 640px)")
+        styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)"))
     ]
-    mobile_rules = styles_source[styles_source.index("@media (max-width: 640px)") :]
+    mobile_rules = styles_source[styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)")) :]
     mobile_detail_rules = mobile_rules[
         mobile_rules.index(".clue-followup-detail {") :
         mobile_rules.index(".clue-detail-modal__header")
@@ -489,7 +489,7 @@ def test_clue_dashboard_metrics_use_current_business_labels() -> None:
             'label="可跟进线索"',
             'label="24小时跟进率"',
             'label="累计跟进率（辅助）"',
-            'label="核销率"',
+            'label="线索核销率（考核）"',
             'label="抖音核销量（非考核）"',
         ],
     )
@@ -500,7 +500,7 @@ def test_clue_dashboard_metrics_use_current_business_labels() -> None:
     assert "overview.self_store_verify_rate" not in metric_section
     assert "metricsWarming" in metric_section
     assert '"暂不可用"' in metric_section
-    assert 'overviewPublication.taskMetricsContract !== "clue-task-v3"' in source
+    assert 'overviewPublication.taskMetricsContract !== "clue-task-v4"' in source
 
 
 def test_clue_center_splits_dashboard_and_detail_routes() -> None:
@@ -669,7 +669,7 @@ def test_mobile_shell_does_not_reserve_empty_desktop_topbar_space() -> None:
     styles_source = read_source("styles.css")
     mobile_shell_rules = styles_source[
         styles_source.index("@media (max-width: 920px)") :
-        styles_source.index("@media (max-width: 640px)")
+        styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)"))
     ]
     topbar_rules = mobile_shell_rules[
         mobile_shell_rules.index(".workspace-topbar") :
@@ -711,7 +711,7 @@ def test_shell_data_table_header_uses_container_sticky_contract() -> None:
     ]
     mobile_shell_rules = styles_source[
         styles_source.index("@media (max-width: 920px)") :
-        styles_source.index("@media (max-width: 640px)")
+        styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)"))
     ]
 
     assert "--workspace-topbar-height: 58px;" in root_rules
@@ -763,7 +763,7 @@ def test_detail_pages_use_fixed_data_workspace_with_inner_table_scroll() -> None
     ]
     mobile_rules = styles_source[
         styles_source.index("@media (max-width: 920px)") :
-        styles_source.index("@media (max-width: 640px)")
+        styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)"))
     ]
 
     assert "dataWorkspacePaths.has(currentPath)" in shell_source
@@ -825,7 +825,7 @@ def test_detail_filters_use_compact_single_row_desktop_contract() -> None:
         styles_source.index("\n.filter-field {")
     ]
     mobile_rules = styles_source[
-        styles_source.index("@media (max-width: 640px)") :
+        styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)")) :
         styles_source.index(".feedback-summary-row,")
     ]
 
@@ -847,7 +847,7 @@ def test_mobile_clue_filter_panel_has_visible_collapse_action() -> None:
         styles_source.index(".ui-button.clue-filter-collapse-mobile {") :
         styles_source.index("\n.filter-field {")
     ]
-    mobile_phone_rules = styles_source[styles_source.index("@media (max-width: 640px)") :]
+    mobile_phone_rules = styles_source[styles_source.index("@media (max-width: 640px)", styles_source.index("@media (max-width: 920px)")) :]
     mobile_collapse_rules = mobile_phone_rules[
         mobile_phone_rules.index(".ui-button.clue-filter-collapse-mobile {") :
         mobile_phone_rules.index(".clue-table-view")

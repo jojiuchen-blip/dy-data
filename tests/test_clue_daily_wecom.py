@@ -29,6 +29,8 @@ def _paid(s, oid, *states, poi=None, days=1, status="2", scope="精诚养车"):
     _order(s, oid, scope=scope, product_type="其他" if scope == "精诚养车" else "精诚养车")
     row = s.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == oid))
     row.pay_time, row.order_status, row.intention_poi_id = MIDNIGHT - timedelta(days=days), status, poi
+    row.owner_account_id = {"multi": "B", "instant": "B", "sale": "A", "nolead": "C",
+                            "old": "A", "new": "A", "no-pay": "A"}.get(oid)
     row.source_observed_at = row.pay_time
     for i, state in enumerate(states):
         s.add(RawDouyinOrderCoupon(order_id=oid, raw_order_id=row.id, coupon_id=f"{oid}-{i}",
@@ -39,13 +41,15 @@ def _paid(s, oid, *states, poi=None, days=1, status="2", scope="精诚养车"):
 def _observe(model, oid, sid, hours, followed=0, verified=0):
     model.observe(SimpleNamespace(order_id=oid, store_id=sid, assigned_at=MIDNIGHT - timedelta(hours=hours),
                                   assignment_round_id=f"{oid}-{hours}", verification_numerator=verified,
-                                  follow_any_numerator=followed))
+                                  follow_denominator=1, follow_any_numerator=followed))
 
 
 def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     s = db_session
     _ready(s)
     s.add_all(DimStorePoiMapping(poi_id=f"p{x}", store_id=x) for x in ROSTER)
+    from apps.api.dy_api.models import DimAwemeAccount
+    s.add_all(DimAwemeAccount(account_id=x, store_id=x, binding_status="active") for x in ROSTER)
     window = rolling.RollingReport(END)
     _observe(window, "multi", "B", 5)
     _observe(window, "multi", "A", 12, followed=1, verified=1)
@@ -59,7 +63,7 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     _paid(s, "nolead", "available", "closed", poi="pC")
     _paid(s, "without-store", "available")
     _paid(s, "no-pay", "verified", status="101")
-    _paid(s, "void", "closed", "cancelled")
+    _paid(s, "void", "closed", "cancelled", status="101")
     _paid(s, "old", "verified", days=30.1)
     _paid(s, "new", "verified", days=0)
     _paid(s, "other", "available", scope="其他")
@@ -72,10 +76,10 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     assert summary["window_start"] == "2026-11-23" and summary["window_end"] == "2026-12-22"
     assert summary["total"] == dict(leads=2, followed=1)
     assert summary["centers"]["甲"] == dict(leads=1, followed=1)
-    assert summary["orders_30d"] == dict(total=5, verified=1, refunded=1, open=3)
+    assert summary["orders_30d"] == dict(total=4, verified=1, refunded=1, open=2)
     assert summary["orders_30d_unmapped"]["total"] == 1
-    assert summary["orders_30d_centers"]["甲"] == dict(total=2, verified=1, refunded=1, open=0)
-    assert summary["orders_30d_centers"]["乙"]["open"] == 1
+    assert summary["orders_30d_centers"]["甲"] == dict(total=1, verified=0, refunded=1, open=0)
+    assert summary["orders_30d_centers"]["乙"] == dict(total=2, verified=1, refunded=0, open=1)
     assert summary["orders_30d_centers"]["丙"]["open"] == 1
     assert set(summary["ranks"]["districts"]) == {"甲 / 同名", "乙 / 同名", "丙 / 北"}
     assert "multi" not in json.dumps(summary)
@@ -118,7 +122,7 @@ def _img_edition(s, revision=1):
     edition = _edition(s, revision=revision)
     example = sample()
     data = example["wecom_v33"]
-    data.update(window_start="2026-11-23", window_end="2026-12-22", source="ready", unmapped_leads=0)
+    data.update(metric_scope=2, window_start="2026-11-23", window_end="2026-12-22", source="ready", unmapped_leads=0)
     edition.content = edition.content | {
         "wecom_v33": data, "snapshot_at": END.replace(hour=8, minute=51).isoformat(),
         "centers": example["centers"], "districts": example["districts"],

@@ -127,7 +127,7 @@ STORE_FINANCE_RANKING_BASES = {
 }
 DOUYIN_RANKING_LEVELS = {"group", "service_center", "district", "area", "store"}
 DOUYIN_RANKING_SORT_FIELDS = {"order_count", "order_average", "follow_24h_rate", "follow_any_rate",
-                            "verification_rate", "self_store_verification_count"}
+                            "verification_rate", "order_verification_rate", "self_store_verification_count"}
 DOUYIN_RANKING_DEFINITIONS = [
     {
         "key": "order_count",
@@ -142,17 +142,22 @@ DOUYIN_RANKING_DEFINITIONS = [
     {
         "key": "follow_24h_rate",
         "label": "抖音线索24小时有效跟进率",
-        "description": "精诚养车商品对应的正式分配线索中，分配后24小时内存在系统跟进记录的数量除以正式分配数量。",
+        "description": "门店按本轮分配、管理层按首次正式分配起算24小时。管理层在辖区内按订单去重，转派不重置计时。",
     },
     {
         "key": "verification_rate",
-        "label": "核销率",
-        "description": "按实际核销时间匹配有效承接轮次的本店核销任务数除以实际接收任务数。",
+        "label": "线索核销率（考核）",
+        "description": "有效轮次内自店核销，整条线索关闭后回原承接店可补计。一单最多一次，门店按接收轮次，管理层按辖区内订单去重。",
+    },
+    {
+        "key": "order_verification_rate",
+        "label": "订单核销率（非考核）",
+        "description": "销售归属订单中已核销的比例，含未进入线索池的订单。",
     },
     {
         "key": "follow_any_rate",
         "label": "累计跟进率（辅助）",
-        "description": "本轮有效期间有有效人工提交的任务数除以跟进任务分母。",
+        "description": "与24小时跟进率共用分母，计入超过24小时的有效提交。",
     },
     {
         "key": "self_store_verification_count",
@@ -646,7 +651,7 @@ def douyin_ranking(
             from apps.api.dy_api.dashboard_publications.ranking import read_report
             with publication_read(session, "douyin-ranking", publication_id) as publication:
                 data = read_report(session, publication.id, **report_filters,
-                    legacy_contract=publication.task_metrics_contract != "clue-task-v1")
+                    legacy_contract=publication.task_metrics_contract != "clue-task-v2")
     except ValueError as exc:
         session.rollback()
         _raise_reporting_error(request, status.HTTP_422_UNPROCESSABLE_ENTITY, "INVALID_RANKING_FILTER", str(exc))
@@ -667,7 +672,7 @@ def export_douyin_ranking(
     period_start: date = Query(alias="periodStart"),
     period_end: date = Query(alias="periodEnd"),
     levels: str = Query(default="group"),
-    metrics: str = Query(default="order_average,follow_24h_rate,verification_rate"),
+    metrics: str = Query(default="order_average,follow_24h_rate,verification_rate,order_verification_rate"),
     group_name: str | None = Query(default=None, alias="groupName"),
     service_center_name: str | None = Query(default=None, alias="serviceCenterName"),
     district_name: str | None = Query(default=None, alias="districtName"),
@@ -717,7 +722,7 @@ def export_douyin_ranking(
             with publication_read(session, "douyin-ranking", publication_id) as publication:
                 def published_reader(read_session, **filters):
                     return {**read_report(read_session, publication.id, **filters,
-                                        legacy_contract=publication.task_metrics_contract != "clue-task-v1"),
+                                        legacy_contract=publication.task_metrics_contract != "clue-task-v2"),
                             "publication": publication.meta()}
                 content = build_ranking_workbook(
                     session, levels=selected_levels, metrics=selected_metrics,

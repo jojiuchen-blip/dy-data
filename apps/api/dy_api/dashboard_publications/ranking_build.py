@@ -18,6 +18,8 @@ from apps.api.dy_api.ranking_identity import OrderAttributionIndex
 from apps.api.dy_api.ranking_history import load_confirmed_aliases, restore_missing_poi
 from apps.api.dy_api.clue_task_metrics import load_clue_task_facts
 from apps.api.dy_api.ranking_legacy_followup import bulk_evaluate_legacy_ranking_followup
+from .metric_scope import report_flags
+from ..clue_task_metrics_sources import load_effective_verifications
 from apps.api.dy_api.dashboard_publications.verifications import build as build_verifications, self_store_verifications
 from apps.api.dy_api.ranking_schema_v1 import eligibility, lead_bindings, org_history
 from apps.api.dy_api.ranking_snapshots import utc
@@ -101,6 +103,36 @@ def _membership_order_ids(session, order_ids, skus, products):
     return members
 
 
+def sales_index(session, cutoff):
+    """One sales-attribution policy for dashboard and daily publications."""
+    poi_rows = list(session.execute(select(DimStorePoiMapping.poi_id, DimStorePoiMapping.store_id).limit(DIMENSION_LIMIT + 1)))
+    if len(poi_rows) > DIMENSION_LIMIT:
+        raise ValueError("榜单POI维度超过构建上限，请核对门店映射")
+    unique_pois = _unique_poi_stores(poi_rows)
+    accounts = _dimensions(session, select(DimAwemeAccount))
+    bindings = _dimensions(session, select(RawAwemeBinding))
+    owner_index = OrderAttributionIndex(accounts=accounts, bindings=bindings, poi_to_store=poi_rows)
+    confirmed = load_confirmed_aliases(session, accounts, bindings, poi_rows, DIMENSION_LIMIT, cutoff)
+    return owner_index, confirmed, unique_pois
+
+
+def sales_owner(order, owner_index, confirmed):
+    owner = owner_index.resolve(occurred_at=utc(order.sale_time or order.pay_time),
+        owner_account_id=order.owner_account_id, owner_douyin_uid=order.owner_douyin_uid,
+        owner_account_name=order.owner_account_name)
+    return restore_missing_poi(owner, confirmed, order)
+
+
+def sold_orders(cutoff):
+    sale_time = func.coalesce(RawDouyinOrder.sale_time, RawDouyinOrder.pay_time)
+    return select(RawDouyinOrder).where(sale_time <= cutoff,
+        or_(RawDouyinOrder.order_status.is_(None), RawDouyinOrder.order_status != "101"),
+        or_(RawDouyinOrder.source_observed_at.is_(None), RawDouyinOrder.source_observed_at <= cutoff),
+    ).options(load_only(RawDouyinOrder.id, RawDouyinOrder.order_id, RawDouyinOrder.sku_id,
+        RawDouyinOrder.sale_time, RawDouyinOrder.pay_time, RawDouyinOrder.owner_account_id,
+        RawDouyinOrder.owner_douyin_uid, RawDouyinOrder.owner_account_name))
+
+
 def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, Any]:
     """Freeze all observed history in bounded batches without committing.
 
@@ -143,33 +175,23 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
     sku_rules = _dimensions(session, select(DimSkuProductRule).where(DimSkuProductRule.product_scope == "精诚养车"))
     skus = {row.sku_id for row in sku_rules}
     products = skus | {row.product_id for row in sku_rules if row.product_id}
-    poi_rows = list(session.execute(select(DimStorePoiMapping.poi_id, DimStorePoiMapping.store_id).limit(DIMENSION_LIMIT + 1)))
-    if len(poi_rows) > DIMENSION_LIMIT:
-        raise ValueError("榜单POI维度超过构建上限，请核对门店映射")
-    unique_pois = _unique_poi_stores(poi_rows)
-    accounts = _dimensions(session, select(DimAwemeAccount))
-    bindings = _dimensions(session, select(RawAwemeBinding))
-    owner_index = OrderAttributionIndex(accounts=accounts, bindings=bindings, poi_to_store=poi_rows)
-    confirmed = load_confirmed_aliases(session, accounts, bindings, poi_rows, DIMENSION_LIMIT, cutoff)
-    sale_time = func.coalesce(RawDouyinOrder.sale_time, RawDouyinOrder.pay_time)
+    owner_index, confirmed, unique_pois = sales_index(session, cutoff)
     order_count, last_id = 0, None
     while True:
-        statement = select(RawDouyinOrder).where(sale_time <= cutoff).order_by(RawDouyinOrder.id).limit(BATCH_SIZE).options(load_only(
-            RawDouyinOrder.id, RawDouyinOrder.order_id, RawDouyinOrder.sku_id, RawDouyinOrder.sale_time,
-            RawDouyinOrder.pay_time, RawDouyinOrder.owner_account_id, RawDouyinOrder.owner_douyin_uid, RawDouyinOrder.owner_account_name))
+        statement = sold_orders(cutoff).order_by(RawDouyinOrder.id).limit(BATCH_SIZE)
         if last_id is not None:
             statement = statement.where(RawDouyinOrder.id > last_id)
         batch = list(session.scalars(statement))
         if not batch:
             break
         values = []
+        verified = load_effective_verifications(session, [order.order_id for order in batch], observed_through=cutoff)
         for order in batch:
             at = utc(order.sale_time or order.pay_time)
-            owner = owner_index.resolve(occurred_at=at, owner_account_id=order.owner_account_id,
-                owner_douyin_uid=order.owner_douyin_uid, owner_account_name=order.owner_account_name)
-            owner = restore_missing_poi(owner, confirmed, order)
+            owner = sales_owner(order, owner_index, confirmed)
             values.append(dict(publication_id=publication_id, order_id=order.order_id, occurred_at=at,
-                store_id=owner.store_id, is_jingcheng=order.sku_id in skus,
+                store_id=owner.store_id, order_verified=int(bool(verified.get(order.order_id))),
+                is_jingcheng=order.sku_id in skus,
                 reason=None if owner.store_id else owner.reason, historical_unverified=owner.historical_period_unverified))
         session.execute(frozen.orders.insert(), values)
         order_count += len(values)
@@ -222,6 +244,7 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
             pinned.update({row["lead_key"]: row for row in session.execute(select(frozen.lead_bindings).where(
                 frozen.lead_bindings.c.lead_key.in_(lead_keys))).mappings()})
         facts = load_clue_task_facts(session, {row.order_id for row in rows}, observed_through=cutoff)
+        flags = report_flags(facts)
         legacy_follow = bulk_evaluate_legacy_ranking_followup(session, {row.order_id for row in rows},
             round_rows=rows, observed_through=cutoff)
         legacy_verify = _verification_by_store(session, {row.order_id for row in rows}, unique_pois, cutoff)
@@ -242,7 +265,8 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
                 self_verified=int(legacy_verified_at is not None and legacy_verified_at >= at),
                 task_follow_24h_numerator=metric.follow_24h_numerator,
                 task_follow_any_numerator=metric.follow_any_numerator,
-                task_verification_numerator=metric.verification_numerator,
+                management_follow_24h=flags[row.assignment_round_id].management_follow_24h,
+                task_verification_numerator=flags[row.assignment_round_id].verification_numerator,
                 follow_denominator=metric.follow_denominator, verification_denominator=metric.verification_denominator,
                 under_observation=legacy.under_observation, task_under_observation=metric.under_observation,
                 first_assignment_changed=bool(binding and utc(binding["first_assigned_at"]) != utc(earliest_at))))

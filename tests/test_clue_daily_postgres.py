@@ -94,13 +94,19 @@ def test_postgres_rolling_publication_with_coupon_and_concurrent_claims(full_pg_
         session.add(DimStoreOrgAssignment(service_store_code="A", service_center_name="中心",
                                          district_name="大区", area_name="一区", service_store_name="模拟门店"))
         _active(session, "single", result="appointment")
+        from apps.api.dy_api.models import DimAwemeAccount, RawDouyinOrder
+        from test_clue_task_metrics import _verify
         _paid(session, "no-lead", "verified", "refunded")
+        session.add(DimAwemeAccount(account_id="seller", store_id="A", binding_status="active"))
+        session.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "no-lead")).owner_account_id = "seller"
+        _verify(session, order_id="no-lead", coupon_id="no-lead-0", hour=36*24 + 1)
         session.commit()
     assert run_tick(factory, {"clue-overview": clues.build}, now=NOW, snapshot=True) == {"clue-overview": "published"}
     with factory() as session:
         edition = report.latest(session, DAY)
         stats = edition.content["wecom_v33"]
-        assert stats["orders_30d"] == stats["orders_30d_unmapped"] == dict(total=1, verified=1, open=0, refunded=0)
+        assert stats["orders_30d_unmapped"]["total"] == 0
+        assert stats["orders_30d"] == dict(total=1, verified=1, open=0, refunded=0)
         assert stats["total"] == dict(leads=1, followed=1)
         assert stats["ranks"]["centers"] == {"中心": 1}
         doc = delivery.preview(edition, "live", [])

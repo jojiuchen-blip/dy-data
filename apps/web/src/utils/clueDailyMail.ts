@@ -83,7 +83,7 @@ function rankingTable(report: DailyReport, rows: MailRow[]) {
 }
 
 export function mailSubject(report: DailyReport) {
-  if (report.snapshot_at) return `线索日报｜${report.activity_date} 精诚养车 · 账号激活、线索跟进与自店核销`;
+  if (report.snapshot_at) return `线索日报｜${report.activity_date} 精诚养车 · 账号激活、线索跟进与线索核销`;
   return `线索日报｜${report.activity_date} 精诚养车 · 门店执行情况与 24 小时跟进排名`;
 }
 

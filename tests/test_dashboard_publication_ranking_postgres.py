@@ -92,14 +92,17 @@ def test_sql_aggregates_before_hydration_at_scale(pg):
             event.remove(pg, "before_cursor_execute", inspect_sql)
             event.remove(pg, "after_cursor_execute", record_rows)
         assert report["totals"]["order_count"] == 100000
-        assert report["totals"]["follow_denominator"] == 100000
-        assert report["totals"]["verification_denominator"] == 100000
+        store_a = next(row for row in report["rows"] if row["key"] == "A")
+        assert store_a["follow_denominator"] == store_a["verification_denominator"] == 100000
+        assert report["totals"]["follow_denominator"] == 50000
+        assert report["totals"]["verification_denominator"] == 50000
         assert report["totals"]["verification_numerator"] == 50000
         assert report["totals"]["self_store_verification_count"] == 1
         assert report["totals"]["store_count"] == 2
-        assert max(returned_rows, default=0) <= 4
+        # Two store rows, two quality rows and one scoped, independently deduplicated total.
+        assert max(returned_rows, default=0) <= 5
         assert len(statements) <= 12
-        assert plans and all(item[0]["Plan"]["Actual Rows"] <= 4 for item in plans)
+        assert plans and all(item[0]["Plan"]["Actual Rows"] <= 5 for item in plans)
         started = perf_counter()
         ranking.read_report(session, "pub", period_start=START, period_end=END, level="store")
         plain_elapsed = perf_counter() - started

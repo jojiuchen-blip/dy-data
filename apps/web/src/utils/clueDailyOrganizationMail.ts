@@ -63,7 +63,7 @@ function workload(row: DailyCounts) {
 }
 
 function rates(row: DailyCounts) {
-  return `24 小时跟进率 ${ratio(row.numerator, row.denominator)}，累计跟进率 ${ratio(row.cumulative, row.denominator)}，轮次内自店核销率 ${ratio(row.verified, row.received)}`;
+  return `24 小时跟进率 ${ratio(row.numerator, row.denominator)}，累计跟进率 ${ratio(row.cumulative, row.denominator)}，近30天线索核销率（考核） ${ratio(row.verified, row.received)}`;
 }
 
 function activation(group: Group) {
@@ -186,7 +186,7 @@ function followTable(groups: Group[], rows: MailRow[]) {
   }
   const header = tableStart([[7, "层级<br>名次"], [24, "组织及责任人 / 门店"], [7, "昨日<br>下发"],
     [11, "其中已跟<br>待首跟 / 结束"], [13, "有效待办<br>首跟 / 续跟 / 未联"], [9, "24h 内到期<br>另有预约"],
-    [11, "24h 跟进率<br>已跟 / 样本"], [9, "累计<br>跟进率"], [9, "轮次内<br>自店核销率"]], [1], 992);
+    [11, "24h 跟进率<br>已跟 / 样本"], [9, "累计<br>跟进率"], [9, "线索核销率<br>近30天 · 考核"]], [1], 992);
   const groupRows = groups.map(({ data, path, name, owner, label, level }) => {
     const tint = [paper, wash, warm, paper][level];
     const parent = path.split(" / ").slice(0, -1).join(" / ");
@@ -237,7 +237,7 @@ function followSummary(report: DailyReport, rows: MailRow[], scope: MailScope) {
   const fields = [
     ["昨日下发", count(t.assigned) + " 轮", `已跟进 ${count(t.asof_followed)}，待首跟 ${count(t.asof_pending)}，已结束未跟 ${count(t.asof_ended)}。昨日实际跟进 ${count(t.actions)} 次，覆盖 ${count(t.tasks)} 轮，首跟超时 ${count(t.overdue)} 轮。`],
     ["有效待办", count(t.todo) + " 轮", `待首跟 ${count(t.waiting_first)}，续跟 ${count(t.waiting_more)}，未联系上 ${count(t.waiting_contact)}。24 小时内到期 ${count(t.due_soon)} 轮，另有预约 ${count(t.open_appointments)} 轮。`],
-    ["同批累计跟进率", ratio(t.cumulative, t.denominator), `${report.ranking_date} 下发，24 小时跟进率 ${ratio(t.numerator, t.denominator)}。2026 年 9 月以来轮次内自店核销率 ${ratio(t.verified, t.received)}。`],
+    ["同批累计跟进率", ratio(t.cumulative, t.denominator), `${report.ranking_date} 下发，24 小时跟进率 ${ratio(t.numerator, t.denominator)}。近 30 天线索核销率（考核） ${ratio(t.verified, t.received)}。`],
   ];
   const columns = fields.map(([label, value, detail], i) =>
     `<div class="dy149-report-row" style="display:inline-block;box-sizing:border-box;width:33.33%;padding:0 16px;vertical-align:top;${i ? "border-left:1px solid " + line : ""}">` +
@@ -249,7 +249,7 @@ function followSummary(report: DailyReport, rows: MailRow[], scope: MailScope) {
     `<span class="dy149-meta">昨日有新分配且邮箱已核对的门店。按 ${esc(report.ranking_date)} 下发批次的 24 小时跟进率排名，同分并列。${noSample ? count(noSample) + " 家无样本不排名。" : ""}</span></div>` +
     `<details style="font-size:13px;color:${graphite};margin-top:4px"><summary style="cursor:pointer">查看参榜门店合计与统计口径</summary>` +
     `<p>参榜门店${progress(scope.total)}。${rates(scope.total)}。</p>` +
-    `<p>待办包含往日仍有效的任务。累计跟进率沿用同一批次。自店核销限本轮有效期内在接收门店完成，不含跨店和关单后补计。</p></details>`;
+    `<p>待办包含往日仍有效的任务。累计跟进率沿用同一批次。门店按接收轮次统计，从本轮分配计时。管理层按辖区内订单去重，从首次分配计时，转派不重置。线索核销计有效轮次内自店核销，整条线索关闭后回原承接店可补计，一单最多一次。</p></details>`;
 }
 
 export function organizationMail(report: DailyReport, scope: MailScope, rows: MailRow[]) {
@@ -269,7 +269,7 @@ export function organizationMail(report: DailyReport, scope: MailScope, rows: Ma
     ["潜在影响", `当前未激活门店中，${count(t.inactive_new_stores)} 家昨日共分到 ${count(t.inactive_assigned)} 轮线索。全部未激活门店仍有 ${count(t.inactive_todo)} 轮有效待办。两项可能重叠，不代表实际流失。`],
     ["昨日下发进度", `${progress(t)}。昨日实际跟进 ${count(t.actions)} 次，覆盖 ${count(t.tasks)} 轮，首跟超时 ${count(t.overdue)} 轮。`],
     ["当前有效待办", `${workload(t)}。含此前下发的有效任务，请优先处理即将到期的线索。`],
-    [`${report.ranking_date} 下发批次`, `24 小时跟进率 ${ratio(t.numerator, t.denominator)}，同批累计跟进率 ${ratio(t.cumulative, t.denominator)}。2026 年 9 月以来轮次内自店核销率 ${ratio(t.verified, t.received)}，不含跨店和关单后补计。`],
+    [`${report.ranking_date} 下发批次`, `24 小时跟进率 ${ratio(t.numerator, t.denominator)}，同批累计跟进率 ${ratio(t.cumulative, t.denominator)}。近 30 天线索核销率（考核） ${ratio(t.verified, t.received)}，整条线索关闭后回原承接店可补计。`],
   ];
   const paragraphText = paragraphs.map(pair => pair.join("　"));
   const first = "01　区域账号激活";
@@ -290,7 +290,7 @@ export function organizationMail(report: DailyReport, scope: MailScope, rows: Ma
     `其中 ${count(t.inactive_new_stores)} 家昨日分到 <strong>${count(t.inactive_assigned)} 轮</strong>线索，全部未激活门店仍有 <strong>${count(t.inactive_todo)} 轮</strong>有效待办。` +
     `<small> 两项可能重叠，不代表实际流失。</small></div>` +
     activationDetails(areas, parents) + `</section><section id="follow-board" class="section" data-component="comparison-table">` +
-    heading("02", "线索下发与跟进", "中心、大区、区域按全部门店汇总。线索按分配轮次统计，跟进表现按 24 小时跟进率筛选。") +
+    heading("02", "线索下发与跟进", "昨日下发按轮次统计。跟进率和线索核销率在门店按轮次统计，在中心、大区、区域按辖区内订单去重。") +
     followSummary(report, rows, scope) + followTable(groups, rows) + "</section></div>";
   return { paragraphs, plain, html, groups, areas, ranking, rankSummary };
 }

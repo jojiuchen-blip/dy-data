@@ -121,7 +121,7 @@ def _operations(data):
            f"24 小时内到期 {t['due_soon']}，昨日无新增仍有待办 {t['existing_only']} 家\n"
            f"{rank_day} 下发 · 24 小时跟进率 {_percent(t['numerator'], t['denominator'])}，"
            f"累计跟进率 {_percent(t['cumulative'], t['denominator'])}\n"
-           f"9 月以来轮次内自店核销率 {_percent(t['verified'], t['received'])}\n"
+           f"近 30 天线索核销率（考核） {_percent(t['verified'], t['received'])}\n"
            f"昨日实际跟进 {t['actions']} 次 / {t['tasks']} 轮，首跟超时 {t['overdue']} 轮")
     for key, label in (("due_soon", "待办即将到期"), ("overdue", "昨日首跟超时")):
         focus = max(data["regions"], key=lambda r: r[key], default=None)
@@ -138,7 +138,7 @@ def _operations(data):
                    f"待办 {row['todo']}（首跟 {row['waiting_first']} 续跟 {row['waiting_more']} 未联 {row['waiting_contact']}）"
                    f"将到期 {row['due_soon']} 超时 {row['overdue']}\n"
                    f"24h {_percent(row['numerator'], row['denominator'])} · 累计 {_percent(row['cumulative'], row['denominator'])} · "
-                   f"自店核销 {_percent(row['verified'], row['received'])}")
+                   f"线索核销率 {_percent(row['verified'], row['received'])}")
 
 
 def _legacy_blocks(data):

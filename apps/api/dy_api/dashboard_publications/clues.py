@@ -13,6 +13,7 @@ from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Index, Integer,
                         literal, literal_column, or_, select)
 from sqlalchemy.orm import Session
 
+from .metric_scope import aggregate_tasks, report_flags
 from .schema import metadata
 from .verifications import self_store_verifications
 from ..clue_product_scope import scope_predicate
@@ -34,6 +35,7 @@ rounds = Table(
     Column("active_clue", Integer, nullable=False), Column("followed_clue", Integer, nullable=False),
     Column("successful_follow_clue", Integer, nullable=False), Column("self_store_verified_clue", Integer, nullable=False),
     Column("pending_reassign_clue", Integer, nullable=False),
+    Column("management_follow_24h", Integer, nullable=False, server_default="0"),
     *(Column(name, Integer, nullable=False, server_default="0") for name in TASK_FIELDS),
     Index("ix_pub_clues_store_date", "publication_id", "assigned_store_id", "assigned_at", "order_id"),
     Index("ix_pub_clues_date_product", "publication_id", "assigned_at", "product_type"),
@@ -120,23 +122,24 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> dict[str, 
         source.c.assigned_at <= _bind_time(session, cutoff), source.c.assigned_store_id.is_not(None),
         source.c.assigned_store_id != "")
     if rollups:
-        query = query.add_columns(func.coalesce(source.c.first_sla_expires_at, source.c.expires_at),
-                                  source.c.protection_expires_at, source.c.auto_expiry_enabled)
-    base_columns = [name for name in rounds.c.keys() if name not in TASK_FIELDS]
+        query = query.add_columns(func.coalesce(source.c.first_sla_expires_at, source.c.expires_at))
+    base_columns = [name for name in rounds.c.keys() if name not in TASK_FIELDS and name != "management_follow_24h"]
     row_count = 0
     for batch in session.execute(query.execution_options(yield_per=500)).partitions(500):
         values = [dict(zip(base_columns, row)) for row in batch]
         facts = load_clue_task_facts(session, {row["order_id"] for row in values}, observed_through=cutoff)
+        flags = report_flags(facts)
         if rollups:
             DailyRollup.add_batch(rollups, session, values, facts,
-                                  {value["assignment_round_id"]: (utc(row[-3]), utc(row[-2]), row[-1])
-                                   for value, row in zip(values, batch)})
+                                  {value["assignment_round_id"]: utc(row[-1])
+                                   for value, row in zip(values, batch)}, flags)
         frozen = []
         for row in values:
             fact = facts.get(row["assignment_round_id"])
             if fact is None:
                 continue
             row.update({field: getattr(fact, field) for field in TASK_FIELDS})
+            row.update(flags[row["assignment_round_id"]]._asdict())
             # Keep legacy columns unchanged for an already-running API during
             # prewarm. New task rates use only the independent integer facts.
             row.update(product_type=fact.product_type, is_jingcheng=fact.is_jingcheng)
@@ -250,17 +253,19 @@ def read(session: Session, publication_id: str, filters: dict[str, Any], *,
             "self_store_verify_rate": ratio(row["self_store_verified_clue"]), "pending_reassign_count": row["pending_reassign_clue"],
             **dict.fromkeys((*TASK_FIELDS, "received_task_count", "follow_24h_rate", "follow_any_rate",
                             "verification_rate", "self_store_verification_count"), None)}
-    metrics = dict(session.execute(select(*(func.coalesce(func.sum(rounds.c[field]), 0).label(field)
-        for field in TASK_FIELDS), func.count().label("received_task_count")).where(*clauses)).mappings().one())
+    store_view = filters.get("store_view") or filters.get("assigned_store_id") not in (None, "", "all")
+    measures = aggregate_tasks(rounds.c, store=bool(store_view))
+    metrics = dict(session.execute(select(*(value.label(field) for field, value in measures.items()),
+        func.count().label("received_task_count")).where(*clauses)).mappings().one())
     metrics = {key: int(value) for key, value in metrics.items()}
-    ratio = lambda numerator, denominator: round(numerator / denominator, 6) if denominator else 0
+    ratio = lambda numerator, denominator: round(numerator / denominator, 6) if denominator else None
     rates = {"follow_24h_rate": ratio(metrics["follow_24h_numerator"], metrics["follow_denominator"]),
         "follow_any_rate": ratio(metrics["follow_any_numerator"], metrics["follow_denominator"]),
         "verification_rate": ratio(metrics["verification_numerator"], metrics["verification_denominator"])}
-    return {"total_clues": total, "active_clues": row["active_clue"], "follow_rate": rates["follow_any_rate"],
+    return {"total_clues": total, "active_clues": row["active_clue"], "follow_rate": rates["follow_any_rate"] or 0,
             "follow_success_rate": round(row["successful_follow_clue"] / total, 4) if total else 0,
             "verified_count": metrics["verification_numerator"],
-            "self_store_verify_rate": rates["verification_rate"], "pending_reassign_count": row["pending_reassign_clue"],
+            "self_store_verify_rate": rates["verification_rate"] or 0, "pending_reassign_count": row["pending_reassign_clue"],
             **metrics, **rates, "self_store_verification_count": _self_store_count(
                 session, publication_id, filters, visible_product_types=visible_product_types)}
 

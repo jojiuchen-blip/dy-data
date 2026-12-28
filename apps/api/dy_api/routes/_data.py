@@ -4947,6 +4947,10 @@ class DashboardDataStore:
     def clue_overview(self, filters: dict[str, Any]) -> dict[str, Any]:
         """Use the same received-task facts as frozen clue/ranking publications."""
 
+        from ..dashboard_publications.metric_scope import Coverage, report_flags
+
+        store_view = filters.get("store_view") or filters.get("assigned_store_id") not in (None, "", "all")
+        coverage = Coverage()
         where_sql, params = self._clue_where(filters, include_round=True)
         product_scope = validate_product_scope(_to_str(filters.get("product_scope")) or "all")
         cutoff = datetime.now(timezone.utc)
@@ -4964,12 +4968,18 @@ class DashboardDataStore:
         """)
         for batch in self.session.execute(query, params).mappings().partitions(400):
             facts = load_clue_task_facts(self.session, {row["order_id"] for row in batch}, observed_through=cutoff)
+            scoped_flags = report_flags(facts)
             for row in batch:
                 fact = facts.get(row["assignment_round_id"])
                 if fact is None or product_scope != "all" and fact.product_scope != product_scope:
                     continue
-                for field in fields:
-                    counts[field] += getattr(fact, field)
+                credit = scoped_flags[row["assignment_round_id"]]
+                if store_view:
+                    for field in fields:
+                        counts[field] += (credit.verification_numerator if field == "verification_numerator"
+                                          else getattr(fact, field))
+                else:
+                    coverage.include(fact, credit)
                 counts["received_task_count"] += 1
                 current = row["assignment_round_id"] == row["current_assignment_round_id"]
                 flags = order_flags.setdefault(row["order_id"], [False, False, False])
@@ -4978,18 +4988,23 @@ class DashboardDataStore:
                 flags[2] |= current and (row["lead_status"] == "pending_reassign" or row["round_status"] in {
                     "failed_pending_reassign", "expired_pending_reassign",
                 })
+        if not store_view:
+            measures = coverage.counts()
+            measures["follow_24h_numerator"] = measures.pop("follow_numerator")
+            measures.pop("follow_any_denominator")
+            counts.update(measures)
         total = len(order_flags)
-        rate = lambda numerator, denominator: round(numerator / denominator, 6) if denominator else 0
+        rate = lambda numerator, denominator: round(numerator / denominator, 6) if denominator else None
         follow_24h_rate = rate(counts["follow_24h_numerator"], counts["follow_denominator"])
         follow_any_rate = rate(counts["follow_any_numerator"], counts["follow_denominator"])
         verification_rate = rate(counts["verification_numerator"], counts["verification_denominator"])
         return {
             "total_clues": total,
             "active_clues": sum(flags[0] for flags in order_flags.values()),
-            "follow_rate": follow_any_rate,
+            "follow_rate": follow_any_rate or 0,
             "follow_success_rate": _ratio(sum(flags[1] for flags in order_flags.values()), total),
             "verified_count": counts["verification_numerator"],
-            "self_store_verify_rate": verification_rate,
+            "self_store_verify_rate": verification_rate or 0,
             "pending_reassign_count": sum(flags[2] for flags in order_flags.values()),
             **counts,
             "follow_24h_rate": follow_24h_rate,

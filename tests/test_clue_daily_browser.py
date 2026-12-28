@@ -259,7 +259,7 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
         expect(mail).to_contain_text("19 家门店参报")
         expect(mail).to_contain_text("当前有效待办")
         expect(mail).to_contain_text("累计跟进率 100.0%")
-        expect(mail).to_contain_text("自店核销率 10.0%")
+        expect(mail).to_contain_text("线索核销率（考核） 10.0%")
         expect(mail).to_contain_text("模拟经理")
         expect(mail).to_contain_text("模拟督导")
         toggle = mail.get_by_role("button", name="区域激活明细 2 个区域")
@@ -349,7 +349,7 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
             text = part.get_content()
             assert "模拟督导" in text and "模拟经理" in text
             assert "@" not in re.sub(r"<style>.*?</style>", "", text, flags=re.DOTALL)
-            assert "24 小时内到期" in text and "轮次内自店核销率" in text
+            assert "24 小时内到期" in text and "线索核销率（考核）" in text
         assert all(hit.method == "GET" for hit in hits)
 
 

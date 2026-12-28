@@ -2890,7 +2890,7 @@ def test_douyin_board_dates_levels_and_auxiliary_follow(browser, vite_real_api_b
                 periodStart=query["periodStart"][0], periodEnd=query["periodEnd"][0], level=query["level"][0],
                 total=51, page=int(query["page"][0]), pageSize=50, totals=metrics,
                 rows=[dict(metrics, key="visual-group", name="第二页门店" if query["page"] == ["2"] else "测试集团", rank=51 if query["page"] == ["2"] else 1)],
-                latestObservedAt="2026-09-11T06:00:00Z", metricDefinitions={}), publication_module="douyin-ranking", task_metrics_contract="clue-task-v1"))
+                latestObservedAt="2026-09-11T06:00:00Z", metricDefinitions={}), publication_module="douyin-ranking", task_metrics_contract="clue-task-v2"))
 
         page.route("**/api/v1/dashboard/douyin-ranking?*", ranking_response)
         page.goto(f"{vite_real_api_base_url}/metrics/douyin-ranking?periodStart=2026-09-07&periodEnd=2026-09-10",

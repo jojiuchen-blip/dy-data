@@ -679,6 +679,9 @@ export interface DouyinRankingRow {
   verificationNumerator: number;
   verificationDenominator: number;
   verificationRate: number | null;
+  orderVerificationNumerator?: number | null;
+  orderVerificationDenominator?: number | null;
+  orderVerificationRate?: number | null;
   selfStoreVerificationCount?: number | null;
 }
 
@@ -699,6 +702,9 @@ export interface DouyinRankingTotals {
   verificationNumerator: number;
   verificationDenominator: number;
   verificationRate: number | null;
+  orderVerificationNumerator?: number | null;
+  orderVerificationDenominator?: number | null;
+  orderVerificationRate?: number | null;
   selfStoreVerificationCount?: number | null;
 }
 

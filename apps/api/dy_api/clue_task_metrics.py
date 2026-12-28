@@ -108,6 +108,8 @@ class ClueTaskMetric:
     closed_at: datetime | None = None
     pre_sync_follow_record_ids: tuple[str, ...] = ()
     first_valid_follow_at: datetime | None = None
+    reporting_due: datetime | None = None
+    reporting_protection: datetime | None = None
 
     @property
     def product_scope(self) -> str:
@@ -431,6 +433,8 @@ def _evaluate_order(
             under_observation=under_observation,
             follow_record_ids=tuple(item.follow_up_record_id for item in credited_24h),
             follow_any_record_ids=tuple(item.follow_up_record_id for item in credited),
+            reporting_due=row.reporting_due if row.auto_expiry else None,
+            reporting_protection=row.reporting_protection if row.auto_expiry else None,
             first_valid_follow_at=min((item.created_at for item in credited), default=None),
             closed_at=ends[row_id] if closed_by_cutoff else None,
             pre_sync_follow_record_ids=tuple(item.follow_up_record_id for item in pre_sync_follows),

@@ -20,7 +20,8 @@ from apps.api.dy_api.models import (
     RawDouyinOrderCoupon,
     RawDouyinVerifyRecord,
 )
-from apps.api.dy_api.clue_task_metrics import load_self_store_verifications, load_store_task_totals
+from apps.api.dy_api.clue_task_metrics import load_self_store_verifications, load_clue_task_facts
+from .dashboard_publications.metric_scope import Coverage, report_flags
 from apps.api.dy_api.clue_product_scope import scope_predicate, validate_product_scope
 from apps.api.dy_api.clue_task_metrics_sources import jingcheng_order_predicate
 from apps.api.dy_api.ranking_legacy_followup import bulk_evaluate_legacy_ranking_followup
@@ -237,6 +238,8 @@ def _load_order_counts(
 
 def _load_clue_metrics(
     session: Session,
+    coverage: dict,
+    level: str,
     facts_by_store: dict[str, _StoreFacts],
     period_start: datetime,
     period_end: datetime,
@@ -249,16 +252,6 @@ def _load_clue_metrics(
     if not facts_by_store:
         return None
     observed_at = datetime.now(timezone.utc)
-    totals = load_store_task_totals(session, facts_by_store, period_start, period_end,
-        product_scope=product_scope, observed_through=observed_at)
-    for store_id, metric in totals.items():
-        facts = facts_by_store[store_id]
-        facts.follow_numerator = metric.follow_24h_numerator
-        facts.follow_denominator = metric.follow_24h_denominator
-        facts.follow_any_numerator = metric.follow_any_numerator
-        facts.follow_any_denominator = metric.follow_24h_denominator
-        facts.verification_numerator = metric.conversion_numerator
-        facts.verification_denominator = metric.conversion_denominator
     # Keep the undisplayed auxiliary action fields on their independent old
     # manual-record contract. Early invalidation changes the two main follow
     # denominators, never this compatibility denominator.
@@ -267,10 +260,24 @@ def _load_clue_metrics(
         ClueAssignmentRound.assigned_at < period_end, ClueAssignmentRound.assigned_at <= observed_at,
         scope_predicate(product_scope, jingcheng_order_predicate(ClueAssignmentRound.order_id)))
     for batch in session.scalars(legacy_rounds.execution_options(yield_per=400)).partitions(400):
+        tasks = load_clue_task_facts(session, {row.order_id for row in batch}, observed_through=observed_at)
+        flags = report_flags(tasks)
         legacy = bulk_evaluate_legacy_ranking_followup(session, {row.order_id for row in batch},
             round_rows=batch, observed_through=observed_at)
         for row in batch:
             target = facts_by_store[row.assigned_store_id]
+            task = tasks.get(row.assignment_round_id)
+            if task is not None and (product_scope == "all" or task.product_scope == product_scope):
+                credit = flags[row.assignment_round_id]
+                target.follow_numerator += task.follow_24h_numerator
+                target.follow_denominator += task.follow_denominator
+                target.follow_any_numerator += task.follow_any_numerator
+                target.follow_any_denominator += task.follow_denominator
+                target.verification_numerator += credit.verification_numerator
+                target.verification_denominator += task.verification_denominator
+                coverage[None].include(task, credit)
+                if level != "store":
+                    coverage[_store_group_key(target, level)[0]].include(task, credit)
             target.follow_action_numerator += legacy[row.assignment_round_id].follow_action_numerator
             target.follow_action_denominator += legacy[row.assignment_round_id].follow_action_denominator
     # Candidate orders are bounded by actual verification time, while the
@@ -330,11 +337,12 @@ def build_douyin_ranking_report(
         store_id=store_id,
     )
     facts_by_store = {row.store_id: row for row in facts}
+    coverage = defaultdict(Coverage)
     observed_values = [
         value
         for value in (
             _load_order_counts(session, facts_by_store, period_start, period_end, product_scope),
-            _load_clue_metrics(session, facts_by_store, period_start, period_end, product_scope),
+            _load_clue_metrics(session, coverage, normalized_level, facts_by_store, period_start, period_end, product_scope),
         )
         if value is not None
     ]
@@ -376,6 +384,8 @@ def build_douyin_ranking_report(
 
     rows: list[dict[str, Any]] = []
     for item in grouped.values():
+        if normalized_level != "store":
+            item.update(coverage[item["key"]].counts())
         item["order_average"] = round(item["order_count"] / item["store_count"], 6) if item["store_count"] else None
         item["follow_rate"] = _rate(item["follow_any_numerator"], item["follow_any_denominator"])
         item["follow_any_rate"] = item["follow_rate"]
@@ -403,6 +413,7 @@ def build_douyin_ranking_report(
         "verification_denominator": sum(item["verification_denominator"] for item in rows),
         "self_store_verification_count": sum(item["self_store_verification_count"] for item in rows),
     }
+    totals.update(coverage[None].counts())
     totals["order_average"] = round(totals["order_count"] / totals["store_count"], 6) if totals["store_count"] else None
     totals["follow_rate"] = _rate(totals["follow_any_numerator"], totals["follow_any_denominator"])
     totals["follow_any_rate"] = totals["follow_rate"]

@@ -114,7 +114,7 @@ export function ClueDailyOverview(props: Props) {
       render: row => rateCell(cohort(row, period)[0], cohort(row, period)[2]) },
     { key: "cumulative", title: "累计跟进率", align: "right", numeric: true, width: 120,
       render: row => rateCell(cohort(row, period)[1], cohort(row, period)[2]) },
-    { key: "verified", title: "轮次内自店核销率", align: "right", numeric: true, width: 158,
+    { key: "verified", title: "近30天线索核销率（考核）", align: "right", numeric: true, width: 158,
       render: row => rateCell(row.verified, row.received) },
     { key: "working", title: "待首跟 / 续跟 / 未联系上", align: "right", numeric: true, width: 200,
       render: row => [row.waiting_first, row.waiting_more, row.waiting_contact].map(count).join(" / ") },
@@ -151,12 +151,12 @@ export function ClueDailyOverview(props: Props) {
     </MetricStrip>
     <MetricStrip columns={3} ariaLabel="跟进与核销">
       <MetricCard label="24 小时跟进率" value={percent(timely, denominator)}
-        meta={range + " · " + fraction(timely, denominator)} description="固定考核接收后 24 小时内的首次有效跟进，不随流转期限变化。" interactiveTooltip />
+        meta={range + " · " + fraction(timely, denominator)} description="门店从本轮分配起算，管理层从首次正式分配起算，转派不重置。" interactiveTooltip />
       <MetricCard label="累计跟进率" value={percent(cumulative, denominator)}
-        meta={range + " · " + fraction(cumulative, denominator)} description="同一批任务截至快照有过有效跟进的比例，每轮最多计算一次。" interactiveTooltip />
-      <MetricCard label="轮次内自店核销率" value={percent(total.verified, total.received)}
-        meta={"自 2026-09-01 · " + fraction(total.verified, total.received)}
-        description="按正式接收轮次统计，仅计有效轮次内本承接店核销。不含跨店或关单后补计。" interactiveTooltip />
+        meta={range + " · " + fraction(cumulative, denominator)} description="同批次截至快照有效跟进的比例，含超时跟进。门店按轮次，管理层按辖区内订单去重。" interactiveTooltip />
+      <MetricCard label="近30天线索核销率（考核）" value={percent(total.verified, total.received)}
+        meta={"截至昨日 · " + fraction(total.verified, total.received)}
+        description="门店按轮次，管理层按辖区内订单去重。计有效轮次内自店核销，整条线索关闭后回原承接店可补计，一单最多一次。" interactiveTooltip />
     </MetricStrip>
     <SectionCard title={storeMode ? "门店明细" : labels[depth] + "表现"} ariaLabel="组织明细"
       description={storeMode ? "筛选只影响下方明细，上方保留当前组织的汇总。" : "选择名称逐级查看，选择未激活数量可直接查看门店。"}

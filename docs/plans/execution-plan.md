@@ -1,3 +1,7 @@
+# 线索指标与日报口径统一（2026-12-28）
+
+[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](../verification/dydata-156-metrics.md)。发布结果以生产回读为准。
+
 # 来客核销及成交报表导出修复（2026-12-27）
 
 [DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) 已将固定列下载、有效报表复用和配额告警部署至腾讯云。按用户选择保留来客全部记录。分佣预估须经两份文件和流水校验后才能更新，正式月结保持原规则。详见[发布与数据回读](../verification/20261227-dydata-157-laike-export.md)。

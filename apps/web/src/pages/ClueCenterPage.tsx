@@ -374,8 +374,8 @@ function overviewRate(value: number | null | undefined): string {
 
 function metricSample(numerator: number | null | undefined, denominator: number | null | undefined): string {
   return numerator == null || denominator == null
-    ? "按实际接收任务统计"
-    : `${formatInteger(numerator)} / ${formatInteger(denominator)} 个接收任务`;
+    ? "按当前范围统计"
+    : `${formatInteger(numerator)} / ${formatInteger(denominator)} 个样本`;
 }
 
 function recordsForRound(
@@ -690,7 +690,7 @@ export function ClueCenterPage({
   );
   const overview = overviewResource.data?.data;
   const overviewPublication = overviewResource.data?.meta.publication;
-  const metricsWarming = Boolean(overviewPublication && overviewPublication.taskMetricsContract !== "clue-task-v3");
+  const metricsWarming = Boolean(overviewPublication && overviewPublication.taskMetricsContract !== "clue-task-v4");
   const rows = roundsResource.data?.data.rows ?? [];
   const pagination = roundsResource.data?.data.pagination;
   const selectedRoundIndex = selectedRound
@@ -1353,7 +1353,7 @@ export function ClueCenterPage({
             </span>
           </div>
         }
-        description={!isDetailsView ? "与指标看板使用相同口径。跟进和核销率按接收日期取样，抖音核销量（非考核）按该店首次有效核销日期取样；时间均为北京时间。" : undefined}
+        description={!isDetailsView ? "与指标看板使用相同口径。跟进率和线索核销率按接收日期取样，抖音核销量（非考核）按该店首次有效核销日期取样；时间均为北京时间。" : undefined}
         title={pageHeadingTitle}
       />
 
@@ -1593,7 +1593,7 @@ export function ClueCenterPage({
             interactiveTooltip
           />
           <MetricCard
-            label="核销率"
+            label="线索核销率（考核）"
             meta={metricsWarming ? "统一指标暂不可用" : metricSample(overview.verification_numerator, overview.verification_denominator)}
             value={overviewRate(metricsWarming ? undefined : overview.verification_rate)}
             description={VERIFICATION_RATE_DESCRIPTION}
@@ -2090,7 +2090,7 @@ export function ClueCenterPage({
                                         <div><dt>核销门店</dt><dd>{fact.verified_store_name || fact.verified_store_id || "核销门店暂缺"}</dd></div>
                                         <div><dt>实际核销时间</dt><dd>{formatDateTime(fact.verified_at)}</dd></div>
                                         <div><dt>核销前有效跟进</dt><dd>{fact.had_valid_follow_before_verify ? "是" : "否"}</dd></div>
-                                        <div><dt>计入本轮门店核销率</dt><dd>{fact.counts_for_store_verification_rate ? "是" : "否"}</dd></div>
+                                        <div><dt>计入本轮门店线索核销率</dt><dd>{fact.counts_for_store_verification_rate ? "是" : "否"}</dd></div>
                                         <div><dt>补计轮次</dt><dd>{fact.is_back_credit ? (creditedRound ? roundLabel(creditedRound.round_no) : "原承接轮次") : "无"}</dd></div>
                                       </dl>;
                                     })}

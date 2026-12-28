@@ -168,7 +168,7 @@ def test_http_reader_uses_stored_task_contract_marker_and_keeps_legacy_counters_
     _seed_clue_center(db_session)
     publication = publish_fixture(db_session, "clue-overview")
     stats = dict(db_session.scalar(select(runs.c.stats_json).where(runs.c.id == publication.id)))
-    assert stats.pop("task_metrics_contract") == "clue-task-v3"
+    assert stats.pop("task_metrics_contract") == "clue-task-v4"
     db_session.execute(update(runs).where(runs.c.id == publication.id).values(stats_json=stats))
     db_session.commit()
     _login(client)
@@ -180,10 +180,10 @@ def test_http_reader_uses_stored_task_contract_marker_and_keeps_legacy_counters_
     assert payload["data"]["follow_denominator"] is None
     assert payload["data"]["self_store_verification_count"] is None
     db_session.execute(update(runs).where(runs.c.id == publication.id).values(
-        stats_json={**stats, "task_metrics_contract": "clue-task-v3"}))
+        stats_json={**stats, "task_metrics_contract": "clue-task-v4"}))
     db_session.commit()
     current = client.get("/api/v1/clues/overview", params={"publication_id": publication.id})
     assert current.status_code == 200, current.text
-    assert current.json()["meta"]["publication"]["taskMetricsContract"] == "clue-task-v3"
+    assert current.json()["meta"]["publication"]["taskMetricsContract"] == "clue-task-v4"
     assert current.json()["data"]["received_task_count"] > 0
     assert isinstance(current.json()["data"]["follow_denominator"], int)

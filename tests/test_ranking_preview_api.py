@@ -56,14 +56,13 @@ def test_preview_route_reads_snapshot_not_legacy_table(preview_client):
     assert data["snapshotId"] == "baseline"
     assert data["totals"]["storeCount"] == 3
     assert data["totals"]["orderAverage"] == 3.333333
-    assert data["totals"]["follow24hRate"] == .3
-    assert data["totals"]["followAnyDenominator"] == 10
+    assert data["totals"]["follow24hRate"] == .666667
+    assert data["totals"]["followAnyDenominator"] == 3
     assert data["totals"]["followActionRate"] == .4
     assert data["totals"]["followActionNumerator"] == 4
     assert data["totals"]["followActionDenominator"] == 10
-    # O1/A and O2/B convert; all ten formally received tasks retain their
-    # verification denominator, including O3's seven historical rounds.
-    assert (data["totals"]["verificationNumerator"], data["totals"]["verificationDenominator"], data["totals"]["verificationRate"]) == (2, 10, .2)
+    # Ten actions, but only three distinct leads in the management total.
+    assert (data["totals"]["verificationNumerator"], data["totals"]["verificationDenominator"], data["totals"]["verificationRate"]) == (2, 3, .666667)
     assert data["totals"]["selfStoreVerificationCount"] == 3
     assert "虚拟测试" in data["previewNote"]
 
@@ -109,7 +108,7 @@ def test_preview_ranking_is_global_for_store_accounts(preview_client):
     data = response.json()["data"]
     assert {row["key"] for row in data["rows"]} == {"A", "B", "C"}
     assert data["totals"]["orderCount"] == 10
-    assert (data["totals"]["verificationNumerator"], data["totals"]["verificationDenominator"], data["totals"]["verificationRate"]) == (2, 10, .2)
+    assert (data["totals"]["verificationNumerator"], data["totals"]["verificationDenominator"], data["totals"]["verificationRate"]) == (2, 3, .666667)
 
 
 def test_snapshot_read_never_creates_another_batch(preview_client, db_session):
@@ -180,10 +179,10 @@ def workbook(response):
     return load_workbook(BytesIO(response.content))
 
 
-def test_export_three_metric_sheets_with_two_level_sections(preview_client):
+def test_export_four_metric_sheets_with_two_level_sections(preview_client):
     login(preview_client)
     book = workbook(preview_client.get(EXPORT, params={**PARAMS, "levels": "district,area"}))
-    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "任务核销率排行"]
+    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索核销率排行（考核）", "订单核销率排行（非考核）"]
     for sheet in book:
         values = [cell.value for row in sheet for cell in row]
         assert "大区排行" in values and "区域排行" in values
@@ -197,7 +196,7 @@ def test_export_three_metric_sheets_with_two_level_sections(preview_client):
 def test_export_rankings_match_board_and_include_all_rows(preview_client):
     login(preview_client)
     book = workbook(preview_client.get(EXPORT, params={**PARAMS, "levels": "store", "pageSize": 1}))
-    for sheet, metric in zip(book, ["order_average", "follow_24h_rate", "verification_rate"]):
+    for sheet, metric in zip(book, ["order_average", "follow_24h_rate", "verification_rate", "order_verification_rate"], strict=True):
         board = preview_client.get("/api/v1/dashboard/douyin-ranking", params={**PARAMS, "sortBy": metric}).json()["data"]
         export_rows = [row for row in sheet.iter_rows(values_only=True) if isinstance(row[0], int) or row[0] == "—"]
         assert len(export_rows) == board["total"]
@@ -256,11 +255,20 @@ def test_shared_metric_ranking_ties_nulls_and_auxiliary_values():
 
 
 def test_api_and_export_share_business_denominator_keep_action_independent(preview_client, db_session):
-    from apps.api.dy_api.ranking_schema_v1 import snapshots
-    for metric, numerator, denominator in [("follow_24h", 1, 3), ("follow_any", 2, 3), ("follow_action", 3, 4)]:
-        db_session.execute(snapshots.update().where(snapshots.c.run_id == "baseline",
-            snapshots.c.store_id == "A", snapshots.c.metric_key == metric).values(
-                numerator=numerator, denominator=denominator))
+    from apps.api.dy_api.ranking_schema_v1 import samples, snapshots
+    # Preserve one timely and two cumulative follows over three distinct orders.
+    for metric in ("follow_24h", "follow_any"):
+        source = samples.c
+        if metric == "follow_24h":
+            db_session.execute(samples.update().where(source.run_id == "baseline",
+                source.sample_key == "RA2", source.metric_key == metric).values(
+                     numerator=0, evidence_json={"order_id": "O2", "management_follow_24h": 0}))
+        template = db_session.execute(samples.select().where(
+            source.run_id == "baseline", source.sample_key == "RA1", source.metric_key == metric)).mappings().one()
+        db_session.execute(samples.insert().values({**template, "sample_key": "extra", "numerator": 0,
+            "evidence_json": {"order_id": "extra", "management_follow_24h": 0}}))
+    db_session.execute(snapshots.update().where(snapshots.c.run_id == "baseline",
+        snapshots.c.store_id == "A", snapshots.c.metric_key == "follow_action").values(numerator=3, denominator=4))
     db_session.commit()
     login(preview_client)
     response = preview_client.get("/api/v1/dashboard/douyin-ranking", params={**PARAMS, "storeId": "A"})

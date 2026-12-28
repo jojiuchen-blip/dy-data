@@ -54,29 +54,12 @@ def older_pool_facts(session, pool, cutoff):
                 yield facts[rid], pool[rid].assigned_store_name
 
 
-def _in_round(event, fact, cutoff, first_follow, limits):
-    if (event.effective_assignment_round_id != fact.assignment_round_id or event.is_back_credit
-            or not event.counts_for_store_verification_rate
-            or not fact.assigned_at <= event.verified_at <= cutoff):
-        return False
-    if not limits or not limits[2]:
-        return True
-    # A verification can arrive after an SLA expired but before the worker closed the round.
-    # Never extend that SLA using a late follow or a follow recorded after the verification.
-    first_due, protected_until, _ = limits
-    protected = (first_follow is not None and first_follow < event.verified_at
-                 and (not first_due or first_follow < first_due))
-    end = protected_until if protected else first_due
-    return end is None or event.verified_at < end
-
-
-def add_snapshot(row, fact, current, cutoff, midnight, month_start, *, first_follow=None, limits=None):
+def add_snapshot(row, fact, current, cutoff, midnight, month_start, *, credit):
     assigned = fact.assigned_at
-    if assigned >= VISIBLE_START:
+    if midnight - timedelta(days=30) <= assigned < midnight:
         row["received"] += fact.verification_denominator
-        row["verified"] += int(any(
-            _in_round(event, fact, cutoff, first_follow, limits) for event in fact.verification_facts
-        ))
+        row["verified"] += credit
+    if assigned >= VISIBLE_START:
         if month_start <= assigned < midnight - timedelta(days=1):
             row["month_numerator"] += fact.follow_24h_numerator
             row["month_cumulative"] += fact.follow_any_numerator

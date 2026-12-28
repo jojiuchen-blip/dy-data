@@ -2,12 +2,14 @@
 
 Read enrichment never backfills immutable assignment or follow-up history.
 """
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from apps.api.dy_api.clue_task_metrics import load_clue_task_facts
+from .dashboard_publications.metric_scope import verification_winners
 
 SUCCESS_STATUSES = ("1", "401", "success", "verified", "已核销", "used", "fulfilled", "transaction_success")
 
@@ -53,9 +55,17 @@ def enrich_verification_facts(session: Session, rows: list[dict[str, Any]], cuto
     if not rows:
         return
     facts = load_clue_task_facts(session, (row["order_id"] for row in rows), observed_through=_utc(cutoff))
+    winners = verification_winners(facts)
     for row in rows:
         metric = facts.get(str(row.get("assignment_round_id", "")))
-        details = metric.verification_facts if metric else ()
+        winner = winners.get(metric.order_id) if metric else None
+        details = tuple(
+            detail if not detail.credited_assignment_round_id or winner == (
+                detail.verified_at, detail.verify_id, detail.credited_assignment_round_id
+            ) else replace(detail, credited_assignment_round_id=None, counts_for_store_verification_rate=False,
+                           is_back_credit=False)
+            for detail in (metric.verification_facts if metric else ())
+        )
         chosen = min(details, key=lambda item: (
             not item.counts_for_store_verification_rate,
             item.verified_store_id != row.get("assigned_store_id"),
@@ -77,6 +87,7 @@ def enrich_verification_facts(session: Session, rows: list[dict[str, Any]], cuto
             else "关单后核销" if chosen and chosen.is_after_close
             else "已核销" if chosen else None
         )
+        row["verification_numerator"] = int(any(item.counts_for_store_verification_rate for item in details))
         for field in ("follow_24h_numerator", "follow_any_numerator", "follow_denominator",
-                      "verification_numerator", "verification_denominator"):
+                      "verification_denominator"):
             row[field] = getattr(metric, field) if metric else 0

@@ -6,12 +6,13 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import and_, case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
+from .metric_scope import SCOPE_DEFINITIONS, aggregate_tasks
 from apps.api.dy_api.clue_product_scope import PRODUCT_SCOPE_LABELS, scope_predicate
 from apps.api.dy_api.dashboard_publications.ranking_schema import eligibility, info, orders, organizations, rounds
 from apps.api.dy_api.dashboard_publications.verifications import self_store_verifications
 from apps.api.dy_api.ranking_snapshots import DEFINITIONS, LEVEL_FIELDS, sort_ranking_rows, utc
 
-FIELDS = ("order_count", "follow_numerator", "follow_denominator", "follow_any_numerator",
+FIELDS = ("order_count", "order_verification_numerator", "follow_numerator", "follow_denominator", "follow_any_numerator",
     "follow_any_denominator", "follow_action_numerator", "follow_action_denominator",
     "verification_numerator", "verification_denominator", "self_store_verification_count")
 
@@ -21,7 +22,10 @@ def _finish(item):
     # numeric before camelize preserves other domains' Decimal values as text.
     for field in (*FIELDS, "store_count"):
         item[field] = int(item[field])
-    for result, numerator, denominator in (("order_average", "order_count", "store_count"),
+    item["order_verification_denominator"] = item["order_count"]
+    for result, numerator, denominator in (
+        ("order_verification_rate", "order_verification_numerator", "order_count"),
+        ("order_average", "order_count", "store_count"),
         ("follow_rate", "follow_any_numerator", "follow_any_denominator"),
         ("follow_any_rate", "follow_any_numerator", "follow_any_denominator"),
         ("follow_action_rate", "follow_action_numerator", "follow_action_denominator"),
@@ -45,7 +49,7 @@ def read_report(
     No source business tables or builders are accessed. SQL reduces the frozen
     facts to organization groups before any rows are materialized in Python.
     """
-    if level not in LEVEL_FIELDS or sort_by not in {"order_count", "order_average", "follow_24h_rate",
+    if level not in LEVEL_FIELDS or sort_by not in {"order_count", "order_average", "order_verification_rate", "follow_24h_rate",
             "follow_any_rate", "verification_rate", "self_store_verification_count"}:
         raise ValueError("invalid level or sort")
     if page < 1 or (page_size is not None and page_size < 1):
@@ -108,7 +112,7 @@ def read_report(
         # by store and quality flags before both organization joins, rather
         # than materialize and join the same full-year order rows twice.
         order_query = select(orders.c.store_id, orders.c.reason, orders.c.historical_unverified,
-            func.count().label("sample_count")).group_by(orders.c.store_id, orders.c.reason, orders.c.historical_unverified)
+            func.sum(orders.c.order_verified).label("verified_count"), func.count().label("sample_count")).group_by(orders.c.store_id, orders.c.reason, orders.c.historical_unverified)
     selected_orders = order_query.where(orders.c.publication_id == publication_id,
         orders.c.occurred_at >= start, orders.c.occurred_at < end,
         scope_predicate(product_scope, orders.c.is_jingcheng)).cte("selected_orders")
@@ -116,11 +120,11 @@ def read_report(
     # Sales are unique frozen orders. Fold additive counts before the UNION so
     # global rankings do not sort a wide fragment once for every source order.
     sales_fragment = fragment(sales_source, roster, {
-        "order_count": func.count() if legacy_contract else func.sum(selected_orders.c.sample_count)}).where(
+        "order_count": func.count() if legacy_contract else func.sum(selected_orders.c.sample_count),
+        "order_verification_numerator": literal(0) if legacy_contract else func.sum(selected_orders.c.verified_count)}).where(
         selected_orders.c.reason.is_(None)).group_by(roster.c[key_field], roster.c[name_field])
 
-    # Every actual received task contributes its own frozen numerator and
-    # denominator. Never deduplicate order/store responsibility after filtering.
+    # Filter assignments by receipt date. The management clock is already frozen.
     if legacy_contract:
         partition = (rounds.c.order_id, rounds.c.store_id)
         round_query = select(rounds,
@@ -132,7 +136,7 @@ def read_report(
         # window sort nor legacy columns in its materialized cohort.
         round_query = select(*(rounds.c[field] for field in (
             "order_id", "store_id", "mapping_version", "lead_key", "first_assignment_changed", "follow_any",
-            "task_follow_24h_numerator", "task_follow_any_numerator", "task_verification_numerator",
+            "management_follow_24h", "task_follow_24h_numerator", "task_follow_any_numerator", "task_verification_numerator",
             "follow_denominator", "verification_denominator", "task_under_observation")))
     selected_rounds = round_query.where(rounds.c.publication_id == publication_id,
         rounds.c.assigned_at >= start, rounds.c.assigned_at < end,
@@ -156,18 +160,16 @@ def read_report(
             selected_rounds.c.min_version == selected_rounds.c.max_version)
         task_fragments = (follow_fragment, self_fragment)
     else:
-        # Fold all task counts once per organization before the UNION. Sending
-        # two wide rows per task into COUNT(DISTINCT store_code) would spill a
-        # large final sort even though only a few organization totals survive.
+        def scoped_counts(store):
+            values = aggregate_tasks(selected_rounds.c, store=store, ranking=True)
+            values["follow_numerator"] = values.pop("follow_24h_numerator")
+            values["follow_any_denominator"] = values["follow_denominator"]
+            return values
+
         task_fragments = (fragment(responsibility_source, responsibility_org, {
-            "follow_numerator": func.sum(selected_rounds.c.task_follow_24h_numerator),
-            "follow_denominator": func.sum(selected_rounds.c.follow_denominator),
-            "follow_any_numerator": func.sum(selected_rounds.c.task_follow_any_numerator),
-            "follow_any_denominator": func.sum(selected_rounds.c.follow_denominator),
+            **scoped_counts(level == "store"),
             "follow_action_numerator": func.sum(selected_rounds.c.follow_any),
             "follow_action_denominator": func.count(),
-            "verification_numerator": func.sum(selected_rounds.c.task_verification_numerator),
-            "verification_denominator": func.sum(selected_rounds.c.verification_denominator),
         }).group_by(responsibility_org.c[key_field], responsibility_org.c[name_field]),)
     # First effective order/store facts were chosen over all source history by
     # the builder. A second coupon on another day cannot re-enter this sample.
@@ -188,6 +190,12 @@ def read_report(
         return select(literal(kind).label("kind"), (key if key is not None else literal("")).label("key"),
             literal("").label("name"), literal(0).label("store_count"),
             *[values.get(field, literal(0)).label(field) for field in FIELDS]).select_from(source)
+
+    if not legacy_contract:
+        # An order may cross multiple areas. Count once across the *filtered*
+        # union, not once per child or per visible page.
+        statements.append(filtered(quality_statement("scope", responsibility_source, scoped_counts(False)),
+                                   responsibility_org))
 
     if scope_store_ids is None:
         order_weight = literal(1) if legacy_contract else selected_orders.c.sample_count
@@ -225,7 +233,7 @@ def read_report(
 
     # One SQL shares the date-filtered CTEs across ranking and quality. Only
     # organization groups and a few quality counters reach application memory.
-    quality, rows = {}, []
+    quality, rows, scoped_total = {}, [], {}
 
     def record(reason, value):
         if reason and value:
@@ -236,6 +244,8 @@ def read_report(
         kind = row.pop("kind")
         if kind == "group":
             rows.append(_finish(row))
+        elif kind == "scope":
+            scoped_total = {field: row[field] for field in scoped_counts(False)}
         elif kind == "order_quality":
             record(row["key"], row["order_count"])
             record("orders_historical_binding_unverified", row["follow_numerator"])
@@ -246,16 +256,17 @@ def read_report(
             record("follow_rounds_under_observation", row["follow_denominator"])
             record("first_assignment_changed_requires_review", row["follow_any_numerator"])
     rows = sort_ranking_rows(rows, sort_by, sort_order)
-    # Each eligible code belongs to exactly one period-start roster group, so
-    # these grouped counts and metric numerators/denominators are additive.
+    # Only sales, store and raw activity counts are additive across groups.
     totals = _finish(dict(key="all", name="合计", **{
-        field: sum(row[field] for row in rows) for field in (*FIELDS, "store_count")}))
+        field: scoped_total[field] if field in scoped_total else sum(row[field] for row in rows)
+        for field in (*FIELDS, "store_count")}))
     if legacy_contract:
         # These values were not stored under the task contract. Keeping their
         # wire keys null makes the prior view readable without claiming new
         # denominator or first-verification-date facts exist.
         for item in [*rows, totals]:
-            item.update(dict.fromkeys(("follow_24h_rate", "follow_any_rate", "verification_rate",
+            item.update(dict.fromkeys(("order_verification_rate", "order_verification_numerator",
+                "order_verification_denominator", "follow_24h_rate", "follow_any_rate", "verification_rate",
                 "self_store_verification_count", "follow_numerator", "follow_denominator",
                 "follow_any_numerator", "follow_any_denominator", "verification_numerator",
                 "verification_denominator"), None))
@@ -264,7 +275,7 @@ def read_report(
         total=len(rows), page=page, page_size=page_size,
         rows=rows if page_size is None else rows[(page - 1) * page_size:page * page_size], totals=totals,
         latest_observed_at=cutoff, product_scope=product_scope,
-        metric_definitions={**DEFINITIONS, "order_count": DEFINITIONS["order_count"].replace("精诚养车", PRODUCT_SCOPE_LABELS[product_scope])},
+        metric_definitions={**DEFINITIONS, **SCOPE_DEFINITIONS, "order_count": DEFINITIONS["order_count"].replace("精诚养车", PRODUCT_SCOPE_LABELS[product_scope])},
         data_mode="business", snapshot_id=publication_id, eligibility_version=eligible_version,
         quality_json=quality, preview_note="")
 

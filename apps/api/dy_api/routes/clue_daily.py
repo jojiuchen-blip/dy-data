@@ -105,7 +105,7 @@ def read_report(request: Request, response: Response, report_date: date | None =
     edition = reports.latest(session, day)
     report = None
     if edition:
-        content = ({key: value for key, value in edition.content.items() if key not in ("lead_store_counts", "wecom_v33", "wecom_pending")}
+        content = ({key: value for key, value in edition.content.items() if key not in ("lead_store_counts", "metric_store_counts", "wecom_v33", "wecom_pending")}
                    if user.can_manage_global_settings else reports.scoped_content(edition.content, user.store_ids))
         report = dict(content, revision=edition.revision, publication_id=edition.publication_id,
                       published_at=utc(edition.published_at), data_as_of=None)
@@ -196,7 +196,8 @@ def recipients(request: Request, response: Response, report_date: date, revision
     stores = edition.content["stores"]
     if reason or not edition.content.get("lead_store_counts") or any("service_store_code" not in store for store in stores):
         raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": reason or "缺少门店编码或线索统计，请等待日报重新发布。"})
-    result = directory.match_recipients(stores, rows, source_date, edition.content["lead_store_counts"])
+    result = directory.match_recipients(stores, rows, source_date, edition.content["lead_store_counts"],
+                                        edition.content.get("metric_store_counts"))
     if edition.content.get("snapshot_at"):
         result["mail"]["owners"] = directory.organization_owners(stores, rows)
     result["mail"] = MailSummary.model_validate(result["mail"])
