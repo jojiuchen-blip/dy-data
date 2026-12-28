@@ -74,6 +74,7 @@ def _prepare_ranking_wire(session, *, task_metrics=True, zero=False):
         frozen_ranking.rounds.c.publication_id == "pub",
     ).values(
         task_follow_24h_numerator=0 if zero else frozen_ranking.rounds.c.follow_24h,
+        management_follow_24h=0 if zero else frozen_ranking.rounds.c.follow_24h,
         task_follow_any_numerator=0 if zero else frozen_ranking.rounds.c.follow_any,
         task_verification_numerator=0 if zero else frozen_ranking.rounds.c.self_verified,
         follow_denominator=1, verification_denominator=1,
@@ -97,8 +98,8 @@ def test_postgres_ranking_http_counts_and_ratios_are_json_numbers(ranking_http, 
     data = ranking_http.json()["data"]
     counts = ("storeCount", "orderCount", "followNumerator", "followDenominator",
         "followAnyNumerator", "followAnyDenominator", "followActionNumerator",
-        "followActionDenominator", "verificationNumerator", "verificationDenominator", "selfStoreVerificationCount")
-    ratios = ("orderAverage", "followRate", "followAnyRate", "followActionRate", "follow24hRate", "verificationRate")
+        "followActionDenominator", "verificationNumerator", "verificationDenominator", "orderVerificationNumerator", "orderVerificationDenominator", "selfStoreVerificationCount")
+    ratios = ("orderAverage", "followRate", "followAnyRate", "followActionRate", "follow24hRate", "verificationRate", "orderVerificationRate")
     assert ranking_http.json()["meta"]["publication"]["taskMetricsContract"] == TASK_METRICS_CONTRACT_VERSIONS["douyin-ranking"]
     for row in [*data["rows"], data["totals"]]:
         for key in counts:
@@ -106,10 +107,13 @@ def test_postgres_ranking_http_counts_and_ratios_are_json_numbers(ranking_http, 
         for key in ratios:
             assert type(row[key]) in (int, float), (key, row[key], type(row[key]).__name__)
         assert row["orderAverage"] == 1.5
-        assert row["follow24hRate"] == .333333
-        assert row["followNumerator"] == 1 and row["followDenominator"] == 3
-        assert row["followAnyNumerator"] == 3 and row["followAnyRate"] == 1
-        assert row["verificationNumerator"] == row["verificationDenominator"] == 3
+        # Three received rounds, two unique leads and three independent sales.
+        assert row["orderVerificationDenominator"] == 3
+        assert row["orderVerificationNumerator"] == row["orderVerificationRate"] == 0
+        assert row["follow24hRate"] == .5
+        assert row["followNumerator"] == 1 and row["followDenominator"] == 2
+        assert row["followAnyNumerator"] == 2 and row["followAnyRate"] == 1
+        assert row["verificationNumerator"] == row["verificationDenominator"] == 2
         assert row["selfStoreVerificationCount"] == 2
     empty = http_client.get("/api/v1/dashboard/douyin-ranking", params={
         "periodStart": "2026-09-01", "periodEnd": "2026-09-30", "groupName": "absent"})
@@ -121,7 +125,7 @@ def test_postgres_ranking_current_marker_preserves_legitimate_zero_metrics(publi
     _prepare_ranking_wire(publication_postgres_session, zero=True)
     response = _ranking_response(http_client)
     for row in [*response.json()["data"]["rows"], response.json()["data"]["totals"]]:
-        assert row["followDenominator"] == row["followAnyDenominator"] == row["verificationDenominator"] == 3
+        assert row["followDenominator"] == row["followAnyDenominator"] == row["verificationDenominator"] == 2
         for key in ("followNumerator", "followAnyNumerator", "verificationNumerator", "selfStoreVerificationCount"):
             assert type(row[key]) is int and row[key] == 0, (key, row[key])
         for key in ("follow24hRate", "followAnyRate", "verificationRate"):
@@ -188,9 +192,9 @@ def test_postgres_clue_http_metrics_are_json_numbers(publication_postgres_sessio
         assert type(value) in (int, float), (key, value)
     data = response.json()["data"]
     assert data["total_clues"] == 3 and data["received_task_count"] == 4
-    assert data["follow_denominator"] == data["verification_denominator"] == 4
+    assert data["follow_denominator"] == data["verification_denominator"] == 3
     assert data["follow_24h_numerator"] == data["follow_any_numerator"] == 1
-    assert data["follow_24h_rate"] == data["follow_any_rate"] == .25
+    assert data["follow_24h_rate"] == data["follow_any_rate"] == .333333
     assert data["verification_numerator"] == data["self_store_verification_count"] == 0
     assert data["verification_rate"] == 0
 
@@ -205,7 +209,7 @@ def test_postgres_clue_http_metrics_are_json_numbers(publication_postgres_sessio
 
 
 def _prepare_clue_wire(session, *, task_metrics=True):
-    """Use the real clue builder and a timed manual record for a 1/4 rate."""
+    """Use the real clue builder and a timed manual record for 1/3 coverage over four rounds."""
     prepare_clues(session)
     assigned_at = session.scalar(select(ClueAssignmentRound.assigned_at).where(
         ClueAssignmentRound.assignment_round_id == "r1"))
