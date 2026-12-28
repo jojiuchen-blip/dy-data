@@ -69,6 +69,7 @@ function TargetForm({ item, busy, setBusy, reload }: {
       description="北京时间执行。启用前的时段不会补发，保存不会发送测试消息。" />
     <ConfirmDialog open={confirming} title={"确认" + item.label + "配置"} onClose={() => setConfirming(false)}
       message={<><strong>{group.trim()}</strong><br />{enabled ? summary : "关闭该群定时任务。"}
+        {enabled && <><br />请确认已核对首发模板和数据，并检查机器人所属群。启用后从下一计划时段自动推送。</>}
         {enabled && (sales || sms) && <><br />启用前请先暂停同类本机定时任务，避免重复推送。</>}
         {sms && <><br />名单含完整手机号，请核对链接属于内网短信专用群。</>}</>}
       onConfirm={() => void save()} confirmLabel={enabled ? "确认启用" : "确认保存"} />
