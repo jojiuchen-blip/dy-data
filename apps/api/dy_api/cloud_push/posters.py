@@ -30,6 +30,7 @@ def layout(section, title, note, body):
     .bar{{background:#ffb68f;border-radius:6px 6px 0 0;width:48px;margin:auto}}.last{{background:#fe5205}}
     .axis{{height:149px;display:flex;align-items:flex-end;position:relative;margin:8px 0 32px}}
     .axis>div{{text-align:center;flex:1;font-size:15px}}.axis span{{position:absolute;bottom:-26px;transform:translateX(-50%)}}
+    .axis em{{position:relative;z-index:1;display:inline-block;background:white;padding:2px 4px;font-style:normal;font-weight:500}}
     .mean{{border-top:2px dashed #ee5a0c;width:100%;position:absolute}}
     table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:16px}}
     th{{background:#f3f4f6;color:#5f636b;font-size:15px}}td,th{{padding:12px 2px;border-bottom:1px solid #eee;text-align:center;overflow-wrap:anywhere}}
@@ -51,7 +52,7 @@ def trend_html(day, data):
         avg = sum(values) / 7
         factor = 115 / max(1, max(values))
         bars = "".join(
-            f'<div>{v:,.0f}<div class="bar {"last" if i == 6 else ""}" style="height:{v * factor:.1f}px"></div><span>{r["date"][5:]}</span></div>'
+            f'<div><em>{v:,.0f}</em><div class="bar {"last" if i == 6 else ""}" style="height:{v * factor:.1f}px"></div><span>{r["date"][5:]}</span></div>'
             for i, (r, v) in enumerate(zip(series, values))
         )
         body += f'<article><div class="line"><h2>{label} · 近7天</h2><b>{diff(values[-1], avg)}</b></div><p>日均 {avg:,.1f} {unit}　·　橙色虚线为日均值</p><div class="axis">{bars}<i class="mean" style="bottom:{avg * factor:.1f}px"></i></div></article>'

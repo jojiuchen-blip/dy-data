@@ -42,14 +42,15 @@ jobs:
           print('files=json.loads(zlib.decompress(base64.b64decode('+repr(base64.b64encode(zlib.compress(json.dumps(files,ensure_ascii=False).encode(),9)))+')))')
           PACK
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import subprocess,re
-          def report(*a):print("ops159",*a,flush=True)
+          import subprocess,base64,re
           package={p.split('/')[-1]:src for p,src in files.items() if '/cloud_push/' in p}
-          def readonly(service,code):
-              prefix=r'''
+          common=r'''
           from pathlib import Path
           from apps.api import dy_api
-          import datetime,tempfile
+          import datetime,tempfile,json,os,zlib,base64
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           from apps.api.dy_api.db import get_session_factory
           from sqlalchemy import text
           td=tempfile.TemporaryDirectory()
@@ -59,68 +60,71 @@ jobs:
               assert name.endswith('.py') and name[:-3].isidentifier()
               (dest/name).write_text(src)
           dy_api.__path__.insert(0,td.name)
-          from apps.api.dy_api.cloud_push import config,business,posters,sales
+          from apps.api.dy_api.cloud_push import config,business,sales
           from apps.api.dy_api import clue_daily,clue_daily_directory as directory
           day=datetime.date(2026,12,28)
-          f=get_session_factory()
+          def seal(d):
+              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuWdKiZIjWFd8CSxgLYIkyBEhEQ0m7fBo+AGaMShyVSVQiO/62+eZ8D+47ec9h6jtFGij2qdNrChoUlbc7JugY0El9fmqcMCuZEIXgJywYrF4l9hKEY68WxqWloNnONimksUJwoL0x/37JsUTtTkFukqikKxCN9M+7qPlg7BBq+YZ3mofvks5Jz+/PUQL0Lfkc0ej/TTexgtOMcqd5UVfMiilpY/SxMkjCiHEPhJVgcktvlvR88+qHrVwRGi8UNjMZmByi/vq2aAOsLacxaiT6Yw0DV0ngskN9wyVYK2UKSnuQVugQnuFuomExhNfVdKCDobFD3wMtGzmVXJhbR8qJDhZjCitUtC1oWFr5tg8oziETUj7X9MumqzRpYGiVqTGndRb5YtJOaTjmZEPHDvx3N24dJlNlWfgPJLkmZPKtojzMrLfdiXsLLX6brDIx6IKl1o5DR1PZI80ock8vx/fIIcvZ/VjmysN/K1yrBcmd1XuBUEEt2r9J7eNlU5tQ5tdAgMBAAE='))
+              secret=AESGCM.generate_key(256)
+              nonce=os.urandom(12)
+              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
+              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
           '''
-              res=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=('package='+repr(package)+'\n'+prefix+code).encode(),capture_output=True,timeout=300)
-              for l in res.stdout.decode().splitlines():
-                  if l.startswith("check "):report(l[:530])
-              if res.returncode:
-                  report('failed',service,re.findall(rb'File "([^"]+)", line (\d+)',res.stderr)[-4:],re.findall(rb'(\w+Error):',res.stderr)[-2:])
-          readonly("worker",r'''
-          import datetime as dt
-          from collections import Counter,defaultdict
-          from apps.api.dy_api.cloud_push.source import PRODUCTS, TZ
-          with f() as s:
-              s.execute(text("SET TRANSACTION READ ONLY"))
-              s.execute(text("SET LOCAL statement_timeout='40s'"))
-              cutoff=dt.datetime.combine(day,dt.time(),TZ)
-              params=dict(start=cutoff-dt.timedelta(days=60),cut=cutoff,yesterday=cutoff-config.DAY,products=sorted(PRODUCTS))
-              dates={r.order_id:r.create_order_time.astimezone(TZ).date() for r in s.execute(text(business.ORDER_SQL),params) if r.create_order_time.astimezone(TZ).date()==r.pay_time.astimezone(TZ).date()}
-              active={}
-              hits=set()
-              excluded=set()
-              groups=defaultdict(set)
-              qry=business.VERIFY_SQL.replace("select v.verify_id","select c.latest_refund_at,c.coupon_refunded_amount_cent,c.coupon_refunded_cent,c.raw_payload as evidence,v.verify_id")
-              for r in s.execute(text(qry),params).mappings():
-                  oid=r['order_id']
-                  if oid not in dates:continue
-                  canceled=r['status']=='2' or r['cancel_time'] is not None or r['item_status']=='301' and (not r['coupon_refund_time'] or r['coupon_refund_time']<cutoff)
-                  if canceled:excluded.add(oid)
-                  elif r['status']=='1':
-                      hits.add(oid)
-                      active[(oid,r['coupon_id'])]=r['verify_time']
-                      if r['latest_refund_at'] and r['latest_refund_at']<cutoff:groups['latest'].add(oid)
-                      if r['coupon_refunded_cent']:groups['ref_cent'].add(oid)
-                      if r['coupon_refunded_amount_cent']:groups['amount_cent'].add(oid)
-                      if r['coupon_refund_time'] and r['coupon_refund_time']<cutoff:groups['refund_time'].add(oid)
-                      if int(r['evidence'].get('refund_time') or 0)>0:groups['refund_raw'].add(oid)
-                      if int(r['evidence'].get('refund_amount') or 0)>0:groups['refund_raw_amount'].add(oid)
-              for r in s.execute(text("select distinct order_id,refund_completed_at,refund_amount_cent from raw_douyin_refund_records where normalized_refund_status=2 and refund_completed_at>=:start and refund_completed_at<:cut"),params):
-                  groups['table'].add(r.order_id)
-              for r in s.execute(text("select order_id,coupon_id,refund_type,occurred_at from douyin_refund_event where refund_status=2 and occurred_at>=:start and occurred_at<:cut"),params):
-                  if (r.order_id,r.coupon_id) in active and active[(r.order_id,r.coupon_id)]<=r.occurred_at:groups['ledger-'+str(r.refund_type)].add(r.order_id)
-              q="""select order_id,refund_completed_at,d->>'certificate_id' cid,d->>'refund_status' st,
-              d->>'complete_time' finished,d->>'refund_type' kind
-              from raw_douyin_refund_records cross join lateral jsonb_array_elements(raw_payload::jsonb->'refund_info_list') d
-              where normalized_refund_status=2 and refund_completed_at>=:start and refund_completed_at<:cut"""
-              for r in s.execute(text(q),params):
-                  if (r.order_id,r.cid) not in active:continue
-                  groups['children'].add(r.order_id)
-                  if r.st!='500':continue
-                  groups['child_ok'].add(r.order_id)
-                  if active[(r.order_id,r.cid)]<=r.refund_completed_at:
-                      groups['after'].add(r.order_id)
-                      if int(r.finished or '0')>0 and int(r.finished)<cutoff.timestamp():groups['child_timed'].add(r.order_id)
-              for lag in [0,7,30]:
-                  end=day-dt.timedelta(days=lag+1)
-                  cohort={oid for oid,d in dates.items() if end-dt.timedelta(days=29)<=d<=end}
-                  valid=cohort&(hits-excluded)
-                  print('check exclusions',lag,len(cohort),len(valid),len(cohort&excluded),{k:len(valid&v) for k,v in groups.items()})
-              print('check source counts',len(groups['table']))
+          def collect(service,code):
+              res=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=('package='+repr(package)+'\n'+common+code).encode(),capture_output=True,timeout=300)
+              lines=[s[6:] for s in res.stdout.splitlines() if re.fullmatch(rb'SEALED[a-zA-Z0-9+/=]{520,250000}',s)]
+              if res.returncode or len(lines)!=1:
+                  print('ops159',service,'failed',re.findall(rb'File "([^"]+)", line (\d+)',res.stderr)[-4:],re.findall(rb'(\w+Error):',res.stderr)[-2:],file=sys.stderr)
+                  raise RuntimeError('preview gate')
+              return lines[0].decode()
+          import sys
+          region=collect("api",r'''
+          with get_session_factory()() as s:
+              s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+              edition=clue_daily.latest(s,day)
+              report=edition.content
+              stores=report['stores']
+              rows,source_date=directory.read_directory(with_names=True)
+              owners=directory.organization_owners(stores,rows)
+              matched=directory.match_recipients(stores,rows,source_date,report['lead_store_counts'],report['metric_store_counts'])
+              ranks={r['store_id']:r['rank'] for r in matched['mail']['ranking']}
+              paths=[p for group in config.PATHS.values() for p in group]
+              def metric(row):
+                  keys=['assigned','asof_followed','asof_pending','todo','due_soon','numerator','denominator','cumulative','verified','received']
+                  assert all(type(row[k])==int for k in keys)
+                  return {k:row[k] for k in keys}
+              groups={}
+              for path in paths:
+                  owner=owners[path]
+                  assert owner and isinstance(owner,str)
+                  total=next(row for row in report['regions'] if row['region']==path)
+                  members=[s for s in stores if s['region']==path and s['store_id'] in ranks and s['assigned']]
+                  members.sort(key=lambda s:(ranks[s["store_id"]] or 999999,s["name"]))
+                  groups[path]=dict(owner=owner,total=metric(total),stores=[dict(name=m['name'],**metric(m)) for m in members])
+              assert len(groups)==17
+              seal(dict(regions=groups,edition=edition.revision,snapshot_at=report["snapshot_at"],activity_date=report["activity_date"],ranking_date=report["ranking_date"]))
           ''')
+          sales=collect("worker",r'''
+          from apps.api.dy_api.cloud_push.source import Api,TZ
+          api=Api()
+          with get_session_factory()() as s:
+              data=business.snapshot(s,day,api)
+              data.pop("_event_count")
+              data["summary"]["ranking"]=[r for r in data["summary"]["ranking"] if r.get("live")][:5]
+          def read(shift):
+              start=int(datetime.datetime.combine(day-datetime.timedelta(days=shift),datetime.time(),TZ).timestamp())
+              stop=start+54000
+              return sales.aggregate(api.orders(start,stop),start,stop)
+          seal(dict(sales=data,current=read(0),prior=read(1)))
+          ''')
+          print(json.dumps({'region':region,'sales':sales}))
 
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud159-preview
+          path: ${{ runner.temp }}/review.sealed
+          retention-days: 1
+          if-no-files-found: error
