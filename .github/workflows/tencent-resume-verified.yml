@@ -11,7 +11,7 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-156-national-20261228'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
         with:
@@ -319,13 +319,15 @@ jobs:
               for module in ['clue-overview']:
                   report('prewarm',module)
                   name='metrics-156-'+str(os.getpid())+'-'+module
+                  worker_code="import time\nfrom datetime import datetime\nfrom sqlalchemy import text\nfrom apps.api.dy_api import clue_daily\nfrom apps.worker.dashboard_publications import run_tick,get_session_factory,load_builder,check_ready,READY_RETRY_RESULTS\nkey='clue-overview'\nfactory=get_session_factory()\ndef current():\n    with factory() as s:\n        s.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n        day=datetime.now(clue_daily.SHANGHAI).date()\n        ed=clue_daily.latest(s,day)\n        expected=clue_daily.wecom_revision(s,day)\n        return bool(ed and expected and ed.content.get('wecom_v33',{}).get('source')==expected)\ndeadline=time.monotonic()+650\nwhile True:\n    outcome=run_tick(factory,{key:load_builder(key)},snapshot=True)[key]\n    print('TICK_'+outcome,flush=True)\n    if current() and check_ready(factory,(key,)):\n        print(\"READY_CURRENT_EDITION\")\n        break\n    if outcome not in READY_RETRY_RESULTS or time.monotonic()>deadline:raise RuntimeError(\"CURRENT_EDITION_MISSING\")\n    time.sleep(12)\n"
                   try:
-                      res=compose(override,'run','--name',name,'--rm','--no-deps','-T','publication-worker','python',
-                                  '-m','apps.worker.dashboard_publications','--once','--require-ready','--module',module,'--ready-wait-seconds','800',limit=860)
+                      res=compose(override,'run','--name',name,'--rm','--no-deps','-T','publication-worker','python','-B','-',feed=worker_code.encode(),limit=1460)
                   except subprocess.TimeoutExpired:
                       subprocess.run(['docker','stop','-t','18',name],timeout=45,capture_output=True)
                       raise
+                  report('prewarm_outcome',re.findall(rb'(?m)^TICK_[A-Za-z_]+$',res.stdout)[-4:])
                   ensure_success(res,'warm_'+module)
+                  check(b'READY_CURRENT_EDITION' in res.stdout,'stale edition')
               warmcheck(override)
           def publication_stop():
               ensure_success(compose(original,'stop','--timeout','30','publication-worker'),'publisher_stop')
