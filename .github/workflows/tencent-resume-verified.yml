@@ -7,7 +7,7 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  metrics-check:
+  metrics-stage:
     if: github.ref == 'refs/heads/ops/dydata-156-live'
     runs-on: ubuntu-latest
     timeout-minutes: 75
@@ -17,7 +17,7 @@ jobs:
           ref: 0f147f82b3c82bcf9b49ceaed41f8757e70ebdfe
           fetch-depth: 2
           persist-credentials: false
-      - name: DYDATA-156 check
+      - name: DYDATA-156 stage
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -164,6 +164,38 @@ jobs:
               if actual==before:return after,'exact'
               if before and not actual:
                   return None,'absent'
+              if s=='web' and name.endswith(('ClueCenterPage.tsx','DouyinRankingPage.tsx','types/dashboard.ts')):
+                  text=actual.decode()
+                  def edit(old,new,n=1):
+                      nonlocal text
+                      check(text.count(old)==n, 'unexpected '+name+' anchor '+str(len(old)))
+                      text=text.replace(old,new)
+                  if name.endswith('ClueCenterPage.tsx'):
+                      edit('"clue-task-v3"','"clue-task-v4"')
+                      edit('label="核销率"','label="线索核销率（考核）"')
+                      for x,y in [('按实际接收任务统计','按当前范围统计'),(' 个接收任务',' 个样本'),('跟进和核销率按接收日期','跟进率和线索核销率按接收日期'),('计入本轮门店核销率','计入本轮门店线索核销率')]:
+                          text=text.replace(x,y)
+                  elif name.endswith('types/dashboard.ts'):
+                      key='  verificationRate: number | null;\n'
+                      edit(key,key+'  orderVerificationNumerator?: number | null;\n  orderVerificationDenominator?: number | null;\n  orderVerificationRate?: number | null;\n',2)
+                  else:
+                      edit('"clue-task-v1"','"clue-task-v2"')
+                      edit('  VERIFICATION_RATE_DESCRIPTION,\n','  VERIFICATION_RATE_DESCRIPTION,\n  ORDER_VERIFICATION_DESCRIPTION,\n')
+                      for mark in ('key: "verificationRate"', 'label="核销率"'):
+                          line=next(line for line in text.splitlines() if mark in line)
+                          check('VERIFICATION_RATE_DESCRIPTION' in line and 'verificationNumerator' in line,'rate source')
+                          sales=next(line for line in after.decode().splitlines() if ('key: "orderVerificationRate"' if 'key:' in mark else 'label="订单核销率（非考核）"') in line)
+                          if 'numeric: true' not in line:
+                              sales=sales.replace('numeric: true, ','')
+                          edit(line,line.replace('"核销率"','"线索核销率（考核）"').replace('/ 接收 ','/ 接收线索 ')+'\n'+sales)
+                      text=text.replace('/ 接收 {displayCount(metricsWarming ? undefined : totals?.followDenominator)','/ 样本 {displayCount(metricsWarming ? undefined : totals?.followDenominator)')
+                      if '<MetricStrip columns={4}>' in text:
+                          edit('<MetricStrip columns={4}>','<MetricStrip columns={5}>')
+                      elif 'metric-grid metric-grid--four' in text:
+                          edit('className="metric-grid metric-grid--four"','className="metric-grid metric-grid--four" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(192px, 100%), 1fr))" }}')
+                      else:
+                          raise RuntimeError("unrecognized panel")
+                  return text.encode(),'ported'
               # All previous production changes must survive, even in modules shared with finance.
               lines=before.decode().splitlines(True)
               new=after.decode().splitlines(True)
@@ -192,6 +224,142 @@ jobs:
               report(s,dict(summary))
           check(all(len(rows)==sum(k.startswith('apps/web/')==(s=='web') for k in patches) for s,rows in merged.items()),'source mismatch')
           report('preflight_ok',rev[:12])
+
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (modules/'node_modules').resolve()==modules/'node_modules'
+              assert (modules/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("worker")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+
+
+          release=base/'releases'/('metrics-'+rev[:16])
+          check(release.parent.resolve()==release.parent and release.parent.is_dir(),'release parent')
+          release.mkdir(mode=0o700,exist_ok=True)
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode&0o077)==0,'release directory')
+          check(not (release/'active.json').exists(),'already deployed')
+          candidate=release/'candidate.json'
+          original=release/'original.json'
+          webdir=release/'web'
+          def write(name,fields):
+              temp=release/(name+'.partial')
+              temp.write_text(json.dumps(fields,sort_keys=True))
+              temp.replace(release/name)
+          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          def tag(s,kind):return 'dy-156-'+s+':'+kind+'-'+rev[:12]
+          def images(kind):return {"services":{s:{"image":tag(s,kind)} for s in services}}
+          def guard():
+              check(layers("worker")[:7]==layers("api") and layers("api")[:6]==layers("web"),"compose lineage")
+              check(all(old[k]['Id']==v['Id'] for k,v in collect_live().items()),'changed deployment')
+              check(query_revision()=='20261223_0080','migration conflict')
+          def validate(override,hashes):
+              check(json.loads(override.read_text())==images('new' if override==candidate else 'old'),'image overlay')
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'compose invalid')
+              config=json.loads(r.stdout)
+              for s in services:
+                  spec=config['services'][s]
+                  check(image_id(spec['image'])==hashes[s],"tag changed")
+                  actual=envmap(old[s])
+                  check(all(str(v).replace('$$','$')==actual.get(k) for k,v in spec.get('environment',{}).items()),'environment drift')
+                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),'mount drift')
+                  check(not spec.get('privileged'),'privileged service')
+          guard()
+          def root_readable(path):
+              for p in path.rglob('*'):
+                  check(not p.is_symlink(),'linked build file')
+                  p.chmod(0o755 if p.is_dir() else 0o644)
+          def build(s,folder):
+              base_image=tag(s,'old')
+              check(image_id(base_image)==old[s]['Image'],'base mismatch')
+              path=folder/'Dockerfile'
+              path.write_text('FROM '+base_image+'\nCOPY files/ '+('/usr/share/nginx/html/' if s=='web' else '/app/')+'\n')
+              root_readable(folder)
+              result=subprocess.run(['docker','build','--network=none','--pull=false','-t',tag(s,'new'),str(folder)],capture_output=True,timeout=135)
+              check(not result.returncode,'incremental build failed '+s)
+              report('isolated_image',s,image_id(tag(s,'new'))[7:19])
+          def package():
+              check(backups and shutil.disk_usage(base).free>max(10*2**30,0.15*usage.total)+backups[0].stat().st_size*1.5,'backup headroom')
+              for s in services:
+                  call('docker','tag',old[s]['Image'],tag(s,'old'))
+              write('original.json',images('old'))
+              validate(original,{s:old[s]['Image'] for s in services})
+              with tempfile.TemporaryDirectory(dir=release) as tmp:
+                  root=Path(tmp)
+                  stage=root/'web'
+                  copy_web(stage)
+                  baseline=build_web(stage,'baseline')
+                  check(baseline==prior,'retained frontend not identical')
+                  report("baseline_identical",len(baseline))
+                  for name,value in merged["web"].items():
+                      (stage/name.removeprefix("apps/web/")).write_bytes(value)
+                  compiled=build_web(stage,'candidate')
+                  check(compiled['index.html']!=entry,'unchanged frontend')
+                  bundle=b''.join(p.read_bytes() for p in (stage/'dist/assets').glob('*.js'))
+                  check(all(x.encode() in bundle for x in ('orderVerificationRate','clue-task-v4','clue-task-v2')), 'missing frontend features')
+                  copy=root/'nginx'
+                  shutil.copytree(stage/'dist',copy/'files')
+                  build("web",copy)
+                  for s in ['api','worker','publication-worker']:
+                      work=root/s
+                      for name,value in merged[s].items():
+                          path=work/'files'/name
+                          path.parent.mkdir(parents=True,exist_ok=True)
+                          path.write_bytes(value)
+                      build(s,work)
+                  if not webdir.exists():
+                      shutil.copytree(stage,webdir,ignore=shutil.ignore_patterns('node_modules'))
+                  check(artifact(webdir/'dist')==compiled and listfiles(webdir)==listfiles(stage),'retained candidate')
+              write("candidate.json",images('new'))
+              hashes={s:image_id(tag(s,'new')) for s in services}
+              validate(candidate,hashes)
+              script="""from apps.api.dy_api.dashboard_publications import clues, ranking, ranking_build, sources
+          from apps.api.dy_api import clue_daily,clue_daily_wecom
+          from apps.api.dy_api.dashboard_publications.metric_scope import report_flags
+          from apps.api.dy_api.dashboard_publications.daily_metrics import DailyCoverage
+          assert sources.TASK_METRICS_CONTRACT_VERSIONS=={'clue-overview':'clue-task-v4','douyin-ranking':'clue-task-v2'}
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
+          assert ScriptDirectory.from_config(Config('alembic.ini')).get_heads()==['20261226_0156']
+          print('VALIDATED')"""
+              for s in ['api','worker','publication-worker']:
+                  r=subprocess.run(['docker','run','--rm','--network','none','--read-only','--tmpfs','/tmp:size=96m','--cpus=1','--memory=640m','--entrypoint','python',hashes[s],'-B','-c',script],capture_output=True,timeout=90)
+                  if r.returncode:report('import_error',s,re.findall(rb'(\w+Error):',r.stderr)[-1:])
+                  check(r.returncode==0 and b'VALIDATED' in r.stdout,'isolated imports')
+              guard()
+              write('prepared.json',dict(original={s:old[s]['Image'] for s in services},created=hashes,rev=rev,time=time.time(),web=compiled,previous_web=prior))
+              report('stage_passed',rev[:12],compiled['index.html'][:16])
+          package()
           PYREMOTE
           python3 - "$RUNNER_TEMP/metrics156.py" "$RUNNER_TEMP/inputs" <<'FINAL'
           import sys,pathlib
