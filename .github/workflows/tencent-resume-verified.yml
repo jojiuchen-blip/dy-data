@@ -5,84 +5,123 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: dydata-check-readonly-159
   cancel-in-progress: false
 jobs:
-  resume:
+  cloud-push:
+    if: github.ref == 'refs/heads/ops/dydata-159-read-20261228'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
-      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
-      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    timeout-minutes: 8
     steps:
-      - name: Verify immutable release evidence
+      - name: Read current publication totals only
+        shell: bash
+        env:
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'PY' > "$RUNNER_TEMP/check.py"
+          import base64,zlib,os,json,datetime as dt,re
+          from collections import defaultdict,Counter
+          from sqlalchemy import text,select
+          from apps.api.dy_api import clue_daily,clue_daily_poster
+          from apps.api.dy_api.db import get_session_factory
+          from apps.api.dy_api.dashboard_publications.schema import heads,runs
+          from apps.api.dy_api.dashboard_publications.ranking_schema import orders as o, organizations as org
+          from apps.api.dy_api.models import ClueDailyEdition,ClueDailyDelivery,RawDouyinOrder
+          from apps.api.dy_api.cloud_push.source import PRODUCTS
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          def seal(d):
+              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuWdKiZIjWFd8CSxgLYIkyBEhEQ0m7fBo+AGaMShyVSVQiO/62+eZ8D+47ec9h6jtFGij2qdNrChoUlbc7JugY0El9fmqcMCuZEIXgJywYrF4l9hKEY68WxqWloNnONimksUJwoL0x/37JsUTtTkFukqikKxCN9M+7qPlg7BBq+YZ3mofvks5Jz+/PUQL0Lfkc0ej/TTexgtOMcqd5UVfMiilpY/SxMkjCiHEPhJVgcktvlvR88+qHrVwRGi8UNjMZmByi/vq2aAOsLacxaiT6Yw0DV0ngskN9wyVYK2UKSnuQVugQnuFuomExhNfVdKCDobFD3wMtGzmVXJhbR8qJDhZjCitUtC1oWFr5tg8oziETUj7X9MumqzRpYGiVqTGndRb5YtJOaTjmZEPHDvx3N24dJlNlWfgPJLkmZPKtojzMrLfdiXsLLX6brDIx6IKl1o5DR1PZI80ock8vx/fIIcvZ/VjmysN/K1yrBcmd1XuBUEEt2r9J7eNlU5tQ5tdAgMBAAE='))
+              secret=AESGCM.generate_key(256)
+              nonce=os.urandom(12)
+              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
+              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
+          
+          tz=clue_daily.SHANGHAI
+          day=dt.date(2026,12,28)
+          out={}
+          def brief(counts):return [counts.get(k) for k in ('total','verified','refunded','open')]
+          def when(d):return d.astimezone(tz).isoformat(timespec='seconds')
+          with get_session_factory()() as s:
+              s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+              s.execute(text("SET LOCAL statement_timeout='45s'"))
+              assert s.scalar(text('show transaction_read_only'))=='on'
+              R=ClueDailyDelivery
+              E=ClueDailyEdition
+              deliveries=s.execute(select(R.report_date,R.revision,R.part,R.status,R.updated_at).where(R.target.in_(('test','live')),R.report_date>=day-dt.timedelta(days=1)).order_by(R.updated_at)).all()
+              out['deliveries']=[[str(t[0]),t[1],t[2],t[3],when(t[4])] for t in deliveries]
+              history=s.execute(select(E.report_date,E.revision,E.published_at,E.content["wecom_v33"]["orders_30d"],E.content["wecom_v33"]["orders_30d_unmapped"],E.content["wecom_v33"]["metric_scope"],E.content["wecom_v33"]["window_start"],E.content["wecom_v33"]["window_end"]).where(E.report_date>=day-dt.timedelta(days=1)).order_by(E.report_date,E.revision)).all()
+              changes=[]
+              last=None
+              for rd,version,t,a,b,scope,w1,w2 in history:
+                  if not isinstance(a,dict):continue
+                  label=[str(rd),scope,brief(a),brief(b or {}),w1,w2]
+                  if label!=last:changes.append([version,when(t),*label])
+                  last=label
+              out['history']=changes[-26:]
+              ed=clue_daily.latest(s,day)
+              snap=ed.content['wecom_v33']
+              out['latest']=[ed.revision,ed.content['snapshot_at'],brief(snap['orders_30d']),brief(snap['orders_30d_unmapped'])]
+              html=clue_daily_poster.render_wecom_html(ed.content,revision=ed.revision,report_date=day,target="test",correction=False,part=1)
+              out['poster']=re.findall('已核 ([0-9,]+) / ([0-9,]+) 单',html)[:1]+[clue_daily_poster._percent(snap['orders_30d']['verified'],snap['orders_30d']['total'])]
+              info={row.module:row for row in s.execute(select(runs).join(heads,heads.c.publication_id==runs.c.id))}
+              c,r=info['clue-overview'],info['douyin-ranking']
+              out['published']=[when(c.cutoff),when(r.cutoff)]
+              start=dt.datetime.combine(dt.date.fromisoformat(snap['window_start']),dt.time.min,tz)
+              end=dt.datetime.combine(dt.date.fromisoformat(snap['window_end'])+dt.timedelta(days=1),dt.time.min,tz)
+              v=s.scalar(select(org.c.mapping_version).where(org.c.publication_id==r.id,org.c.effective_from<=start).order_by(org.c.effective_from.desc()).limit(1))
+              stores=set(s.scalars(select(org.c.store_id).where(org.c.publication_id==r.id,org.c.mapping_version==v)))
+              cols=o.c
+              sel=select(cols.store_id,cols.order_verified,cols.reason,cols.order_id).where(cols.publication_id==r.id,cols.occurred_at>=start,cols.occurred_at<end,cols.is_jingcheng.is_(True))
+              stats=defaultdict(lambda:[0,0])
+              def add(k,x):
+                  stats[k][0]+=1
+                  stats[k][1]+=int(x)
+              ids={}
+              for sid,x,reason,oid in s.execute(sel):
+                  add("all",x)
+                  key="included" if sid in stores else "no_roster" if sid else "no_store"
+                  add(key,x)
+                  ids[oid]=(key,x)
+                  if reason:add('reason_'+(reason if re.fullmatch('[a-zA-Z_]{1,80}',reason) else 'other'),x)
+              out['ranking']=stats
+              by_role=defaultdict(lambda:[0,0])
+              groups=Counter()
+              ref=set()
+              sql="""select order_id,raw_payload->'order_sale_info'->>'sale_role' as role,raw_payload->'products'->0->>'product_id' as pid,
+              create_order_time,pay_time,coalesce(sale_time,pay_time) at_sale
+              from raw_douyin_orders where (create_order_time>=:a and create_order_time<:b or coalesce(sale_time,pay_time)>=:a and coalesce(sale_time,pay_time)<:b) and pay_time is not null"""
+              for row in s.execute(text(sql),dict(a=start,b=end)):
+                  if row.order_id in ids:
+                      key,x=ids[row.order_id]
+                      role=row.role if row.role in ['商家','职人','达人','平台','其他'] else '其他或未标记'
+                      by_role[key+'-'+role][0]+=1
+                      by_role[key+'-'+role][1]+=x
+                  if row.pid in PRODUCTS and start<=row.create_order_time<end and row.create_order_time.astimezone(tz).date()==row.pay_time.astimezone(tz).date():
+                      ref.add(row.order_id)
+              out['roles']=by_role
+              out['business_comparison']=[len(ref),len(ref-ids.keys()),len(ids.keys()-ref)]
+              out['by_center']=[len(snap['orders_30d_centers']),sum(z['total'] for z in snap['orders_30d_centers'].values()),sum(z['verified'] for z in snap['orders_30d_centers'].values())]
+              out['has_scope']=snap.get('metric_scope')
+          seal(out)
+          PY
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n docker exec -i dy-dashboard-api-1 python -B -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/observed"
+          python3 - <<'END'
+          import re,os,pathlib
+          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'observed'
+          lines=[s for s in p.read_text().splitlines() if re.fullmatch(r'SEALED[a-zA-Z0-9+/=]{520,30000}',s)]
+          assert len(lines)==1
+          print(lines[0])
+          END
