@@ -23,7 +23,8 @@ def window_revision(generations):
     """All 29 adjacent pairs are required; changing any daily generation invalidates the pair of images."""
     if len(generations) != WINDOW - 1:
         return None
-    return sha256("|".join(generations[day] for day in sorted(generations)).encode()).hexdigest()
+    revision = "|".join(generations[day] for day in sorted(generations))
+    return sha256(("sales-roster-v1|" + revision).encode()).hexdigest()
 
 
 def previous_revision(session, day):
@@ -56,6 +57,29 @@ def _order_counts():
 def _paths(roster, store_id):
     path = roster.get(store_id, ("", ""))[1]
     return path.partition(" / ")[0], path.rpartition(" / ")[0]
+
+
+def _sales_paths(session, start, roster):
+    """Use the ranking board's period-start sales roster, independently of current lead ownership."""
+    from .dashboard_publications.sources import effective_organization_version
+    from .ranking_schema_v1 import org_history
+
+    mode, version = effective_organization_version(session, start)
+    if mode == "legacy":
+        return {sid: _paths(roster, sid) for sid in roster if all(_paths(roster, sid))}
+    if version is None:
+        return {}
+    # Area corrections never modify the two parent names used in the poster.
+    org = org_history.c
+    paths = {}
+    for sid, center, district in session.execute(
+        select(org.store_id, org.service_center_name, org.district_name).where(org.mapping_version == version)
+    ):
+        parts = [(value or "").strip() for value in (center, district)]
+        valid = all(p and p != "待补充归属" and len(p) <= 100
+                    and not any(c in p for c in ("@", "＠", "\r", "\n", "://", " / ")) for p in parts)
+        paths[sid] = (parts[0], " / ".join(parts)) if valid else ("", "")
+    return paths
 
 
 def _ranks(paths, orders):
@@ -109,9 +133,10 @@ class RollingReport:
                 row["leads"] += 1
                 row["followed"] += int(followed)
 
+        sales_paths = _sales_paths(session, self.start, roster)
         for store_id, status in self._orders(session, cutoff):
-            center, district = _paths(roster, store_id)
-            rows = [data["orders_30d"]] if store_id else []
+            center, district = sales_paths.get(store_id, ("", ""))
+            rows = [data["orders_30d"]] if store_id in sales_paths else []
             if center and district:
                 rows.extend((data["orders_30d_centers"][center], data["orders_30d_districts"][district]))
             else:

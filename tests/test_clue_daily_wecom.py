@@ -85,6 +85,30 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     assert "multi" not in json.dumps(summary)
 
 
+def test_sales_follow_period_start_roster_and_exclude_unassigned_rows_from_national(db_session, monkeypatch):
+    from apps.api.dy_api.ranking_schema_v1 import org_history
+
+    s = db_session
+    _ready(s)
+    org_history.create(s.connection(), checkfirst=True)
+    window = rolling.RollingReport(END)
+    for version, delta, center, stores in (("start", 0, "原中心", "A"), ("later", 1, "新中心", "AB")):
+        for sid in stores:
+            s.execute(org_history.insert().values(
+                mapping_version=version, store_id=sid, service_store_code=sid, store_name="门店" + sid,
+                effective_from=(window.start + timedelta(days=delta)).astimezone(MIDNIGHT.tzinfo),
+                service_center_name=center, district_name="大区", area_name="区域", source_hash="test"))
+    monkeypatch.setattr(window, "_orders", lambda *_: [
+        ("A", "verified"), ("A", "open"), ("B", "verified"), ("X", "refunded"), (None, "open")])
+    _observe(window, "received", "B", 6, followed=1)
+    summary = window.build(s, NOW, ROSTER, {"centers": [], "districts": []}, "ready")
+    assert summary["orders_30d"] == dict(total=2, verified=1, refunded=0, open=1)
+    assert summary["orders_30d_unmapped"] == dict(total=3, verified=1, refunded=1, open=1)
+    assert summary["orders_30d_centers"] == {"原中心": summary["orders_30d"]}
+    assert summary["orders_30d_districts"] == {"原中心 / 大区": summary["orders_30d"]}
+    assert summary["centers"]["乙"] == dict(leads=1, followed=1)
+
+
 def test_rank_ties_use_exact_ratio_then_volume_then_full_path():
     orders = {"B": dict(verified=5000, total=10000), "A": dict(verified=1, total=2),
               "C": dict(verified=5001, total=10000), "D": dict(verified=1, total=2),
