@@ -79,6 +79,7 @@ jobs:
               cutoff=dt.datetime.combine(day,dt.time(),TZ)
               params=dict(start=cutoff-dt.timedelta(days=60),cut=cutoff,yesterday=cutoff-config.DAY,products=sorted(PRODUCTS))
               dates={r.order_id:r.create_order_time.astimezone(TZ).date() for r in s.execute(text(business.ORDER_SQL),params) if r.create_order_time.astimezone(TZ).date()==r.pay_time.astimezone(TZ).date()}
+              active={}
               hits=set()
               excluded=set()
               groups=defaultdict(set)
@@ -90,6 +91,7 @@ jobs:
                   if canceled:excluded.add(oid)
                   elif r['status']=='1':
                       hits.add(oid)
+                      active[(oid,r['coupon_id'])]=r['verify_time']
                       if r['latest_refund_at'] and r['latest_refund_at']<cutoff:groups['latest'].add(oid)
                       if r['coupon_refunded_cent']:groups['ref_cent'].add(oid)
                       if r['coupon_refunded_amount_cent']:groups['amount_cent'].add(oid)
@@ -98,6 +100,20 @@ jobs:
                       if int(r['evidence'].get('refund_amount') or 0)>0:groups['refund_raw_amount'].add(oid)
               for r in s.execute(text("select distinct order_id,refund_completed_at,refund_amount_cent from raw_douyin_refund_records where normalized_refund_status=2 and refund_completed_at>=:start and refund_completed_at<:cut"),params):
                   groups['table'].add(r.order_id)
+              for r in s.execute(text("select order_id,coupon_id,refund_type,occurred_at from douyin_refund_event where refund_status=2 and occurred_at>=:start and occurred_at<:cut"),params):
+                  if (r.order_id,r.coupon_id) in active and active[(r.order_id,r.coupon_id)]<=r.occurred_at:groups['ledger-'+str(r.refund_type)].add(r.order_id)
+              q="""select order_id,refund_completed_at,d->>'certificate_id' cid,d->>'refund_status' st,
+              d->>'complete_time' finished,d->>'refund_type' kind
+              from raw_douyin_refund_records cross join lateral jsonb_array_elements(raw_payload::jsonb->'refund_info_list') d
+              where normalized_refund_status=2 and refund_completed_at>=:start and refund_completed_at<:cut"""
+              for r in s.execute(text(q),params):
+                  if (r.order_id,r.cid) not in active:continue
+                  groups['children'].add(r.order_id)
+                  if r.st!='500':continue
+                  groups['child_ok'].add(r.order_id)
+                  if active[(r.order_id,r.cid)]<=r.refund_completed_at:
+                      groups['after'].add(r.order_id)
+                      if int(r.finished or '0')>0 and int(r.finished)<cutoff.timestamp():groups['child_timed'].add(r.order_id)
               for lag in [0,7,30]:
                   end=day-dt.timedelta(days=lag+1)
                   cohort={oid for oid,d in dates.items() if end-dt.timedelta(days=29)<=d<=end}
