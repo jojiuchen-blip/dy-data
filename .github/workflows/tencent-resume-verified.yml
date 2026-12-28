@@ -292,7 +292,7 @@ jobs:
                       return src
                   old_text=path.read_text()
                   if name.endswith('AdminClueDailyPage.tsx'):
-                      check(digest(old_text.encode()).startswith('a9a05c9623cb8348'),'daily page drift')
+                      check(digest(old_text.encode()).startswith('5628b6064dbfd8a810f52787033cd9d11ba22b6886c879a00defc5594f29bb35'),'daily page drift')
                       return src
                   check(name.endswith('api/client.ts') and 'fetchCloudPush' not in old_text,'client')
                   return old_text.rstrip()+'\n\n'+src[src.index('export interface PushTarget '):]
@@ -380,6 +380,10 @@ jobs:
           from apps.api.dy_api import clue_daily,clue_daily_directory as directory
           from datetime import datetime
           from apps.worker import scheduler
+          from apps.api.dy_api import clue_daily_delivery
+          assert clue_daily_delivery.configured()
+          assert len(sms.workbook(["13800000000"]))>0
+          print("check relay workbook generated in memory",flush=True)
           from apps.worker.pipeline import build_douyin_client_from_env
           from apps.api.dy_api.clue_daily_poster import render_poster_png
           factory=get_session_factory()
@@ -408,6 +412,8 @@ jobs:
                   select count(*) from clue_daily_deliveries;
                   select count(*) from clue_daily_deliveries where status in ('queued','running','sending')""")
           def apply():
+              key='DY_CLUE_DAILY_SECRET'
+              check(len(envmap(old['api']).get(key,'').strip())>=32 and envmap(old['worker']).get(key)==envmap(old['api'])[key],'robot key mismatch')
               before=delivery_state()
               check(before.splitlines()[-1]=='0','pending deliveries')
               guard()
@@ -417,6 +423,9 @@ jobs:
               validate(candidate,prepared['created'])
               check(delivery_state()==before,'active delivery change')
               changed=[]
+              def abort(*args):raise RuntimeError('interrupted')
+              signal.signal(signal.SIGHUP,abort)
+              signal.signal(signal.SIGTERM,abort)
               try:
                   for s in ('api','web','worker'):
                       if s=='worker':when_idle()
@@ -436,9 +445,17 @@ jobs:
                   check('start_threads' in docker('worker','cat','/app/apps/worker/scheduler.py'),'worker schedule')
                   content=call("docker","exec","dy-dashboard-worker-1","python","-B","-c","from apps.api.dy_api.db import get_session_factory;from apps.api.dy_api.cloud_push import config; s=get_session_factory()();rows=config.describe(s);assert len(rows)==8 and all(not r['enabled'] for r in rows);print('inactive')")
                   check(content.endswith('inactive'),'task readback')
+                  for step in range(16):
+                      logs=subprocess.run(['docker','logs','--tail','300',settings('worker')['Id']],capture_output=True,timeout=8)
+                      if b'cloud_push_started lanes=3' in logs.stdout+logs.stderr:break
+                      time.sleep(2)
+                  else:raise RuntimeError("scheduler has not started")
+                  report('cloud_push_started lanes=3')
                   write('active.json',dict(rev=rev,verified_at=time.time(),schema=query_revision(),images=prepared['created']))
                   report('LIVE',rev,'8 targets disabled, no posts',query_revision())
               except BaseException:
+                  signal.signal(signal.SIGHUP,signal.SIG_IGN)
+                  signal.signal(signal.SIGTERM,signal.SIG_IGN)
                   if delivery_state()!=before:
                       report('delivery_state_changed_manual_review')
                       raise
