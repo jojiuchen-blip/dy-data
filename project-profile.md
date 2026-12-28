@@ -1,3 +1,5 @@
+> **2026-12-28**　[DYDATA-150](https://linear.app/keith-lim/issue/DYDATA-150) 线索关闭原因显示。复用原有原因码，独立验证商品配置与存量重派。见[实施记录](docs/devlog/20261228_clue_timeout_labels.md)。
+
 > **2026-12-27 来客导出修复**　[DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) / S4 / 月结 T1.1。腾讯云采集端已按任务完整行下载并优先复用已有报表。来客拒绝新增时暂停申请 6 小时，纳入现有运维巡检。按用户决定保留全部记录，详见[发布与数据回读](docs/verification/20261227-dydata-157-laike-export.md)。
 
 > **2026-12-27 企微日报定时修复**　[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) / S4 / 日报 T0.1。测试群每天 09:00 定时，正式群未开启。已部署独立出图与首张发送前整组换版，见[核对记录](docs/verification/20261227-dydata-155-delivery.md)。真实定时接收待核实。

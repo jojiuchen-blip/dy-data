@@ -52,7 +52,9 @@ const clueReasonLabels: LabelMap = {
   order_verified: "订单已核销",
   order_refunded: "订单已退款",
   allocated_to_store: "已分配至门店",
-  sla_expired: "首次跟进时限已到",
+  sla_expired: "首次跟进超时",
+  first_sla_expired: "首次跟进超时",
+  product_reentry: "未跟进线索按新规则重新分配",
   protection_expired: "跟进保护期已结束",
   terminal_closed: "线索已关闭",
   reassigned: "已重新分配",
@@ -387,7 +389,7 @@ export function displayClueReason(value: string | null | undefined): string {
   return displayEnumLabel(
     value,
     clueReasonLabels,
-    "关键事实不一致，待总部治理",
+    "原因待核实",
     "clue reason",
   );
 }

@@ -1,3 +1,5 @@
+> **2026-12-28**　[DYDATA-150](https://linear.app/keith-lim/issue/DYDATA-150) 线索关闭原因显示。复用原有原因码，独立验证商品配置与存量重派。见[实施记录](../devlog/20261228_clue_timeout_labels.md)。
+
 # 来客核销及成交报表导出修复（2026-12-27）
 
 [DYDATA-157](https://linear.app/keith-lim/issue/DYDATA-157) 已将固定列下载、有效报表复用和配额告警部署至腾讯云。按用户选择保留来客全部记录。分佣预估须经两份文件和流水校验后才能更新，正式月结保持原规则。详见[发布与数据回读](../verification/20261227-dydata-157-laike-export.md)。
