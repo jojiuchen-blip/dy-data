@@ -87,6 +87,38 @@ and (v.raw_payload->'sku'->>'sku_id'=any(:products) or v.sku_id=any(:products))
 """
 
 
+REFUNDS_SQL = """
+select r.order_id,d->>'certificate_id' as coupon_id,r.refund_completed_at,
+       d->>'complete_time' as completed
+from raw_douyin_refund_records r
+cross join lateral jsonb_array_elements(
+    case when jsonb_typeof(r.raw_payload::jsonb->'refund_info_list')='array'
+         then r.raw_payload::jsonb->'refund_info_list' else '[]'::jsonb end
+) d
+where r.normalized_refund_status=2 and r.refund_completed_at>=:start and r.refund_completed_at<:cut
+and d->>'refund_status'='500' and d->>'certificate_id' is not null
+"""
+
+
+def successful_refunds(rows, cutoff):
+    # A coupon can still appear redeemed after a completed after-sale.
+    # Require the same order AND certificate. Other vouchers may be unused or refunded.
+    result = defaultdict(list)
+    for row in rows:
+        completed = row["refund_completed_at"]
+        if row["completed"] not in (None, "", "0"):
+            stamp = int(row["completed"])
+            completed = datetime.fromtimestamp(stamp / (1000 if stamp >= 10**12 else 1), TZ)
+        if completed and completed < cutoff:
+            result[(row["order_id"], row["coupon_id"])].append(completed)
+    return result
+
+
+def after_redemption(refunds, row):
+    times = refunds.get((row["order_id"], row["coupon_id"]), ())
+    return min((stamp for stamp in times if stamp >= row["verify_time"]), default=None)
+
+
 def snapshot(session, day, api=None):
     cutoff = datetime.combine(day, time(), TZ)
     yesterday = cutoff - timedelta(days=1)
@@ -119,6 +151,7 @@ def snapshot(session, day, api=None):
     links, events = {}, []
     missing = 0
     records = session.execute(text(VERIFY_SQL), params).mappings().all()
+    refunds = successful_refunds(session.execute(text(REFUNDS_SQL), params).mappings(), cutoff)
     session.rollback()
     stale = {
         v["order_id"]
@@ -149,6 +182,8 @@ def snapshot(session, day, api=None):
         oid = v["order_id"]
         cid = v["coupon_id"]
         status, refund = refreshed.get(cid, (v["item_status"], v["coupon_refund_time"]))
+        if (completed := after_redemption(refunds, v)) is not None:
+            status, refund = "301", completed
         if v["status"] not in ("1", "2"):
             raise DataError("核销状态未知")
         canceled = v["status"] == "2" or v["cancel_time"] is not None

@@ -369,3 +369,22 @@ def test_surge_positive_and_negative_receipts_are_independent(db_session, monkey
         assert not runner.due(s, "surge", NOW.replace(hour=15))
     with pytest.raises(DataError):
         sales.qualifies(dict(n=1, amount=1), dict(n=0, amount=1))
+
+
+def test_post_redemption_refund_requires_same_order_voucher_and_completed_period():
+    cutoff = datetime.combine(DAY, datetime.min.time(), TZ)
+    redeemed = cutoff - timedelta(hours=2)
+    row = dict(order_id="order", coupon_id="voucher", verify_time=redeemed)
+    paid = cutoff - timedelta(hours=1)
+    sale = dict(row, refund_completed_at=paid, completed="0")
+    others = [
+        dict(sale, coupon_id="sibling"),
+        dict(sale, order_id="another"),
+        dict(sale, completed=str(int(cutoff.timestamp()))),
+        dict(sale, completed=str(int(cutoff.timestamp()) * 1000)),
+        dict(sale, refund_completed_at=redeemed - timedelta(seconds=1)),
+    ]
+    assert business.after_redemption(business.successful_refunds(others, cutoff), row) is None
+    actions = business.successful_refunds([sale, *others], cutoff)
+    assert business.after_redemption(actions, row) == paid
+    assert business.after_redemption(actions, dict(row, verify_time=cutoff)) is None
