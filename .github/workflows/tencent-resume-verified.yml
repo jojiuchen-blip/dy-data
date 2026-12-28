@@ -31,36 +31,57 @@ jobs:
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          cat <<'PY' > "$RUNNER_TEMP/check.py"
-          import subprocess as sp, json, shutil, os, pathlib, hashlib
-          def run(*args,feed=None):
-              r=sp.run(args,input=feed,stdout=sp.PIPE,stderr=sp.DEVNULL,timeout=60,check=True)
-              return r.stdout.decode().strip()
-          base=pathlib.Path('/opt/dy-dashboard')
-          print("free GiB",shutil.disk_usage(base).free//2**30)
-          for s in ['api','web','worker','publication-worker','proxy']:
-              p='dy-dashboard-'+s+'-1'
-              c=json.loads(run('docker','inspect',p))[0]
-              print(s,c['Image'][7:19],c['State']['Status'],len(c['Config']['Labels']['com.docker.compose.project.config_files'].split(',')))
-              if s in ('worker','api'):
-                  keys={i.split('=',1)[0] for i in c['Config']['Env'] if i.partition('=')[2]}
-                  print('required flags', [k in keys for k in ['DY_CLUE_DAILY_SECRET','DOUYIN_APP_ID','DOUYIN_APP_SECRET','DOUYIN_ACCOUNT_ID']])
-                  for f in ('apps/worker/scheduler.py','apps/api/dy_api/routes/clue_daily.py'):
-                      v=sp.run(['docker','exec',p,'sha256sum','/app/'+f],capture_output=True)
-                      if not v.returncode:print(f,v.stdout.decode()[:16])
-          for folder in (base/'releases').glob('metrics-*/web'):
-              if (folder/'dist/index.html').exists():
-                  print('web',folder.parent.name,(folder.parent/'active.json').exists(),*[hashlib.sha256((folder/f).read_bytes()).hexdigest()[:16] for f in ('dist/index.html','src/pages/AdminClueDailyPage.tsx','src/api/client.ts')])
-          print(run("docker","exec","-i","dy-dashboard-postgres-1","sh","-ec",'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',feed=b"""begin read only;set local statement_timeout=25000;
-          select version_num from alembic_version;
-          select target,enabled,send_at from clue_daily_robots;
-          set local time zone 'Asia/Shanghai';
-          select binding_status,count(*),count(distinct poi_id) from raw_aweme_bindings group by 1 limit 10;
-          with orders as (select order_id,create_order_time::date as d,raw_payload->'products'->0->>'product_id' as p,sku_id,raw_payload->>'receipt_amount' as money from raw_douyin_orders where create_order_time>='2026-10-29' and create_order_time<'2026-12-28' and pay_time<date_trunc('day',create_order_time)+interval '1 day')
-          select d,count(*),count(*) filter(where p in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),count(*) filter(where sku_id in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),sum(money::bigint) filter(where p in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')) from orders where d>='2026-12-21' group by d order by d;
-          with ord as (select order_id,create_order_time::date as d from raw_douyin_orders where create_order_time>='2026-10-29' and create_order_time<'2026-12-28' and pay_time<date_trunc('day',create_order_time)+interval '1 day' and raw_payload->'products'->0->>'product_id' in ('1834807415534650','1836174232747016','1836174558502924','1859251879725066','1842945450213424','1834808062911500','1859247916957723','1865042571753472','1865042831665155')),
-          v as (select c.order_id, bool_or(v.raw_payload->>'status'='1' and v.cancel_time is null and (c.coupon_refund_time is null or c.coupon_refund_time>='2026-12-28')) used, bool_or(v.raw_payload->>'status'='2' or v.cancel_time is not null) canceled from raw_douyin_order_coupons c join raw_douyin_verify_records v using (coupon_id) where v.verify_time>='2026-10-29' and v.verify_time<'2026-12-28' group by 1)
-          select lag,count(*),count(*) filter(where used), count(*) filter(where used and not canceled) from ord left join v using (order_id) cross join unnest(array[0,7,30]) as lag where d between date '2026-11-28'-lag and date '2026-12-27'-lag group by lag;
-          rollback;"""))
+          python3 - <<'PACK' > "$RUNNER_TEMP/check.py"
+          from pathlib import Path
+          import base64,zlib,json,os
+          files={str(p):p.read_text() for p in Path("apps/api/dy_api/cloud_push").glob("*.py")}
+          for name in ['apps/web/src/pages/CloudPush.tsx','apps/api/dy_api/routes/clue_daily.py','apps/web/src/pages/AdminClueDailyPage.tsx','apps/web/src/api/client.ts','apps/worker/scheduler.py']:
+              if Path(name).exists():files[name]=Path(name).read_text()
+          print('import json,base64,zlib')
+          print('rev='+repr(os.environ['GITHUB_SHA']))
+          print('files=json.loads(zlib.decompress(base64.b64decode('+repr(base64.b64encode(zlib.compress(json.dumps(files,ensure_ascii=False).encode(),9)))+')))')
+          PACK
+          cat <<'PY' >> "$RUNNER_TEMP/check.py"
+          import subprocess as sp,hashlib,json
+          def inside(name,code):
+              res=sp.run(['docker','exec','-i','dy-dashboard-'+name+'-1','python','-B','-'],input=code.encode(),capture_output=True,timeout=300)
+              print(res.stdout.decode(),flush=True)
+              if res.returncode:
+                  import re
+                  print(re.findall('File "([^"]+)", line ([0-9]+)',res.stderr.decode())[-6:])
+                  print(res.stderr.decode().splitlines()[-1].split(':')[0][:65])
+                  raise RuntimeError("verification")
+          package={p.split('/')[-1]:src for p,src in files.items() if '/cloud_push/' in p}
+          inside("worker","package="+repr(package)+"\n"+r'''
+          from pathlib import Path
+          import tempfile,sys,os,datetime
+          from apps.api import dy_api
+          from apps.api.dy_api.db import get_session_factory
+          from sqlalchemy import text
+          with tempfile.TemporaryDirectory() as folder:
+              dest=Path(folder)/"cloud_push"
+              dest.mkdir()
+              for p,src in package.items():
+                  assert p.isidentifier() or (p.endswith('.py') and p[:-3].isidentifier())
+                  (dest/p).write_text(src)
+              dy_api.__path__.insert(0,folder)
+              from apps.api.dy_api.cloud_push import business,sms,sales,posters,config
+              from apps.api.dy_api import clue_daily_directory as d,clue_daily
+              print('check directory',bool(os.environ.get('DY_CLUE_DAILY_DIRECTORY_URL')),flush=True)
+              f=get_session_factory()
+              with f() as s:
+                  print('check schema',s.scalar(text('select version_num from alembic_version')),flush=True)
+                  print('check configs',len(config.describe(s)),flush=True)
+                  print('check robots',[(r.target,r.enabled) for r in s.query(config.Robot).all()],flush=True)
+                  print('check bindings',s.execute(text("select count(*),count(distinct poi_id) from raw_aweme_bindings where binding_status='认证成功'")).all(),flush=True)
+              day=datetime.date(2026,12,28)
+              with f() as s:
+                  data=business.snapshot(s,day)
+                  print('check trends',[(r["n"],r["amount"]) for r in data["analysis"]["trend"]])
+                  print('check rates',[(r["n"],r["verified"]) for r in data["analysis"]["rates"]],data['analysis']['unlinked'])
+                  print('check summary',{k:v for k,v in data['summary'].items() if k not in ('ranking','channels')},flush=True)
+                  print('check text',len(sales.render(data).encode()))
+              print('check poster',len(posters.render_poster_png(posters.trend_html(data["day"],data["analysis"]))),flush=True)
+          ''')
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
