@@ -71,7 +71,7 @@ _SNAPSHOT_EXTRA_TABLES: dict[str, tuple[str, ...]] = {
     "daily-commission": (),
     "douyin-ranking": ("dashboard_ranking_lead_bindings", "dashboard_ranking_info"),
     "sales": (),
-    "clue-overview": ("clue_daily_editions",),
+    "clue-overview": ("clue_daily_editions", "clue_daily_deliveries"),
     "settlement": (
         "settlement_statement_confirmation", "settlement_dispute", "promotion_invoice_allocation",
         "invoice_record", "settlement_carryforward_source", "settlement_carryforward_application",
@@ -135,12 +135,14 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
     time_token = {}
     if module in {None, "clue-overview"}:
         time_token["clue_organization"] = effective_organization_version(session, cutoff)
-        from ..clue_daily import SHANGHAI, source_window
+        from ..clue_daily import SHANGHAI, source_window, wecom_revision
+        from ..clue_daily_wecom import previous_revision
         report_day = cutoff.astimezone(SHANGHAI).date()
         generations = source_window(session, report_day)
         # With no new finalized daily pair, midnight alone must not rebuild the clue overview.
         time_token["daily_v1"] = [(day.isoformat(), revision) for day, revision in generations.items()]
         if report_day in generations:
+            time_token["wecom_v33"] = (wecom_revision(session, report_day), previous_revision(session, report_day))
             # Tasks enter the next-24h window even in the absence of business writes.
             time_token["daily_expiry_window"] = int(cutoff.timestamp()) // 900
     if module in {None, "finance", "settlement"}:

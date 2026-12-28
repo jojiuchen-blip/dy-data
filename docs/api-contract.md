@@ -6,6 +6,10 @@
 
 ### 线索日报的商品与权限范围（DYDATA-149）
 
+[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) 双图版复用原发送和机器人接口。全门店管理员读取日报时，`preview.mode=image` 表示中心、大区双图，`parts` 按发送顺序提供图名，`digest` 覆盖两图内容、目标、版次及内嵌资源。旧版仍返回文字段。企微预览在续发时可独立锁定原版，发送时使用 `preview.revision`，邮件始终使用 `report.revision`。
+
+`GET /api/v1/admin/clue-daily/poster` 仅全门店范围管理员可用。必填 `report_date`、`target`、`revision`、`digest`、`part`（1 中心、2 大区）。返回禁止缓存的 JSON，`data.html` 为沙箱内展示的静态文档，带账号、日期、目标、版本、摘要及序号供核验。失效返回 409，越权返回 403。浏览不投递。发送回执按 `part` 区分，详见[核对和补发说明](api/clue-daily.md)。
+
 `product_scope=jingcheng` 固定使用指标看板的商品分区。激活率按范围内所有有效门店统计。管理员及最高管理员可进入 D11。指定范围管理员仅读取自己所辖门店及重算的组织汇总、排名和负责人，返回中不含全国比较基线、推送正文、回执及机器人信息。名单、群配置与发送仅限全门店管理员。
 
 `GET /api/v1/admin/clue-daily/recipients` 仅核对昨日有新分配的门店。`data.mail.ranking` 包含邮箱核对通过的门店 ID `store_id` 及本次名次 `rank`，无样本为 `null`。`data.mail.total` 为同范围的汇总。全部未匹配时排名为空，不生成正文。`issues` 只供核对，门店与管理人员邮箱只从核对通过的门店提取。区域激活按所有有效门店统计，展开的未激活门店不受邮箱和昨日下发筛选限制。组织跟进按精诚养车分区汇总，不因邮箱缺失而减少。邮件跟进榜及其合计、密送名单才使用核对后的门店范围。

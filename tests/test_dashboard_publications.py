@@ -334,6 +334,7 @@ def test_source_dependency_names_exist_in_actual_schemas():
     from apps.api.dy_api.ranking_area_corrections import corrections
     assert set(SOURCE_TABLES) <= set(Base.metadata.tables) | set(ranking_metadata.tables) | {corrections.name}
     from apps.api.dy_api.dashboard_publications import ranking_schema
+    assert {"clue_daily_editions", "clue_daily_deliveries"} <= set(snapshot_source_tables("clue-overview"))
     for module, tracked in MODULE_SOURCE_TABLES.items():
         declared = snapshot_source_tables(module)
         assert tuple(sorted(set(declared))) == declared

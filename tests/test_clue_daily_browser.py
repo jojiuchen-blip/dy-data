@@ -84,6 +84,17 @@ def _stub(page, *, size=3, global_admin=True, state=None):
         hits.append(route.request)
         q = parse_qs(urlparse(route.request.url).query)
         day = q["report_date"][0]
+        if urlparse(route.request.url).path.endswith("/poster"):
+            from test_clue_daily_poster import _edition, _render
+
+            target = q["target"][0]
+            part = int(q["part"][0])
+            payload = dict(account="sample", report_date=day, revision=1, part=part, target=target,
+                           digest="a"*64, html=_render(_edition(), part, target=target))
+            if state.get("stale"):
+                payload["revision"] = 2
+            route.fulfill(content_type="application/json", body=api_payload(payload))
+            return
         if urlparse(route.request.url).path.endswith("/owners"):
             names = {"服务中心 / 华东大区": "模拟督导", "服务中心 / 华东大区 / 运营1区": "模拟经理"}
             payload = dict(account="sample", report_date=day, publication_id="example", revision=1,
@@ -161,6 +172,8 @@ def _stub(page, *, size=3, global_admin=True, state=None):
             data["stores"][-1]["name"] += "<img>"
         stores[:] = data["stores"]
         preview = dict(parts=[PREVIEW], digest="a"*64, correction=False)
+        if state.get("images"):
+            preview.update(mode="image", revision=1, snapshot_at=data["snapshot_at"], parts=["中心总览", "大区明细"])
         robots, receipts = [], []
         if state.get("configured"):
             robots = [dict(target=target, name="模拟机器人", group_name="模拟区域通报群", enabled=True,
@@ -177,6 +190,34 @@ def _stub(page, *, size=3, global_admin=True, state=None):
         route.fulfill(content_type="application/json", body=api_payload(payload))
     page.route("**/api/v1/admin/clue-daily**", respond)
     return hits
+
+
+@pytest.mark.parametrize("width", [320, 390, 1280])
+def test_wecom_image_previews_are_scoped_and_lazy(browser, vite_real_api_base_url, width):
+    with browser.new_context(viewport={"width": width, "height": 940}) as context:
+        page = context.new_page()
+        state = {"images": True, "configured": True, "snapshot": True}
+        hits = _stub(page, state=state)
+        page.goto(vite_real_api_base_url + "/admin/clue-daily")
+        expect(page.get_by_role("button", name="下载 EML")).to_be_enabled()
+        assert not any("/poster" in r.url for r in hits)
+        page.get_by_role("tab", name="企微通报").click()
+        for name in ["中心总览", "大区明细"]:
+            page.get_by_role("tab", name=name).click()
+            frame = page.locator(f'iframe[title="{name}"]')
+            expect(frame).to_have_attribute("sandbox", "")
+            assert "【试发】" in frame.content_frame.locator("title").first.text_content()
+            expect(frame.content_frame.locator("tbody").first).to_be_visible()
+            _check_kit_alignment(page, width)
+        assert len([r for r in hits if "/poster" in r.url]) == 2
+        page.get_by_role("button", name="试发到测试群").click()
+        expect(page.get_by_role("dialog")).to_contain_text("依次发送中心总览和大区明细")
+        page.keyboard.press("Escape")
+        state["stale"] = True
+        page.get_by_role("tab", name="正式群", exact=True).click()
+        expect(page.locator("iframe")).to_have_count(0)
+        expect(page.get_by_role("button", name="发送到正式群")).to_be_disabled()
+        assert all(r.method == "GET" for r in hits)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])

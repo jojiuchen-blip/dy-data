@@ -87,6 +87,8 @@ services:
       - app
 
   worker:
+    # Reap the short-lived Chromium helpers used by the daily report.
+    init: true
     build:
       context: ..
       dockerfile: apps/worker/Dockerfile

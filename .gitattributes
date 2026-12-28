@@ -8,3 +8,6 @@
 # Preserve the official artwork and bundled upstream license texts byte for byte.
 apps/web/src/assets/brand/jcyc/official-logo.svg binary
 apps/web/src/assets/brand/jcyc/*-LICENSE.txt -text whitespace=-blank-at-eol
+apps/api/dy_api/assets/jcyc/official-logo.svg binary
+apps/api/dy_api/assets/jcyc/space-ai-native-light.svg binary
+apps/api/dy_api/assets/jcyc/*-LICENSE.txt -text whitespace=-blank-at-eol

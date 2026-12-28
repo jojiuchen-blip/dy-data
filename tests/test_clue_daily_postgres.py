@@ -73,3 +73,83 @@ def test_daily_generation_publishes_after_two_finalizers(full_pg_stack):
         edition = report.latest(session, DAY)
         assert edition.content["total"]["actions"] == edition.content["total"]["numerator"] == 1
         assert edition.content["total"]["assigned"] == 0
+
+
+def test_postgres_rolling_publication_with_coupon_and_concurrent_claims(full_pg_stack, monkeypatch):
+    from apps.api.dy_api.dashboard_publications import clues
+    from apps.worker.dashboard_publications import run_tick
+    from test_clue_daily import NOW, _publish_day
+    from test_clue_daily_operations import _active
+    from test_clue_daily_wecom import _paid
+    from apps.api.dy_api.models import DimStore, DimStoreOrgAssignment
+
+    config, engine = full_pg_stack
+    command.upgrade(config, "head")
+    monkeypatch.setenv("DY_CLUE_DAILY_SECRET", "x" * 40)
+    factory = sessionmaker(bind=engine, autoflush=False)
+    with factory() as session:
+        for offset in range(30, 0, -1):
+            _publish_day(session, DAY - offset * report.DAY)
+        session.add(DimStore(store_id="A", store_name="模拟门店", service_store_code="A"))
+        session.add(DimStoreOrgAssignment(service_store_code="A", service_center_name="中心",
+                                         district_name="大区", area_name="一区", service_store_name="模拟门店"))
+        _active(session, "single", result="appointment")
+        _paid(session, "no-lead", "verified", "refunded")
+        session.commit()
+    assert run_tick(factory, {"clue-overview": clues.build}, now=NOW, snapshot=True) == {"clue-overview": "published"}
+    with factory() as session:
+        edition = report.latest(session, DAY)
+        stats = edition.content["wecom_v33"]
+        assert stats["orders_30d"] == stats["orders_30d_unmapped"] == dict(total=1, verified=1, open=0, refunded=0)
+        assert stats["total"] == dict(leads=1, followed=1)
+        assert stats["ranks"]["centers"] == {"中心": 1}
+        doc = delivery.preview(edition, "live", [])
+        assert doc["mode"] == "image"
+        delivery.save_robot(session, "live", RobotChange(**_config(send_at="09:00")), "admin")
+        delivery.enqueue(session, DAY, "live", revision=edition.revision, version=1, digest=doc["digest"],
+                         action="send", operator="test")
+    captures = []
+    monkeypatch.setattr(delivery.poster, "render_poster_png", lambda html: b"1" if "中心总览）" in html.split("</title>")[0] else b"2")
+    monkeypatch.setattr(delivery, "post_image", lambda key, png: captures.append(png) or "accepted")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(lambda _: delivery.tick(factory, NOW), range(2)))
+    delivery.tick(factory, NOW)
+    assert captures == [b"1", b"2"]
+
+
+def test_postgres_automatic_pair_rebases_atomically_with_two_consumers(full_pg_stack, monkeypatch):
+    from test_clue_daily import NOW
+    from test_clue_daily_wecom import _img_edition
+
+    config, engine = full_pg_stack
+    command.upgrade(config, "head")
+    factory = sessionmaker(bind=engine, autoflush=False)
+    monkeypatch.setenv("DY_CLUE_DAILY_SECRET", "y"*40)
+    monkeypatch.setattr(report, "source_revision", lambda *_: "ready")
+    monkeypatch.setattr(report, "wecom_revision", lambda *_: "ready")
+    with factory() as session:
+        edition = _img_edition(session, 14)
+        delivery.save_robot(session, "test", RobotChange(**_config()), "admin")
+        delivery.enqueue(session, DAY, "test", revision=14, version=1,
+                         digest=delivery.preview(edition, "test", [])["digest"],
+                         action="send", operator="timer", automatic=True)
+        fresh = _img_edition(session, 15)
+        digest = delivery.preview(fresh, "test", [])["digest"]
+        docs = [delivery.poster_html(fresh, "test", False, part) for part in (1, 2)]
+    captured = []
+    monkeypatch.setattr(delivery.poster, "render_poster_png", lambda doc: doc.encode())
+    monkeypatch.setattr(delivery, "post_image", lambda key, body: captured.append(body.decode()) or "accepted")
+    ready = Barrier(2)
+
+    def consume(_):
+        ready.wait(timeout=10)
+        delivery.tick(factory, NOW)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(consume, range(2)))
+    delivery.tick(factory, NOW)
+    assert captured == docs
+    with factory() as session:
+        rows = delivery.receipts(session, DAY, "test")
+        assert [(r.revision, r.part, r.status, r.content_digest, r.attempts) for r in rows] == [
+            (15, p, "accepted", digest, 1) for p in (1, 2)]

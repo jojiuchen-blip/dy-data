@@ -20,8 +20,11 @@ RUN if [ -n "$APT_MIRROR" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; th
     fi
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libatomic1 chromium fonts-noto-cjk \
+    && /usr/bin/chromium --version \
     && rm -rf /var/lib/apt/lists/*
+
+ENV DY_CLUE_DAILY_CHROMIUM_PATH=/usr/bin/chromium
 
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir --upgrade pip \

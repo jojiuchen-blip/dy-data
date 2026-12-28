@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import clue_daily
+from . import clue_daily, clue_daily_poster as poster
 from .clue_task_metrics_sources import utc
 from .models import ClueDailyDelivery as Receipt, ClueDailyRobot as Robot
 
@@ -202,6 +202,13 @@ def mail_blocked(edition):
 
 
 def region_blocked(edition):
+    if data := edition.content.get("wecom_v33"):
+        # Historical to-dos aren't shown in V33. Check only the leads that feed these charts.
+        if data["unmapped_leads"]:
+            return "近 30 天有线索的门店归属不完整，请先核对。"
+        if not all(data["ranks"].values()):
+            return "没有可展示的中心或大区，请先核对门店归属。"
+        return ""
     if any(not r["region"] and (not edition.content.get("snapshot_at") or r["assigned"] or r["todo"]
                                 or r["denominator"] or r["actions"] or r["overdue"] or r["open_appointments"])
            for r in edition.content["regions"]):
@@ -213,13 +220,72 @@ def blocked_reason(session, day, edition):
     return report_blocked(session, day, edition) or region_blocked(edition)
 
 
+def poster_blocked(session, day, edition):
+    if edition.content.get("wecom_pending"):
+        return "近 30 天日批尚未全部完成，请等待新版企微通报。"
+    data = edition.content.get("wecom_v33")
+    if data and data["source"] != clue_daily.wecom_revision(session, day):
+        return "近 30 天日批已变化，请等待新版企微通报。"
+    return ""
+
+
 def receipts(session, day, target):
     return session.scalars(select(Receipt).where(Receipt.report_date == day, Receipt.target == target)
                            .order_by(Receipt.revision.desc(), Receipt.part)).all()
 
 
+def delivery_edition(session, latest, history):
+    # Preserve a partially transmitted pair across publication refreshes. Mail still uses latest.
+    if not latest or len(history) < 2 or history[0].revision >= latest.revision:
+        return latest
+    first, second = history[:2]
+    if (first.revision != second.revision or first.status != "accepted" or second.status == "accepted"
+            or first.content_digest != second.content_digest):
+        return latest
+    original = session.get(clue_daily.ClueDailyEdition, (latest.report_date, first.revision))
+    robot = session.get(Robot, first.target)
+    if (original and original.content.get("wecom_v33") and robot is not None and robot.key_digest == first.key_digest
+            and robot.group_name == first.group_name
+            and not blocked_reason(session, latest.report_date, original)
+            and not poster_blocked(session, latest.report_date, original)):
+        try:
+            if preview(original, first.target, history)["digest"] == first.content_digest:
+                return original
+        except Refused:
+            return latest
+    return latest
+
+
+def poster_html(edition, target, correction, part, *, fingerprint=False):
+    try:
+        return poster.render_wecom_html(
+            edition.content, report_date=edition.report_date, revision=edition.revision, target=target,
+            correction=correction, part=part, fingerprint=fingerprint,
+        )
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise Refused("双图数据或模板不完整，请核对后重新发布。") from error
+
+
+def _unclaimed_pair(history):
+    if len(history) != 2 or {r.part for r in history} != {1, 2}:
+        return False
+    first, second = history
+    return (first.revision == second.revision and first.operator == second.operator
+            and first.content_digest == second.content_digest and first.key_digest == second.key_digest
+            and first.group_name == second.group_name
+            and all(r.status == "queued" and r.attempts == 0 for r in history))
+
+
 def preview(edition, target, history):
-    correction = any(r.revision < edition.revision for r in history)
+    # An unclaimed schedule is a reservation, not an earlier delivered edition.
+    correction = not _unclaimed_pair(history) and any(r.revision < edition.revision for r in history)
+    if edition.content.get("wecom_pending"):
+        raise Refused("近 30 天日批尚未全部完成，请等待新版企微通报。")
+    if "wecom_v33" in edition.content:
+        fingerprints = [_digest(poster_html(edition, target, correction, part, fingerprint=True)) for part in (1, 2)]
+        return dict(mode="image", correction=correction, parts=["中心总览", "大区明细"],
+                    revision=edition.revision, snapshot_at=edition.content["snapshot_at"],
+                    digest=_digest("|".join(fingerprints)))
     parts = messages(edition, target, correction)
     return dict(correction=correction, parts=parts, digest=_digest(json.dumps(parts, ensure_ascii=False)))
 
@@ -230,19 +296,28 @@ def enqueue(session, day, target, *, revision, version, digest, action, operator
     if not robot or not robot.enabled or robot.version != version:
         raise Refused("机器人尚未启用或配置已变更")
     _secret(robot)
-    edition = clue_daily.latest(session, day)
-    reason = blocked_reason(session, day, edition)
+    history = receipts(session, day, target)
+    edition = delivery_edition(session, clue_daily.latest(session, day), history)
+    reason = blocked_reason(session, day, edition) or poster_blocked(session, day, edition)
     if reason or edition.revision != revision:
         raise Refused(reason or "日报版本已更新，请重新预览")
-    history = receipts(session, day, target)
     payload = preview(edition, target, history)
     if digest != payload["digest"]:
         raise Refused("预览内容已变更，请重新确认")
     current = {r.part: r for r in history if r.revision == revision}
-    if automatic and (history or target != "live" or not robot.send_at):
-        raise Refused("已处理或未开启定时")
+    if automatic:
+        # The test timer is a server-side, pinned group job. It never enables the live schedule.
+        scheduled = (target == "live" and robot.send_at) or (target == "test" and payload.get("mode") == "image")
+        if history or action != "send" or not scheduled:
+            raise Refused("已处理或未开启定时")
     if any(r.revision != revision and r.status in ("queued", "unknown") for r in history):
         raise Refused("旧版仍在队列或回执未知，不能发送更正")
+    if payload.get("mode") == "image" and current:
+        if set(current) != {1, 2} or any(r.status in ("queued", "unknown") for r in current.values()):
+            raise Refused("双图仍在处理或回执未知，请先在群内核实")
+        if any(r.content_digest != digest or r.key_digest != robot.key_digest or r.group_name != robot.group_name
+               for r in current.values()):
+            raise Refused("图片或目标群已变更，不能续发原版")
     if action == "retry":
         rows = [row for row in current.values() if row.status == "failed"]
         if not rows or any(r.key_digest != robot.key_digest or r.group_name != robot.group_name
@@ -254,10 +329,13 @@ def enqueue(session, day, target, *, revision, version, digest, action, operator
     else:
         if current or payload["correction"] != (action == "correct"):
             raise Refused("该版本已提交或须确认更正，请刷新发送记录")
+        # Zero attempts identifies an unclaimed automatic pair. Manual confirmations,
+        # corrections and explicit retries always reserve at least one attempt.
+        attempts = 0 if automatic and payload.get("mode") == "image" else 1
         for part in range(1, len(payload["parts"]) + 1):
             session.add(Receipt(report_date=day, target=target, revision=revision, part=part, operator=operator,
                                 group_name=robot.group_name, key_digest=robot.key_digest,
-                                status="queued", content_digest=digest, updated_at=datetime.now(UTC)))
+                                status="queued", attempts=attempts, content_digest=digest, updated_at=datetime.now(UTC)))
     try:
         session.commit()
     except IntegrityError:
@@ -266,10 +344,23 @@ def enqueue(session, day, target, *, revision, version, digest, action, operator
 
 
 def post_text(key: str, content: str) -> str:
+    return _post(key, {"msgtype": "text", "text": {"content": content}})
+
+
+def post_image(key: str, png: bytes) -> str:
+    if not png or len(png) > poster.WECOM_IMAGE_MAX_BYTES:
+        return "failed"
+    return _post(key, {"msgtype": "image", "image": {
+        "base64": base64.b64encode(png).decode("ascii"),
+        "md5": hashlib.md5(png, usedforsecurity=False).hexdigest(),
+    }})
+
+
+def _post(key, payload):
     """No redirects, caller-controlled hosts, request logging or unverified retries."""
     conn = http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=8)
     try:
-        body = json.dumps({"msgtype": "text", "text": {"content": content}}, ensure_ascii=False).encode()
+        body = json.dumps(payload, ensure_ascii=False).encode()
         conn.request("POST", "/cgi-bin/webhook/send?key=" + key, body, {"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200:
@@ -284,6 +375,13 @@ def post_text(key: str, content: str) -> str:
         conn.close()
 
 
+def _fail_remaining(session, row):
+    session.execute(update(Receipt).where(
+        Receipt.target == row.target, Receipt.report_date == row.report_date, Receipt.revision == row.revision,
+        Receipt.status == "queued",
+    ).values(status="failed", updated_at=datetime.now(UTC)))
+
+
 def _send_next(session, target, now):
     robot = session.get(Robot, target, with_for_update=True, populate_existing=True)
     if not robot or not robot.enabled:
@@ -294,32 +392,83 @@ def _send_next(session, target, now):
     if not row:
         return
     day = row.report_date
+    history = receipts(session, day, target)
+    current = {r.part: r for r in history if r.revision == row.revision}
     edition = clue_daily.latest(session, day)
-    # Once delivery has begun, finish exactly the reviewed version even if the live
-    # pool refreshes. A superseded queue with no accepted part must not start.
-    if edition and edition.revision != row.revision and session.scalar(select(Receipt.part).where(
-        Receipt.report_date == day, Receipt.target == target, Receipt.revision == row.revision,
-        Receipt.content_digest == row.content_digest, Receipt.status == "accepted",
-    ).limit(1)):
+    scheduled = row.part == 1 and _unclaimed_pair(history)
+    # A second consumer must wait for the first HTTP response even across a publication.
+    if (row.part == 2 and 1 in current and current[1].status == "unknown"
+            and now - utc(current[1].updated_at) < timedelta(minutes=1)):
+        return
+    # Finish a reviewed version once the first part has been accepted.
+    if edition and edition.revision != row.revision and any(
+        r.content_digest == row.content_digest and r.status == "accepted" for r in current.values()
+    ):
         edition = session.get(clue_daily.ClueDailyEdition, (day, row.revision))
-    reason = blocked_reason(session, day, edition)
-    if (reason or edition.revision != row.revision or robot.key_digest != row.key_digest
-            or now - utc(row.updated_at) > timedelta(hours=2)):
-        row.status = "failed"
+    try:
+        if (robot.key_digest != row.key_digest or robot.group_name != row.group_name
+                or now - utc(row.updated_at) > timedelta(hours=2)):
+            raise Refused("队列已过期或发送条件已变化")
+        if scheduled:
+            if (day != now.astimezone(clue_daily.SHANGHAI).date() or (target == "live" and not robot.send_at)
+                    or not edition or edition.revision < row.revision):
+                raise Refused("定时任务或版本已变化")
+            if edition.revision != row.revision:
+                original = session.get(clue_daily.ClueDailyEdition, (day, row.revision))
+                if not original or preview(original, target, [])["digest"] != row.content_digest:
+                    raise Refused("原通报已变化")
+            if (not edition.content.get("wecom_v33") or blocked_reason(session, day, edition)
+                    or poster_blocked(session, day, edition)):
+                # Wait for a completed publication without resetting the original two-hour deadline.
+                return
+        elif (blocked_reason(session, day, edition) or edition.revision != row.revision
+              or poster_blocked(session, day, edition)):
+            raise Refused("队列已过期或发送条件已变化")
+        payload = preview(edition, target, history)
+        if edition.revision == row.revision and payload["digest"] != row.content_digest:
+            raise Refused("通报已变化")
+        key = _secret(robot)
+        is_image = payload.get("mode") == "image"
+        if is_image:
+            if set(current) != {1, 2} or any(
+                r.content_digest != row.content_digest or r.key_digest != row.key_digest
+                or r.group_name != row.group_name for r in current.values()
+            ):
+                raise Refused("双图版本或目标群不一致")
+            if row.part == 2 and current[1].status != "accepted":
+                raise Refused("中心图尚未受理")
+            document = poster_html(edition, target, payload["correction"], row.part)
+            try:
+                png = poster.render_poster_png(document)
+            except poster.BrowserBusyError:
+                return
+            except Exception as error:
+                raise Refused("生成通报图片失败") from error
+    except Refused:
+        _fail_remaining(session, row)
         session.commit()
         return
-    payload = preview(edition, target, receipts(session, day, target))
-    if payload["digest"] != row.content_digest:
-        row.status = "failed"
-        session.commit()
-        return
-    key = _secret(robot)
-    text = payload["parts"][row.part - 1]
+
+    if scheduled:
+        # Publication can advance during rendering. Claim the two rows together under
+        # the same robot lock only after a successful render of the latest edition.
+        if blocked_reason(session, day, edition) or poster_blocked(session, day, edition):
+            return
+        latest = clue_daily.latest(session, day)
+        if not latest or latest.revision != edition.revision:
+            return
+        for item in history:
+            item.revision, item.content_digest = edition.revision, payload["digest"]
+
     # A crash after claiming a part is ambiguous. Never claim it automatically again.
+    part = row.part
+    row.attempts = max(1, row.attempts)
     row.status, row.updated_at = "unknown", now
     session.commit()
-    result = post_text(key, text)
+    result = post_image(key, png) if is_image else post_text(key, payload["parts"][part - 1])
     row.status, row.updated_at = result, datetime.now(UTC)
+    if is_image and result != "accepted":
+        _fail_remaining(session, row)
     session.commit()
 
 
@@ -331,7 +480,9 @@ def tick(factory, now: datetime):
         if (robot and robot.enabled and robot.send_at and robot.send_at <= local.strftime("%H:%M")
                 and not receipts(session, day, "live")):
             edition = clue_daily.latest(session, day)
-            if edition:
+            if edition and not edition.content.get("wecom_pending") and (
+                edition.content.get("wecom_v33") or not edition.content.get("snapshot_at")
+            ):
                 try:
                     enqueue(session, day, "live", revision=edition.revision, version=robot.version,
                             digest=preview(edition, "live", [])["digest"], action="send",

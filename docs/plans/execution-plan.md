@@ -1,3 +1,11 @@
+# 企微日报定时发送修复（2026-12-27）
+
+2026-12-27 [DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) [定时漏发修复](../verification/20261227-dydata-155-delivery.md)已部署至腾讯云。测试群沿用每天北京时间 09:00 的独立定时器，正式群未开启。日报使用离线浏览器。两张定时图都未尝试投递时才可整体换版，已确认和部分受理的版本保持原有限制。12 月 27 日未补发，下一次真实接收待核对。
+
+# 企微日报中心与大区双图（2026-12-25）
+
+[DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) 属于[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md)。邮件独立上线后，用户确认发布企微双图。已在[腾讯云生成并核验双图](../verification/20261225-dydata-155-release.md)。保留正式群手动开关和原定时配置，未实际发群。见[核对记录](../verification/20261225-dydata-155-wecom.md)。
+
 # 线索日报 01 区域激活明细（2026-12-25）
 
 [DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) 属于[日报 T0.1](delivery-plans/sub-delivery-plan-dydata-149-T0.1-report.md) 的邮件展示改进。基于已发布的 Web 模板实现默认收起，保留全国摘要，支持在长表内查看和整体收起。[已更新腾讯云 Web](../verification/20261225-dydata-154-release.md)，待内网复验，未投递。

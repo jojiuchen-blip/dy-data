@@ -48,6 +48,15 @@ def test_nginx_compresses_text_responses_without_caching_private_api_data():
     assert "proxy_cache" not in api_location
 
 
+def test_daily_renderer_has_local_browser_fonts_and_child_reaping():
+    compose = (ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8")
+    worker = compose.split("\n  worker:\n", 1)[1].split("\n  publication-worker:", 1)[0]
+    assert "    init: true" in worker
+    image = (ROOT / "apps" / "worker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "chromium fonts-noto-cjk" in image
+    assert "ENV DY_CLUE_DAILY_CHROMIUM_PATH=/usr/bin/chromium" in image
+
+
 def test_compose_wires_worker_collection_defaults():
     compose = (ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8")
 

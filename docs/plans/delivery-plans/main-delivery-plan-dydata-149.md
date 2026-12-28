@@ -38,6 +38,11 @@ Exit Criteria：静态读、边界样本、模拟投递与页面核验通过。
 [任务看板](task-kanban-dydata-149.md)
 
 ## 5. 发布闸门
+2026-12-27 [DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) [定时漏发修复](../../verification/20261227-dydata-155-delivery.md)已部署至腾讯云。测试群沿用每天北京时间 09:00 的独立定时器，正式群未开启。日报使用离线浏览器。两张定时图都未尝试投递时才可整体换版，已确认和部分受理的版本保持原有限制。12 月 27 日未补发，下一次真实接收待核对。
+
+2026-12-25 [DYDATA-155](https://linear.app/keith-lim/issue/DYDATA-155) [中心和大区双图已上线](../../verification/20261225-dydata-155-release.md)，复用 D11、原机器人和定时队列。生产验收已生成两张图。当时尚未配置机器人，未发群、未开启定时。
+
+
 2026-12-25 [DYDATA-154](https://linear.app/keith-lim/issue/DYDATA-154) 已确认开发 01 默认收起。后台及邮件保留全国摘要和完整明细，02 沿用下述发布版本。[邮件 01 已上线](../../verification/20261225-dydata-154-release.md)，待内网复验。
 
 2026-12-25 [DYDATA-153 邮件跟进榜修复](../../verification/20261225-dydata-153-release.md)已单独更新 Web。01 原文、02 名次与名单已对照，办公客户端复验仍待确认。

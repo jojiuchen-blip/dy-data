@@ -130,6 +130,16 @@ export interface DailyRecipients {
   issues: { store_id: string; reason: string; lead_count: number }[];
 }
 
+export interface DailyPoster {
+  account: string;
+  report_date: string;
+  target: DailyTarget;
+  revision: number;
+  part: number;
+  digest: string;
+  html: string;
+}
+
 export interface DailyView {
   account: string;
   report_date: string;
@@ -140,7 +150,10 @@ export interface DailyView {
   secret_ready: boolean;
   report: DailyReport | null;
   robots: DailyRobot[];
-  preview: { correction: boolean; parts: string[]; digest: string } | null;
+  preview: ({ correction: boolean; parts: string[]; digest: string } & (
+    | { mode?: "text" }
+    | { mode: "image"; revision: number; snapshot_at: string }
+  )) | null;
   receipts: {
     revision: number;
     part: number;

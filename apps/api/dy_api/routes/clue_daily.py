@@ -105,7 +105,7 @@ def read_report(request: Request, response: Response, report_date: date | None =
     edition = reports.latest(session, day)
     report = None
     if edition:
-        content = ({key: value for key, value in edition.content.items() if key != "lead_store_counts"}
+        content = ({key: value for key, value in edition.content.items() if key not in ("lead_store_counts", "wecom_v33", "wecom_pending")}
                    if user.can_manage_global_settings else reports.scoped_content(edition.content, user.store_ids))
         report = dict(content, revision=edition.revision, publication_id=edition.publication_id,
                       published_at=utc(edition.published_at), data_as_of=None)
@@ -118,9 +118,11 @@ def read_report(request: Request, response: Response, report_date: date | None =
         ))
     history = delivery.receipts(session, day, target)
     mail_blocked = blocked or delivery.mail_blocked(edition)
-    reason = blocked or delivery.region_blocked(edition)
+    selected = delivery.delivery_edition(session, edition, history)
+    reason = (blocked if selected is edition else delivery.report_blocked(session, day, selected))
+    reason = reason or delivery.region_blocked(selected) or delivery.poster_blocked(session, day, selected)
     try:
-        preview = delivery.preview(edition, target, history) if edition else None
+        preview = delivery.preview(selected, target, history) if selected else None
     except delivery.Refused as error:
         preview, reason = None, str(error)
     return _response(request, dict(
@@ -132,6 +134,27 @@ def read_report(request: Request, response: Response, report_date: date | None =
         receipts=[dict(revision=r.revision, part=r.part, status=r.status, group_name=r.group_name,
                        attempts=r.attempts, updated_at=utc(r.updated_at), operator=r.operator) for r in history],
     ))
+
+
+@router.get("/poster", dependencies=[Depends(get_current_global_admin)])
+def poster(request: Request, response: Response, report_date: date, target: Target,
+           revision: int = Query(ge=1), part: int = Query(ge=1, le=2),
+           digest: str = Query(pattern="^[a-f0-9]{64}$"), session=Depends(_session),
+           user: AuthContext = Depends(get_current_user)):
+    response.headers["Cache-Control"] = "no-store"
+    history = delivery.receipts(session, report_date, target)
+    edition = delivery.delivery_edition(session, reports.latest(session, report_date), history)
+    try:
+        if not edition or edition.revision != revision or "wecom_v33" not in edition.content:
+            raise delivery.Refused("通报版本已变化，请刷新后重新预览。")
+        preview = delivery.preview(edition, target, history)
+        if digest != preview["digest"]:
+            raise delivery.Refused("通报内容已变化，请刷新后重新预览。")
+        document = delivery.poster_html(edition, target, preview["correction"], part)
+    except delivery.Refused as error:
+        raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
+    return _response(request, dict(account=user.user_id or user.username, report_date=report_date, target=target,
+                                   revision=revision, digest=digest, part=part, html=document))
 
 
 @router.get("/owners")

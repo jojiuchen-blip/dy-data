@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import inspect, select
 
+from .clue_daily_wecom import WINDOW, RollingReport, window_revision
 from .clue_task_metrics_sources import utc
 from .clue_daily_snapshot import activation_roster, add_snapshot, current_pool, older_pool_facts
 from .models import ClueDailyEdition, ClueFollowUpRecord
@@ -46,6 +47,10 @@ def source_window(session, day: date, count: int = RECOVERY_DAYS) -> dict[date, 
 
 def source_revision(session, day: date) -> str | None:
     return source_window(session, day, 1).get(day)
+
+
+def wecom_revision(session, day):
+    return window_revision(source_window(session, day, WINDOW - 1))
 
 
 def publication_days(session, day: date, cutoff=None):
@@ -129,6 +134,7 @@ class DailyRollup:
         self.end = datetime.combine(day, time.min, SHANGHAI)
         self.source = source
         self.cutoff = None
+        self.rolling = RollingReport(self.end)
         self.backfill = False
         self.pool = {}
         self.month_start = (self.end - 2 * DAY).replace(day=1)
@@ -166,6 +172,7 @@ class DailyRollup:
             valid = sorted(actions[key] for key in fact.follow_any_record_ids)
             for daily in rollups:
                 if daily.cutoff:
+                    daily.rolling.observe(fact)
                     daily._observe(fact, first_follow=valid[0][0] if valid else None, limits=deadlines[rid])
                 if daily.cutoff or fact.assigned_at < daily.end:
                     daily.names[fact.store_id] = row["assigned_store_name"] or fact.store_id
@@ -266,6 +273,12 @@ class DailyRollup:
                 roster.setdefault(store_id, (name, ""))
                 self.today[store_id].update(eligible=1, activated=int(store_id in initialized))
         content = self.content(roster)
+        if self.cutoff:
+            source = wecom_revision(session, self.day)
+            if source:
+                content["wecom_v33"] = self.rolling.build(session, self.cutoff, roster, content, source)
+            else:
+                content["wecom_pending"] = True
         if self.backfill:
             content["backfill_only"] = True
         # Store only group sizes, never order IDs. The live directory can change independently.

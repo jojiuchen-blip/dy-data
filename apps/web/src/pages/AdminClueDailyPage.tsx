@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fetchClueDaily, saveDailyRobot, sendDailyReport } from "../api/client";
+import { fetchClueDaily, fetchDailyPoster, saveDailyRobot, sendDailyReport } from "../api/client";
 import { Button } from "../components/Button";
 import { StatusChip, type ChipTone } from "../components/Chips";
 import type { Column } from "../components/DataTable";
@@ -30,16 +30,19 @@ const states: Record<Receipt["status"], { label: string; tone: ChipTone }> = {
   queued: { label: "待发送", tone: "info" }, accepted: { label: "已受理", tone: "success" },
   failed: { label: "发送失败", tone: "danger" }, unknown: { label: "结果未知", tone: "warning" },
 };
-const receiptColumns: Column<Receipt>[] = [
-  { key: "part", title: "版本 / 分段", align: "left", sticky: true, nowrap: true, width: 140,
-    render: row => `V${row.revision} · 第 ${row.part} 段` },
-  { key: "state", title: "投递状态", align: "left", width: 116,
-    render: row => <StatusChip tone={states[row.status].tone}>{states[row.status].label}</StatusChip> },
-  { key: "group", title: "目标群", align: "left", minWidth: 168, render: row => row.group_name },
-  { key: "operator", title: "操作人", align: "left", minWidth: 112, render: row => row.operator },
-  { key: "attempts", title: "尝试次数", align: "right", numeric: true, width: 100, render: row => formatInteger(row.attempts) },
-  { key: "updated", title: "更新时间", align: "left", nowrap: true, width: 168, render: row => formatDateTime(row.updated_at) },
-];
+function receiptColumns(image: boolean, revision?: number): Column<Receipt>[] {
+  return [
+    { key: "part", title: image ? "版本 / 图片" : "版本 / 分段", align: "left", sticky: true, nowrap: true, width: 140,
+      render: row => image && row.revision === revision ? `V${row.revision} · ${row.part === 1 ? "中心总览" : "大区明细"}` :
+        `V${row.revision} · 第 ${row.part} 段` },
+    { key: "state", title: "投递状态", align: "left", width: 116,
+      render: row => <StatusChip tone={states[row.status].tone}>{states[row.status].label}</StatusChip> },
+    { key: "group", title: "目标群", align: "left", minWidth: 168, render: row => row.group_name },
+    { key: "operator", title: "操作人", align: "left", minWidth: 112, render: row => row.operator },
+    { key: "attempts", title: "尝试次数", align: "right", numeric: true, width: 100, render: row => formatInteger(row.attempts) },
+    { key: "updated", title: "更新时间", align: "left", nowrap: true, width: 168, render: row => formatDateTime(row.updated_at) },
+  ];
+}
 
 interface GroupProps {
   view: DailyView;
@@ -55,7 +58,7 @@ function RobotSettings({ view, robot, completed, busy, setBusy }: GroupProps) {
   const [hook, setHook] = useState("");
   const [enabled, setEnabled] = useState(!!robot?.enabled);
   const [auto, setAuto] = useState(!!robot?.send_at);
-  const [time, setTime] = useState(robot?.send_at ?? "");
+  const [time, setTime] = useState(robot?.send_at ?? "09:00");
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
   const scheduled = view.target === "live" && enabled && auto;
@@ -115,32 +118,70 @@ function RobotSettings({ view, robot, completed, busy, setBusy }: GroupProps) {
   </SectionCard>;
 }
 
+function usePosters({ account, report_date, target, preview }: DailyView) {
+  const [documents, setDocuments] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  const digest = preview?.digest;
+  const version = preview?.mode === "image" ? preview.revision : undefined;
+  useEffect(() => {
+    if (!version || !digest) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async (part: number) => {
+      const { data } = await fetchDailyPoster(report_date, target, version, digest, part, signal);
+      if (data.account !== account || data.report_date !== report_date || data.target !== target ||
+          data.revision !== version || data.digest !== digest || data.part !== part || !data.html) {
+        throw new Error("通报已更新，请刷新后重试。");
+      }
+      return data.html;
+    };
+    // Both previews embed brand fonts. Skip an effect disposed before its first request.
+    queueMicrotask(async () => {
+      if (signal.aborted) return;
+      try {
+        const items = await Promise.all([load(1), load(2)]);
+        if (!signal.aborted) setDocuments(items);
+      } catch (cause) {
+        if (!signal.aborted) setError(userFacingError(cause));
+      }
+    });
+    return () => controller.abort();
+  }, [account, report_date, target, version, digest]);
+  return { documents, error };
+}
+
 function RegionPreview({ view, robot, completed, busy, setBusy }: GroupProps) {
   const { report, preview, target, receipts } = view;
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
-  const current = receipts.filter(r => r.revision === report?.revision);
+  const image = preview?.mode === "image";
+  const revision = image ? preview.revision : report?.revision;
+  const unit = image ? "张" : "段";
+  const posters = usePosters(view);
+  const [part, setPart] = useState("1");
+  const index = Number(part) - 1;
+  const current = receipts.filter(r => r.revision === revision);
   const failed = current.filter(r => r.status === "failed");
   const pending = receipts.some(r => r.status === "queued");
   const accepted = current.filter(r => r.status === "accepted").length;
   const unknown = current.filter(r => r.status === "unknown").length;
   const waiting = current.filter(r => r.status === "queued").length;
-  const unresolved = receipts.some(r => r.revision !== report?.revision && r.status === "unknown");
+  const unresolved = receipts.some(r => r.revision !== revision && r.status === "unknown");
   const action = failed.length ? "retry" : preview?.correction ? "correct" : "send";
-  const label = failed.length ? `重试失败的 ${failed.length} 段` : current.length ? "已提交" :
+  const label = image && unknown ? "请核实群内消息" : failed.length ? `重试失败的 ${failed.length} ${unit}` : current.length ? "已提交" :
     target === "test" ? "试发到测试群" : preview?.correction ? "发送更正通报" : "发送到正式群";
   const disabled = !preview || !robot?.enabled || !view.secret_ready || !!view.blocked ||
-    pending || unresolved || (!!current.length && !failed.length);
+    (image && (posters.documents.length !== 2 || unknown > 0)) || pending || unresolved || (!!current.length && !failed.length);
 
   async function send() {
-    if (!robot || !report || !preview || disabled || busy) return;
+    if (!robot || !report || !revision || !preview || disabled || busy) return;
     setBusy(true);
     setConfirming(false);
     setError("");
     try {
-      await sendDailyReport(target, { report_date: view.report_date, revision: report.revision, version: robot.version,
+      await sendDailyReport(target, { report_date: view.report_date, revision, version: robot.version,
         digest: preview.digest, action, confirm: true });
-      completed("已加入发送队列，请查看分段回执。");
+      completed(image ? "已加入发送队列，请查看图片回执。" : "已加入发送队列，请查看分段回执。");
     } catch (cause) {
       setError(userFacingError(cause));
     } finally {
@@ -149,25 +190,34 @@ function RegionPreview({ view, robot, completed, busy, setBusy }: GroupProps) {
   }
 
   return <>
-    <SectionCard title={robot ? robot.group_name : "区域通报预览"} eyebrow={target === "test" ? "测试群" : "正式群"}
-      description={robot ? `${robot.name} · ${robot.enabled ? robot.send_at ? `每日 ${robot.send_at}` : "手动发送" : "已停用"} · ${preview?.parts.length ?? 0} 段` :
-        "未配置机器人。可先预览各区域内容，试发请单独配置测试群。"}
+    <SectionCard title={robot ? robot.group_name : image ? "企微双图预览" : "区域通报预览"} eyebrow={target === "test" ? "测试群" : "正式群"}
+      description={robot ? `${robot.name} · ${robot.enabled ? robot.send_at ? `每日 ${robot.send_at}` : "手动发送" : "已停用"} · ${preview?.parts.length ?? 0} ${unit}` :
+        "未配置机器人。可先预览通报，试发请单独配置测试群。"}
       footer={<Button variant="primary" loading={busy} disabled={disabled} onClick={() => setConfirming(true)}>{label}</Button>}>
       {error && <ResourcePanel tone="error">{error}</ResourcePanel>}
-      {preview?.parts.map((part, i) => <TextareaField key={i} label={`通报正文 · 第 ${i + 1} / ${preview.parts.length} 段`}
+      {image ? <>
+        <span>V{revision} · 数据截至 {formatDateTime(preview.snapshot_at)} · 先发中心总览，再发大区明细</span>
+        {revision != null && revision !== report?.revision && <CalloutBanner tone="info">中心图已受理，大区图沿用同一版数据。</CalloutBanner>}
+        <Tabs ariaLabel="通报图片" options={preview.parts.map((name, i) => ({ value: String(i + 1), label: name }))}
+          value={part} onChange={setPart} />
+        {posters.error ? <ResourcePanel tone="error">{posters.error}</ResourcePanel> :
+          posters.documents[index] ? <iframe key={part} title={preview.parts[index]} width="100%" height="680"
+            sandbox="" frameBorder="0" referrerPolicy="no-referrer" srcDoc={posters.documents[index]} /> :
+          <ResourcePanel>正在加载通报图片…</ResourcePanel>}
+      </> : preview?.parts.map((part, i) => <TextareaField key={i} label={`通报正文 · 第 ${i + 1} / ${preview.parts.length} 段`}
         readOnly rows={Math.min(16, Math.max(5, part.split("\n").length))} value={part} />)}
     </SectionCard>
-    <SectionCard title="分段回执" description="受理仅表示企微接口已接收。结果未知时请先核对群内消息，系统不会自动重发。">
+    <SectionCard title={image ? "图片回执" : "分段回执"} description="受理仅表示企微接口已接收。结果未知时请先核对群内消息，系统不会自动重发。">
       {!receipts.length && <ResourcePanel>所选日期与目标群暂无发送记录。</ResourcePanel>}
-      {unresolved && <CalloutBanner tone="warning">旧版有分段回执未知，请先在群内核实，暂不能发送更正。</CalloutBanner>}
+      {unresolved && <CalloutBanner tone="warning">旧版有{image ? "图片" : "分段"}回执未知，请先在群内核实，暂不能发送更正。</CalloutBanner>}
       {!!current.length && <CalloutBanner tone={unknown || failed.length ? "warning" : waiting ? "info" : "success"}
-        title={unknown ? "有分段结果未知" : waiting ? "发送中" : !failed.length ? "全部已受理" : accepted ? "部分失败" : "全部失败"}>
-        当前版本共 {current.length} 段，已受理 {accepted} 段，失败 {failed.length} 段，结果未知 {unknown} 段，待发送 {waiting} 段。
+        title={unknown ? "有回执结果未知" : waiting ? "发送中" : !failed.length ? "全部已受理" : accepted ? "部分失败" : "全部失败"}>
+        当前版本共 {current.length} {unit}，已受理 {accepted} {unit}，失败 {failed.length} {unit}，结果未知 {unknown} {unit}，待发送 {waiting} {unit}。
       </CalloutBanner>}
-      {!!receipts.length && <ClueDailyTable rows={receipts} columns={receiptColumns} />}
+      {!!receipts.length && <ClueDailyTable rows={receipts} columns={receiptColumns(image, revision)} />}
     </SectionCard>
     <ConfirmDialog open={confirming} title={label} confirmLabel="确认发送" danger={target === "live"}
-      message={`将向${target === "test" ? "测试" : "正式"}群「${robot?.group_name}」发送 ${view.report_date} 日报 V${report?.revision}，共 ${failed.length || preview?.parts.length} 段。请确认已核对上方内容。`}
+      message={`将向${target === "test" ? "测试" : "正式"}群「${robot?.group_name}」发送 ${view.report_date} 日报 V${revision}，共 ${failed.length || preview?.parts.length} ${unit}。${image ? failed.length === 1 ? "仅补发大区明细。" : "依次发送中心总览和大区明细。" : ""}请确认已核对上方内容。`}
       onClose={() => setConfirming(false)} onConfirm={() => void send()} />
   </>;
 }
@@ -183,6 +233,7 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
   const [message, setMessage] = useState("");
   const active = view?.account === account && view.report_date === date && view.target === target ? view : null;
   const report = active?.report;
+  const snapshot = tab === "region" && active?.preview?.mode === "image" ? active.preview.snapshot_at : report?.data_as_of;
   const robot = active?.robots.find(r => r.target === target);
   const groupTab = tab === "robot" || tab === "region";
   const blocked = tab === "overview" ? active?.report_blocked : groupTab ? active?.blocked : active?.mail_blocked;
@@ -211,18 +262,18 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
 
   return <div className="page-stack">
     <PageHeader eyebrow="管理后台" title="线索日报"
-      description={report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
+      description={tab === "region" && active?.preview?.mode === "image" ? "精诚养车 · 近 30 天线索跟进与订单去向，按订单核销率排名" : report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
       actions={<><DateField label="发报日" value={date} min="2026-09-03" disabled={busy}
         onChange={event => { if (date !== event.target.value) { setDate(event.target.value); setView(null); setMessage(""); } }} />
         <Button icon="sync" disabled={busy} onClick={() => reload()}>刷新</Button></>}
       meta={report && <>
         <StatusChip tone={blocked ? "warning" : "success"}>{blocked ? "待核对" : "已发布"} V{report.revision}</StatusChip>
         <span>更新于 {formatDateTime(report.published_at)}</span>
-        <span>{report.data_as_of ? "数据截至 " + formatDateTime(report.data_as_of) : "数据截止时间待确认"}</span>
+        <span>{snapshot ? "数据截至 " + formatDateTime(snapshot) : "数据截止时间待确认"}</span>
       </>} />
     {canManage && <Tabs<Tab> variant="sections" ariaLabel="日报管理" options={sections.map(item => ({ ...item, disabled: busy }))}
       value={tab} onChange={next => { setTab(next); setMessage(""); }} />}
-    {report && tab === "region" && <MetricStrip columns={4} compact ariaLabel="区域通报概览">
+    {report && tab === "region" && active?.preview && active.preview.mode !== "image" && <MetricStrip columns={4} compact ariaLabel="区域通报概览">
       <MetricCard label="24 小时跟进率" value={rate(report.total, false)}
         meta={`${report.ranking_date.slice(5)} 分配 · ${formatInteger(report.total.numerator)}/${formatInteger(report.total.denominator)}`} />
       <MetricCard label="昨日新分配" value={`${formatInteger(report.total.assigned)} 轮`}
@@ -244,6 +295,6 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
       !groupTab ? <ClueDailyMail key={`${account}:${date}:${report?.publication_id}:${report?.revision}`}
       account={account} view={active} directory={tab === "book"} /> :
       tab === "robot" ? <RobotSettings view={active} {...groupActions} /> :
-      <RegionPreview key={active.preview?.digest} view={active} {...groupActions} />)}
+      <RegionPreview key={`${account}:${date}:${target}:${active.preview?.digest}`} view={active} {...groupActions} />)}
   </div>;
 }

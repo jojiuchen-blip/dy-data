@@ -1,4 +1,4 @@
-import type { DailyOwners, DailyRecipients, DailyRobot, DailySendRequest, DailyTarget, DailyView } from "../types/clueDaily";
+import type { DailyOwners, DailyPoster, DailyRecipients, DailyRobot, DailySendRequest, DailyTarget, DailyView } from "../types/clueDaily";
 import { previousShanghaiStatementMonth } from "../utils/statementMonth";
 import type { ClueListFilters, ClueStoreResolution } from "../types/clueFilters";
 import type { PublicationModule } from "../types/dashboard";
@@ -494,6 +494,12 @@ async function requestDownloadResult(
 
 export function fetchClueDaily(date: string, target: DailyTarget, signal: AbortSignal) {
   return requestJson<DailyView>("/admin/clue-daily", { report_date: date || undefined, target }, { signal, forceRefresh: true });
+}
+
+export function fetchDailyPoster(date: string, target: DailyTarget, revision: number, digest: string, part: number, signal: AbortSignal) {
+  return requestJson<DailyPoster>("/admin/clue-daily/poster", {
+    report_date: date, target, revision, digest, part,
+  }, { signal, forceRefresh: true });
 }
 
 export function fetchDailyOwners(date: string, revision: number, publicationId: string, signal: AbortSignal) {
