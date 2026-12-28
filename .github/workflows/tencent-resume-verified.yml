@@ -10,9 +10,9 @@ jobs:
   verify-store-history:
     if: github.ref == 'refs/heads/codex/dydata-141-period-readback'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
-      - name: Read-only check for finance release source compatibility
+      - name: Read-only check for baseline build and backup validation
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -51,22 +51,40 @@ jobs:
           repo=base/'repo'
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
-
-          services+=['proxy']
-          report("rev",query_revision())
-          for s in services:
-              obj=settings(s)
-              report('state',s,obj['Image'][7:19],obj['State']['StartedAt'][:19],obj['State'].get('Health',{}).get('Status','ok'))
-              cfg=obj['Config']['Labels'].get('com.docker.compose.project.config_files','').split(',')
-              valid=all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in cfg)
-              report('compose',s,len(cfg),valid,fp(cfg))
-              if s=='api':
-                  report('archive',any(m["Destination"]=='/run/private/registered.json' and not m["RW"] for m in obj['Mounts']),envmap(obj).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10')
-                  report('code',*[docker('api','sha256sum',f).split()[0][:16] for f in ('apps/api/dy_api/routes/dashboard.py','apps/api/dy_api/financial_history.py')])
+          services=['api','web']
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
           usage=shutil.disk_usage(base)
-          report('capacity_ok',usage.free>max(10*2**30,0.15*usage.total))
-          report('latest_backup',len([p for p in (base/'backups').glob('pre-migrate-*.dump') if p.is_file() and not p.is_symlink() and p.stat().st_size]))
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+
+          prev={'api':'f5401c21a926','web':'cbd1f26296a8','worker':'1203c25a9ca8','publication-worker':'6ac794a3df6e','proxy':'65645c7bb6a0'}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('fb4dcb37766afeaa') and query_revision()=='20261223_0080','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
+          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
+          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+
           import re,tarfile,zipfile,collections
           def listfiles(root):
               return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
@@ -91,13 +109,69 @@ jobs:
                   if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
                       folder=p.parent
                       if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+          folder=next(f for f in candidates if fp(f)=='7bdf9d3f296a')
+          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
+          check(fp(sorted(listfiles(folder).items()))=='432a7ebc295c','input sources')
+          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
+          report("confirmed_inputs",len(listfiles(folder)))
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
+          report("confirmed_artifact",len(prior))
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (modules/'node_modules').resolve()==modules/'node_modules'
+              assert (modules/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("worker")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
 
-          report('webroot',live.get("index.html","")[:16],'folders',len(set(candidates)))
-          for folder in sorted(set(candidates),key=lambda f:f.stat().st_mtime,reverse=True)[:18]:
-              f=folder/'dist/index.html'
-              dd=hashlib.sha256(f.read_bytes()).hexdigest()[:16] if f.is_file() else "none"
-              files=listfiles(folder)
-              report("source",fp(folder),dd,fp(sorted(files.items())),(folder/"node_modules/.bin/tsc").is_file(),*(files.get(k,"-")[:10] for k in ['src/pages/FinanceFeePage.tsx','src/pages/StoreSettlementPage.tsx','src/components/Shell.tsx','src/api/client.ts']))
+          report('compose_lineage',layers("worker")[:7]==layers("api"),layers("api")[:6]==layers("web"))
+          with tempfile.TemporaryDirectory(dir=base/'releases') as tmp:
+              stage=Path(tmp)/'web'
+              empty=Path(tmp)/'config.json'
+              empty.write_text('{"services":{}}')
+              r=compose(empty,'config','--format','json')
+              check(r.returncode==0,'config')
+              cfg=json.loads(r.stdout)
+              for s in prev:
+                  spec=cfg["services"][s]
+                  actual=envmap(old[s])
+                  diff=[k for k,v in spec.get("environment",{}).items() if str(v).replace('$$','$')!=actual.get(k)]
+                  report("config_diff",s,len(diff),len(set(diff)-{'DY_ADMIN_PASSWORD_HASH','DY_SUPER_ADMIN_PASSWORD_HASH'}),len(spec.get("volumes",[])),len(old[s]["Mounts"]))
+              copy_web(stage)
+              produced=build_web(stage,'baseline')
+              report("reproducible",len(produced),sum(live.get(k)==v for k,v in produced.items()),len(set(produced)-set(live)),produced.get("index.html","")[:16])
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
