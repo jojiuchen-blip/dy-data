@@ -251,7 +251,7 @@ jobs:
           drifts={"api":{"apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"7206892f61a7c460601d72a2354d30759bc4ceb7b78b4fcfb3dd020ba761ffbc","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"e4de115d696e70de9bff7c125a3aed8347dd19362910070365435504f1a3ec73"},"worker":{"apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"7206892f61a7c460601d72a2354d30759bc4ceb7b78b4fcfb3dd020ba761ffbc","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"ad0690f962bb045b9acaf25141ead49d621373fb39cd7f3e46bb9584067e048d","apps/api/dy_api/schemas.py":"7b7f61af9725abe4da01081a2f026cf60c61b7d99458e49bf5c022082e5cfd3c"},"publication-worker":{"apps/api/dy_api/cloud_push/business.py":None,"apps/api/dy_api/cloud_push/posters.py":None,"apps/api/dy_api/cloud_push/runner.py":None,"apps/api/dy_api/cloud_push/sales.py":None,"apps/api/dy_api/clue_daily_delivery.py":"eb7210b9dd5866071e16773c198939d4071dcd6ce7c1ef4f420007adba7f8d4d","apps/api/dy_api/clue_daily_poster.py":"b5d75ac6d06b76420cc859253a9e176c56d1c318dca80bfc8d4983c5191a6886","apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"f96a81d9f36543934d404297958482006fc500176e0fee287e7ceccb2c8cce9e","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"ad0690f962bb045b9acaf25141ead49d621373fb39cd7f3e46bb9584067e048d","apps/api/dy_api/schemas.py":"7b7f61af9725abe4da01081a2f026cf60c61b7d99458e49bf5c022082e5cfd3c"},"web":{"apps/web/src/api/client.ts":"6bcffd0f3e3053a28c583a7ec75d014c066ffdf69eb0bdc06387c9d68b353c52","apps/web/src/pages/ClueCenterPage.tsx":"2ddb148825e5afb7ca966a2069541a145b7b9a829ed4578261e18a272c7f38a6","apps/web/src/pages/DouyinRankingPage.tsx":"09294df337597d3ea56061688777156f7efe71b7657db7cdd4662d69f4a3393f","apps/web/src/styles.css":"1184ac64a53a76577dace583c8a467686f7b2e281714d15743b0f1da2f439eeb","apps/web/src/types/dashboard.ts":"eddb7ce1c113eef7a1a356a1e1ec9669418479fff0cc7afc41da63e7cee0486c"}}
           def stage_code(tmp):
               contexts={}
-              for service in services:
+              for service in ('api','worker','publication-worker','web'):
                   root=tmp/('work-'+service)
                   root.mkdir()
                   files,delta=deltas[service]
@@ -272,7 +272,64 @@ jobs:
                   for k,v in before.items():
                       expected=drifts[service].get(k,baseline[k])
                       check((digest(v.strip()) if v!=None else None)==expected,'input changed '+k)
+                  overlays={}
+                  def port(k,raw,b,n):
+                      # The currently deployed UI precedes the layout refactor. Preserve its components.
+                      text=raw.decode()
+                      edits=[]
+                      def edit(old,new):
+                          nonlocal text
+                          check(text.count(old)==1,"UI anchor "+k+" "+str(len(edits)))
+                          edits.append((old,new))
+                          text=text.replace(old,new,1)
+                      def line(anchor):
+                          matches=[s for s in text.splitlines() if anchor in s]
+                          check(len(matches)==1,"UI field "+k+" "+str(len(edits)))
+                          return matches[0]
+                      clue=k.endswith("ClueCenterPage.tsx")
+                      edit('  VERIFICATION_RATE_DESCRIPTION,\n','  VERIFICATION_RATE_DESCRIPTION,\n  LINKED_VERIFICATION_DESCRIPTION,\n')
+                      if clue:edit('"clue-task-v4"','"clue-task-v5"')
+                      else:edit('"clue-task-v2"','"clue-task-v3"')
+                      if not clue:
+                          for mark in ('key: "verificationRate"', 'label="线索核销率（考核）"'):
+                              old=line(mark)
+                              check('verificationNumerator' in old and 'VERIFICATION_RATE_DESCRIPTION' in old,'UI rate field')
+                              linked=old.replace('verificationRate','linkedVerificationRate').replace('verificationNumerator','linkedVerificationNumerator').replace('VERIFICATION_RATE_DESCRIPTION','LINKED_VERIFICATION_DESCRIPTION').replace('线索核销率（考核）','线索核销率')
+                              edit(old,old.replace('线索核销率（考核）','线索自店核销率（考核）')+'\n'+linked)
+                          if '<MetricStrip columns={5}>' in text:edit('<MetricStrip columns={5}>','<MetricStrip columns={6}>')
+                          if 'minWidth: 180,' in text:edit('minWidth: 180,','minWidth: level === "store" ? 180 : 100,')
+                          if '<DataTable columns={columns} rows={rows} />' in text:
+                              edit('<DataTable columns={columns} rows={rows} />','<DataTable tableClassName="douyin-metric-table" columns={columns} rows={rows} />')
+                          if '{displayAverage(totals?.orderAverage)} · {sourceLabel}' in text:edit('{displayAverage(totals?.orderAverage)} · {sourceLabel}','{displayAverage(totals?.orderAverage)}')
+                      else:
+                          lead=line('label="线索核销率（考核）"')
+                          lo=text.rindex('<MetricCard',0,text.index(lead))
+                          end=text.index('/>',text.index(lead))+2
+                          old=text[lo:end]
+                          check('verification_numerator' in old and 'verification_rate' in old,'UI metric field')
+                          linked=old.replace('verification_numerator','linked_verification_numerator').replace('verification_rate','linked_verification_rate').replace('VERIFICATION_RATE_DESCRIPTION','LINKED_VERIFICATION_DESCRIPTION').replace('线索核销率（考核）','线索核销率')
+                          edit(old,old.replace('线索核销率（考核）','线索自店核销率（考核）')+'\n          '+linked)
+                          if '计入本轮门店线索核销率' in text:edit('计入本轮门店线索核销率','计入本轮门店线索自店核销率')
+                      check('24小时跟进率' in text and '线索核销率（考核）' not in text,'KPI fields')
+                      for old,new in [('"24小时跟进率"','"24小时跟进率（考核）"'),('累计跟进率（辅助）','累计跟进率'),('订单核销率（非考核）','订单核销率'),('抖音核销量（非考核）','抖音核销量')]:
+                          if old in text:
+                              for row in list(text.splitlines()):
+                                  if old in row:edit(row,row.replace(old,new))
+                      check(text.count("24小时跟进率（考核）")>=(1 if clue else 2),'assessment title')
+                      check(text.count("线索自店核销率（考核）")>=(1 if clue else 2),'verification title')
+                      check(clue or ("linkedVerificationRate" in text and '订单核销率（非考核）' not in text and '抖音核销量（非考核）' not in text),'board labels')
+                      copy=text
+                      for src,dst in reversed(edits):
+                          check(copy.count(dst)==1,'inverse UI anchor')
+                          copy=copy.replace(dst,src,1)
+                      check(copy.encode()==raw,'UI inverse')
+                      overlays[k]=raw
+                      report('ui_merge_verified',Path(k).name,len(edits))
+                      return text.encode()
                   def merge(k,live,base,new):
+                      if k.endswith(('ClueCenterPage.tsx','DouyinRankingPage.tsx')):
+                          if k in overlays:return overlays[k]
+                          return port(k,live,base,new)
                       if live is None or live.strip()==base.strip():return new
                       for name,data in (('current',live),('base',base),('delta',new)):
                           (root/name).write_bytes(data)
