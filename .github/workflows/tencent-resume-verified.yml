@@ -11,9 +11,9 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-156-lead-flow-20261229'
     runs-on: ubuntu-latest
-    timeout-minutes: 9
+    timeout-minutes: 14
     steps:
-      - name: Check report baseline
+      - name: Generate encrypted report preview from read-only queries
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,67 +29,138 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
-          from pathlib import Path
-          os.umask(0o077)
-          def report(*message): print("metrics156",*message,flush=True)
-          def call(*args,limit=60):
-              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
-              if r.returncode:raise RuntimeError("command failed")
-              return r.stdout.decode().strip()
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def settings(s):
-              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
-          def check(ok,error):
-              if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','web','worker']
-          check(os.geteuid()==0 and base.resolve()==base,'host')
-          usage=shutil.disk_usage(base)
-          
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
-          
-          def contents(service,name):
-              if service=='web':
-                  p=folder/name.removeprefix("apps/web/")
-                  check(p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(folder),'invalid frontend input')
-                  return p.read_bytes().replace(b'\r\n',b'\n')
-              value=subprocess.run(['docker','exec','dy-dashboard-'+service+'-1','cat','/app/'+name],capture_output=True,timeout=12)
-              if value.returncode:
-                  check(b'No such file' in value.stderr,'missing source')
-                  return b''
-              return value.stdout.replace(b'\r\n',b'\n')
-          hs={"apps/api/dy_api/clue_daily_wecom.py":"2852a43f5458dfa0839ec893656051eac1494f89e22cd96be60f6c51a15a8bdf","apps/api/dy_api/clue_daily_poster.py":"f114c445148332d740b740a5a32efcb8cb498e78cb2877fba2a1ad10a0b67f8b","apps/api/dy_api/dashboard_publications/sources.py":"8a5ffb0d9e7dc61b098f2cfef6b8f9cbda17561b043880b617dc3ecddda76985","apps/api/dy_api/cloud_push/business.py":"e52f8c6b9b918341e06b605c01150fb82c2c835266e09002f264bb3a09f1c92a","apps/api/dy_api/cloud_push/runner.py":"97accd4caef92dc8da80afcc1938732a7ee2138325d4c5bfb24d1ecb43f107f3","apps/api/dy_api/cloud_push/posters.py":"b4fe96f19f8ca318724aebb83fa473e6f38273049aa2d89fcf504ce80e5113ff","apps/api/dy_api/cloud_push/config.py":"80a80dab4451f9b31a7e411fe49f0e6cbb34af9c57e3458dd51e20f48a5ff819","apps/api/dy_api/cloud_push/sales.py":"6bd9a892baeb105e796b9c2384bd2432f4388de8c5ed26760ac67f6ea7f07700","apps/api/dy_api/routes/clue_daily.py":"1d1b8f1c4a6fdd50a880bb140ff825714e1d61e1886e52514ef3b40ca9b27cff","apps/web/src/api/client.ts":"6a522ff4c8b654e536fff8db46689f09ab5f1b556d4e795cf48d1169707344dd","apps/web/src/pages/CloudPush.tsx":"35fc8e85e9eddebb282d0b1cac3b4b6eb000d8544e21d041f8165d8708a81a05","apps/web/src/pages/AdminClueDailyPage.tsx":"ca59bdfc957124d82f7d3d7b24e4d4f82f73c9eebcac5279a94554fc8ce947ce"}
-          for service in ['api','worker','publication-worker']:
-              checknames=[n for n in hs if not n.startswith("apps/web/") and (service!='publication-worker' or n in ['apps/api/dy_api/clue_daily_wecom.py','apps/api/dy_api/dashboard_publications/sources.py'])]
-              diff=[(n.rsplit('/',1)[1],digest(contents(service,n).strip())[:16]) for n in checknames if digest(contents(service,n).strip())!=hs[n]]
-              report(service,'base_diff',diff,'preview_unused',not contents(service,'apps/api/dy_api/cloud_push/preview.py'))
-              report(service,'layers', [fp(t) for t in settings(service)['Config']['Labels']['com.docker.compose.project.config_files'].split(',')][-3:])
-          finance=base/'releases/finance-archive-v2-26b25483a6bfb571'
-          report('finance_manifest',(finance/'active.json').is_file(),(finance/'finance-web').is_dir())
-          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          for folder in (base/'releases').glob('*/finance-web'):
-              if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
-              if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
-              report('matched_front',fp(folder),folder==finance/'finance-web',(folder/'node_modules/.bin/tsc').is_file())
-              for n in hs:
-                  if n.startswith('apps/web/'):
-                      d=(folder/n.removeprefix('apps/web/')).read_bytes()
-                      report(n.rsplit('/',1)[1],digest(d.strip())==hs[n],digest(d.strip())[:16])
-          report('api archive',[(fp(m['Source']),m['RW']) for m in settings('api')['Mounts'] if m['Destination']=='/run/private/registered.json'])
-          report('last_layers',[str(Path(t).name) for t in settings('api')['Config']['Labels']['com.docker.compose.project.config_files'].split(',')[-2:]])
-          for name in ('api','worker'):
-              data=contents(name,'apps/api/dy_api/routes/clue_daily.py').decode()
-              report(name,'router_anchor',data.count('def cloud_configure('),data.count('get_current_global_admin'),"from datetime import date, datetime" in data,"import clue_daily as reports" in data, 'def cloud_preview(' in data)
-          report("layer_dates",fp((finance/'finance-web')),fp(base/'releases/store-history-4b750a48a87d3a9e/registered.json'))
+          import subprocess,base64,re,sys
+          common=r'''
+          import datetime,json,os,zlib,base64
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from apps.api.dy_api.db import get_session_factory
+          from sqlalchemy import text
+          from apps.api.dy_api.cloud_push import config,business,sales
+          from apps.api.dy_api import clue_daily,clue_daily_directory as directory
+          day=datetime.datetime.now(clue_daily.SHANGHAI).date()
+          assert day.isoformat()=='2026-12-29'
+          def seal(d):
+              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqXWzeOpekcdmpp5oJI4iaUx7ebcaLhww0z358C0QnIFPYfiq3g4YTZxCax+qG1+apREJp9rXhxTrSe/qSWATxiYXhugtyKweAKA2PTY+77ZEMmql+9umnIi3BIr8ihzht+OYzoFmM/SlMwxdORQSxq+0AOQDo+8IQtOGbgPVQvq6L9eHcOEStBu+E8QDr+CBs1PTLJDjpYcSpU6t2y6dEBV0mr8QBl0QgBsuQ5RfyUViU368OQ4/lfhesYloFQk0a3K3aq9tC3hYsELf/fhO7kYwQ0gjoiJ+/Xwf9CT/dOk/yzfGEHT3QZcOotGKfr4irbcyoZN/NQt50/xP8sYVndoq1XyVh/OIbR2yrJj83vPGyBt4d7YV78bhL75BbZJQPaeg6QFMU9CLF6Bq5YEOazrcz5+jj2yo9wskgasgFOJzWMwr6qyRv7ahX9MXecsvDZ2oyxJMEpAAM/IVw/7lyBMr3gQrao5FRuzso+t+/jvQjINpgXEBdRSiBsAoA0g1AgMBAAE='))
+              secret=AESGCM.generate_key(256)
+              nonce=os.urandom(12)
+              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
+              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
+          '''
+          def collect(service,code):
+              res=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=(common+code).encode(),capture_output=True,timeout=300)
+              lines=[s[6:] for s in res.stdout.splitlines() if re.fullmatch(rb'SEALED[a-zA-Z0-9+/=]{520,250000}',s)]
+              if res.returncode or len(lines)!=1:
+                  print('metrics156',service,'failed',re.findall(rb'File "([^"]+)", line (\d+)',res.stderr)[-4:],re.findall(rb'(\w+Error):',res.stderr)[-2:],file=sys.stderr)
+                  raise RuntimeError('preview gate')
+              return lines[0].decode()
+          region=collect("api",r'''
+          with get_session_factory()() as s:
+              s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+              edition=clue_daily.latest(s,day)
+              report=edition.content
+              stores=report['stores']
+              rows,source_date=directory.read_directory(with_names=True)
+              owners=directory.organization_owners(stores,rows)
+              matched=directory.match_recipients(stores,rows,source_date,report['lead_store_counts'],report['metric_store_counts'])
+              ranks={r['store_id']:r['rank'] for r in matched['mail']['ranking']}
+              paths=[p for group in config.PATHS.values() for p in group]
+              def metric(row):
+                  keys=['assigned','asof_followed','asof_pending','todo','due_soon','numerator','denominator','cumulative','verified','received']
+                  assert all(type(row[k])==int for k in keys)
+                  return {k:row[k] for k in keys}
+              groups={}
+              for path in paths:
+                  owner=owners[path]
+                  assert owner and isinstance(owner,str)
+                  total=next(row for row in report['regions'] if row['region']==path)
+                  members=[s for s in stores if s['region']==path and s['store_id'] in ranks and s['assigned']]
+                  members.sort(key=lambda s:(ranks[s["store_id"]] or 999999,s["name"]))
+                  groups[path]=dict(owner=owner,total=metric(total),stores=[dict(name=m['name'],**metric(m)) for m in members])
+              assert len(groups)==17
+              data=dict(regions=groups,edition=edition.revision,snapshot_at=report["snapshot_at"],activity_date=report["activity_date"],ranking_date=report["ranking_date"])
+              from apps.api.dy_api.dashboard_publications import clues
+              from apps.api.dy_api.clue_task_metrics_sources import batches,load_effective_verifications
+              from apps.api.dy_api.models import RawDouyinOrderCoupon as Coupon
+              from sqlalchemy import select,or_,func
+              from collections import defaultdict
+              assert s.scalar(text("show transaction_read_only"))=="on"
+              s.execute(text("SET LOCAL statement_timeout='45s'"))
+              w=report['wecom_v33']
+              cutoff=datetime.datetime.fromisoformat(report["snapshot_at"])
+              stop=datetime.datetime.combine(day,datetime.time(),clue_daily.SHANGHAI)
+              start=stop-datetime.timedelta(days=30)
+              assert w["window_start"]==str(start.date()) and w["window_end"]==report["activity_date"]
+              x=clues.rounds.c
+              where=(x.publication_id==edition.publication_id,x.assigned_at>=start,x.assigned_at<stop,x.is_jingcheng.is_(True))
+              paths={r["store_id"]:r["region"] for r in stores}
+              follow=defaultdict(set)
+              followed=defaultdict(set)
+              assigned=defaultdict(set)
+              for oid,sid,ok,action in s.execute(select(x.order_id,x.assigned_store_id,x.follow_denominator,x.follow_any_numerator).where(*where)):
+                  parts=paths[sid].split(" / ")
+                  assert len(parts)==3 and all(parts)
+                  for scope in ["total",parts[0]," / ".join(parts[:2])]:
+                      assigned[scope].add(oid)
+                      if ok:follow[scope].add(oid)
+                      if ok and action:followed[scope].add(oid)
+              assert len(assigned['total'])==s.scalar(select(func.count(func.distinct(x.order_id))).where(*where))
+              assert len(assigned['total'])==report["total"]["received"]
+              verified,refunded=set(),set()
+              for batch in batches(list(assigned['total'])):
+                  verified.update(oid for oid,events in load_effective_verifications(s,batch,observed_through=cutoff).items() if events)
+                  refunded.update(s.scalars(select(Coupon.order_id).where(Coupon.order_id.in_(batch),Coupon.coupon_status_normalized=='refunded',or_(Coupon.source_observed_at.is_(None),Coupon.source_observed_at<=cutoff))))
+              refunded-=verified
+              def outcome(scope):
+                  a=assigned[scope]
+                  return dict(total=len(a),verified=len(a&verified),refunded=len(a&refunded),open=len(a-verified-refunded))
+              def actions(scope):
+                  return dict(leads=len(follow[scope]),followed=len(followed[scope]))
+              def activation(row):
+                  return {k:row[k] for k in ['eligible','activated','asof_followed','assigned']}
+              linked={"total":outcome("total")}
+              clean={k:w[k] for k in ['window_start','window_end','orders_30d','total']}
+              clean.update(metric_scope=3,linked_orders_30d=linked)
+              result={"snapshot_at":report["snapshot_at"],"total":activation(report["total"]),"wecom_v33":clean}
+              assert actions("total")==clean["total"]
+              for level in ("centers","districts"):
+                  rows=[r for r in report[level] if r['region']]
+                  result[level]=[dict(region=r["region"],**activation(r)) for r in rows]
+                  clean[level]={r["region"]:actions(r["region"]) for r in rows}
+                  linked[level]={r["region"]:outcome(r["region"]) for r in rows}
+                  assert all(r["received"]==linked[level][r["region"]]["total"] for r in rows)
+              assert all(k=='total' or k in linked['centers'] or k in linked['districts'] for k in assigned)
+              assert clue_daily.mail_summary(stores,report['metric_store_counts'])['total']==report['total']
+              data.update(leader=result)
+              seal(data)
+          '''
+          )
+          sales=collect("worker",r'''
+          from apps.api.dy_api.cloud_push.source import Api,TZ,PRODUCTS
+          api=Api()
+          with get_session_factory()() as s:
+              data=business.snapshot(s,day,api)
+              expected=data.pop("_event_count")
+              message=sales.render(data)
+              analysis=data['analysis']
+          y=int(datetime.datetime.combine(day-datetime.timedelta(days=1),datetime.time(),TZ).timestamp())
+          check=sales.aggregate(api.orders(y,y+86400),y,y+86400)
+          ok=all(check[k]==data['summary'][k] for k in ('n','amount'))
+          ids={str(v["certificate_id"]) for v in api.verifications(y,y+86400) if y<=int(v["verify_time"])<y+86400 and str(v["sku"]["sku_id"]) in PRODUCTS and str(v["status"])=="1" and not int(v.get("cancel_time") or 0)}
+          stamp=datetime.datetime.now(TZ).replace(second=0,microsecond=0)
+          stop=min(900,stamp.hour*60+stamp.minute)*60
+          def read(start):
+              return sales.aggregate(api.orders(start,start+stop),start,start+stop)
+          seal(dict(at=stamp.isoformat(),synced=ok and len(ids)==expected,message=message,analysis=analysis,current=read(y+86400),prior=read(y)))
+          ''')
+          print(json.dumps({'region':region,'sales':sales}))
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud159-preview
+          path: ${{ runner.temp }}/review.sealed
+          retention-days: 1
+          if-no-files-found: error
