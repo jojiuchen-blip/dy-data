@@ -8,81 +8,109 @@ concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  resume:
+  cloud-push:
+    if: github.ref == 'refs/heads/ops/dydata-156-159-release-20261229'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TARGET_SHA: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      VERIFIED_RUN: '37870328159'
-      GH_TOKEN: ${{ github.token }}
-      TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-      TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-      TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-      TENCENT_START_WORKER: ${{ vars.TENCENT_START_WORKER }}
-      DY_WEB_BASE_URL: ${{ vars.DY_WEB_BASE_URL }}
-      TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-      TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+    timeout-minutes: 90
     steps:
-      - name: Verify immutable release evidence
+      - name: Verify production baseline and disk space
+        shell: bash
+        env:
+          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
+          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
+          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
+          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN > /tmp/run.json
-          gh api repos/${{ github.repository }}/actions/runs/$VERIFIED_RUN/jobs > /tmp/jobs.json
-          python - <<'PY'
-          import json, os
-          run = json.load(open('/tmp/run.json'))
-          jobs = json.load(open('/tmp/jobs.json'))['jobs']
-          assert run['head_sha'] == os.environ['TARGET_SHA']
-          assert run['status'] == 'completed'
-          assert any(j['name'] == 'Verify' and j['conclusion'] == 'success' for j in jobs)
-          assert all(j['status'] == 'completed' for j in jobs)
-          print('Full release verification passed for pinned target', run['head_sha'])
-          PY
-      - uses: actions/checkout@v4
-        with:
-          ref: ddb3bab8ba7485af9e702881bab7e6008ba465b2
-      - name: Configure bounded SSH keepalive
-        run: |
-          set -euo pipefail
-          test "$TENCENT_START_WORKER" = true
-          test -n "$DY_WEB_BASE_URL"
+          umask 077
           install -m 700 -d ~/.ssh
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          chmod 600 ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Inspect server then resume original deployment
-        run: |
-          set -euo pipefail
-          script_hash="$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)"
-          cat > /tmp/resume.sh <<'REMOTE'
-          set -euo pipefail
-          cd /opt/dy-dashboard/repo
-          target="$1"
-          expected_hash="$2"
-          web_url="$3"
-          worker="$4"
-          # Never overlap a deployment left running after transport failure.
-          if pgrep -af '[b]ash deploy/tencent/deploy.sh' ; then
-            echo 'Original deployment remains active; blocking duplicate deployment'
-            exit 1
-          fi
-          echo 'Inspecting deployment state (no secrets)'
-          if test -f /opt/dy-dashboard/logs/last-deploy.json; then
-            cat /opt/dy-dashboard/logs/last-deploy.json
-          fi
-          test "$(sha256sum deploy/tencent/deploy.sh | cut -d' ' -f1)" = "$expected_hash"
-          # Check distinctive files from the fixed archive before executing it.
-          test -f alembic/versions/20261008_0061_correct_historical_store_names.py
-          log="/opt/dy-dashboard/logs/release-resume-${target:0:8}-$(date -u +%Y%m%dT%H%M%SZ).log"
-          echo "Resuming verified deployment; server log=$log"
-          # Original script repeats backup, lineage, migration and all health gates.
-          # Output also stays on server so interruption does not lose evidence.
-          SKIP_GIT_SYNC=true DY_WEB_BASE_URL="$web_url" TENCENT_START_WORKER="$worker" \
-            bash deploy/tencent/deploy.sh "$target" 2>&1 | tee "$log"
-          REMOTE
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" \
-            -o BatchMode=yes -o IdentitiesOnly=yes \
-            -o ServerAliveInterval=30 -o ServerAliveCountMax=20 \
-            "$TENCENT_SSH_USER@$TENCENT_HOST" \
-            "bash -s -- '$TARGET_SHA' '$script_hash' '$DY_WEB_BASE_URL' '$TENCENT_START_WORKER'" < /tmp/resume.sh
+          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
+          cat <<'PY' >> "$RUNNER_TEMP/check.py"
+          rev="26b25483a6bfb57158aeb91c931d99df70ed4427"
+          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          from pathlib import Path
+          os.umask(0o077)
+          def report(*message): print("metrics156",*message,flush=True)
+          def call(*args,limit=60):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
+              if r.returncode:raise RuntimeError("command failed")
+              return r.stdout.decode().strip()
+          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
+          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
+          def fp(path):return digest(str(path).encode())[:12]
+          def settings(s):
+              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
+          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
+          def check(ok,error):
+              if not ok:raise RuntimeError(error)
+          def query_revision():
+              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
+          base=Path('/opt/dy-dashboard')
+          repo=base/'repo'
+          config_file=str(repo/'deploy/compose.yaml')
+          env_path=str(base/'env/production.env')
+          services=['api','worker','publication-worker','web']
+          
+          release=base/'releases'/('finance-archive-v2-'+rev[:16])
+          prepared=json.loads((release/'prepared.json').read_text())
+          record=json.loads((release/'active.json').read_text())
+          check(record["rev"]==prepared["rev"]==rev,'manifest')
+          check(query_revision()==record["schema"]=="20261226_0156",'schema')
+          for s,k in prepared['original'].items():
+              st=settings(s)
+              check(st['Image']==prepared['created'].get(s,k),'runtime drift')
+              check(st['State']['Running'] and st['State'].get('Health',{}).get('Status','healthy')=='healthy','service readiness')
+              report('verified_service',s,st['Image'][7:19])
+          check(docker("web","sha256sum","/usr/share/nginx/html/index.html").split()[0]==record['web'],'entry changed')
+          report("verified_entry",record['web'][:16],query_revision())
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] for m in settings('api')['Mounts']),'readonly')
+          docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+          
+          entry=record['web']
+          usage=shutil.disk_usage(base)
+          report('disk',round(usage.free/2**30,2),round(100*usage.free/usage.total,2))
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+          
+          check(backups,'backup missing')
+          
+          check(usage.free>10*2**30+1.5*backups[0].stat().st_size,"backup headroom")
+          for s in services+['proxy']:
+              st=settings(s)
+              ls=st['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              report("layers",s,st["Image"][7:19],len(ls),fp(ls),[fp(t) for t in ls[-4:]],all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in ls))
+          folder=release/'finance-web'
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          
+          report('web_source',fp(folder),fp(sorted(listfiles(folder).items())),artifact(folder/'dist').get('index.html')==entry)
+          manifest={"alembic/versions/20261229_0157_jurisdiction_verification.py":[None,"67ebac6fc72f66281f8702e811870c3899e30f6859e9daab6766a70cea140512"],"apps/api/dy_api/assets/jcyc/clue-daily-v33.css":["d347df1c8191349621fb91e83c16048adde8a866de92575bcc85d18b078f83cc","9ea45f7e867529b2d9e917b07919597005f5c0c6225ad334007f1f2561623d17"],"apps/api/dy_api/cloud_push/business.py":["e52f8c6b9b918341e06b605c01150fb82c2c835266e09002f264bb3a09f1c92a","679df1e21ff46632afbeb65ea2bd303b8515377e1059ecd9d7959d1612b2ba80"],"apps/api/dy_api/cloud_push/posters.py":["b4fe96f19f8ca318724aebb83fa473e6f38273049aa2d89fcf504ce80e5113ff","a122ac8c7dd1419cb57c4b7553ddf8b6fdbb05b335c39de7ea92750f34bc6d9a"],"apps/api/dy_api/cloud_push/preview.py":[None,"ee75dc38ed8abf583abe409eee93a973bccf8ba615974fe7e784865a465375ed"],"apps/api/dy_api/cloud_push/runner.py":["97accd4caef92dc8da80afcc1938732a7ee2138325d4c5bfb24d1ecb43f107f3","da9562c208ed092a0ff3c0afa8b72b5ba7083384518105b5f1456bb5954db310"],"apps/api/dy_api/cloud_push/sales.py":["6bd9a892baeb105e796b9c2384bd2432f4388de8c5ed26760ac67f6ea7f07700","bd7272c81562896888c1703dc570667d3b4a35ef70ea076400d1e814e2d5b46e"],"apps/api/dy_api/clue_daily.py":["b84439e8589904c6623fb18065c5dda040b6fa6f2468f5e538bcd58bbd54a5b8","df7c9111adb1e84a20bf802e32ca4952ec64f1133f1bf4318fa43ba138053557"],"apps/api/dy_api/clue_daily_delivery.py":["add14e288d7bf3af570d535e9ac68041eb6f905552bec305c72a64d47f3160e9","2c585aee5d636d5e55c0b57f8a867a6ab5cc85a2de6d079895a696ef8356a4ee"],"apps/api/dy_api/clue_daily_poster.py":["f114c445148332d740b740a5a32efcb8cb498e78cb2877fba2a1ad10a0b67f8b","d84845f2e6a490a9a39bb632bf4e1a3a186150453ea981f81705b68c7e6f2267"],"apps/api/dy_api/clue_daily_snapshot.py":["9c3bb19c8c208af669dab835e61b4158f0aefd866fcaacd5d3a79e24190dd9b9","b37ee8ac76eaa19451d59f3952d8762c59bcb5216442d3d82808257d7d2f7a7d"],"apps/api/dy_api/clue_daily_wecom.py":["2852a43f5458dfa0839ec893656051eac1494f89e22cd96be60f6c51a15a8bdf","32e265c985493783d968a5e8887ddfef0c4eeb35cb1f4ac1ff8769a70d3feeba"],"apps/api/dy_api/clue_task_metrics.py":["3d6f5215a70280e46af543686058c97950733b90db6af0a3e787ad13ec5e2589","e3d5a2d36481758612db5d4600a2fcc231d5c23e2c562fd40d3b0e7e06356c2f"],"apps/api/dy_api/dashboard_publications/clues.py":["5c235ceccf05359ec0be96b064e4e55cf85c77605956ffa3ad61c81ede993477","38fcf6afbeee4b9aee629755e7aa566590443ba3f6f4b4a5e4cfbbda41d915d9"],"apps/api/dy_api/dashboard_publications/daily_metrics.py":["302ef78a2cad46816368a5e8b1ff4876a5b2ed3d1f59fbeed0ca26008e9dea5f","02e5eae669515bfa1f4b4121f25ac3d79df441d8381d7c01bc19ebbb078b9cac"],"apps/api/dy_api/dashboard_publications/lifecycle.py":["ae6844e109c0061326448a0b0da77f38e5d3f56bf46d3f521563a05303ce1c3b","65d60acddeaaaf3e4e07eb3bea9fb64271453d8efedc3b8b10f75ef2f5def9c3"],"apps/api/dy_api/dashboard_publications/metric_scope.py":["30a602e7e01572ceb7360d2f7bbe69dff968cbd2e9cd0aa399b1c2275b6a8902","bedee2c79d978bfc4537f9d648f1e43d34e46ea45b077143474e25b0ed894c25"],"apps/api/dy_api/dashboard_publications/ranking_build.py":["85ec1f4485f3f97ea488a00f7c5ac974826dd510f5b98902b31c998f7e65781d","e09905c7d9e010912dca9d7f0b46491e547bcff9b38a9d9df72c58d1853f7330"],"apps/api/dy_api/dashboard_publications/ranking_read.py":["74ffdcba40c0aff96e74b74b57355649bfc61e83b3039bb6ea33c9a9d2f68d5f","828c10d3e897193fead7ea519a851829e7270f65b0b5cab08d0b257ecca26c5a"],"apps/api/dy_api/dashboard_publications/ranking_schema.py":["364afdbf89b88decca5742937e257e8914be4de7927b2bb549010bfe846ce3f4","69d2095f0ecae3b187febadfd40cd2686d9cce2da961d91abcaf94f6201bff91"],"apps/api/dy_api/dashboard_publications/sources.py":["8a5ffb0d9e7dc61b098f2cfef6b8f9cbda17561b043880b617dc3ecddda76985","9b28477738a97ddbac9ee48aaf76ea55d6f12503a040ddc0f50ad0c7485f4d99"],"apps/api/dy_api/dashboard_publications/verifications.py":["c9964398bb799980c473554ad44dfca90d3f736a7deb69522cd19f491a9c78fd","1a4b37524c3fc39b0429db81f8a7f401d3495339ca9de70b33c419743150a4c2"],"apps/api/dy_api/douyin_ranking.py":["09a7bf911669cc78919d1236c5ecc3b2e75a2fd68d52a1aef372db6a4e7bceb2","bce82c688718e5cb5c82eeb1905ed4469cd09aa9a353a9193d5e682e01dbe64c"],"apps/api/dy_api/ranking_export.py":["1a209f11967aaa866ce44c740c12f33284e4a2448408395c7dac55bccf3ff6ad","c6e1f6f9db38a176dd541c5dd0d3e231269a71cd7239a4e124f0f6eb239d0160"],"apps/api/dy_api/ranking_snapshots.py":["56ab82528efb634ec1b8bf4d8ab5f354908b281a5d0671d595982fc698614ad1","eddd0976cad529d0f7b5c0a66de5a3fb82a0ec9382d3267f25cd721b38dc8abf"],"apps/api/dy_api/routes/_data.py":["62eca4767bc2695453196054d86e8d111e7ee58dc6813736534c8f732a05341d","79908981f8e2a2480547b819b63c2760025a6ea05133d3c39f49bf6bded2ee32"],"apps/api/dy_api/routes/clue_daily.py":["1d1b8f1c4a6fdd50a880bb140ff825714e1d61e1886e52514ef3b40ca9b27cff","f151ec2a5e9eec87927ef5cd257cd6b833c1aeef44c3eb917f3e082630884fb8"],"apps/api/dy_api/routes/clues.py":["3745d291ea684bdd8c10b17609c8431c63c08e94c2ec4ad2e77b970c8d0ee0a3","d3f3ac910b40601c14abee0cb0180e61cddbeae2a7834b26acc5ad53f2ff48bf"],"apps/api/dy_api/routes/dashboard.py":["c9bc5bddba535b1b6dae5871613ae0058d70b5dec642e1134cb42bfcbcb42e47","1cc5d78b3827ab0d56ec034f6ef80a5b3ab4c357554ff88d7f86c29c0ea610b2"],"apps/api/dy_api/schemas.py":["fac73cf6eaa6a0568ff04cefa903c8a39776394cc68e4752039559e0f05cc441","29bae3b1e365caa652f191ba395d3c827dd42d61dcb9ad6be66b239107267ec8"],"apps/web/src/api/client.ts":["6a522ff4c8b654e536fff8db46689f09ab5f1b556d4e795cf48d1169707344dd","19959105644d259886fb2eed6639ad70e4f477df9ebdedaa26f1e608dac0ebaa"],"apps/web/src/pages/AdminClueDailyPage.tsx":["ca59bdfc957124d82f7d3d7b24e4d4f82f73c9eebcac5279a94554fc8ce947ce","e2146556522badb09565d8289f11d52bbfc522d5f1a55d160929905474f2440e"],"apps/web/src/pages/CloudPush.tsx":["35fc8e85e9eddebb282d0b1cac3b4b6eb000d8544e21d041f8165d8708a81a05","a5cc0bc1421ad912feae2b95c965a42539fed25f4c05e9962296eb88b6796d08"],"apps/web/src/pages/ClueCenterPage.tsx":["7ce1ad54d07d23edf9be39868d12bbfad75b67eea3e93282f0202334df983c47","a5d1783b299a8f8dc1569fff2f1f39cf34dc4b70178fe0345007585d21956533"],"apps/web/src/pages/ClueDailyMail.tsx":["6453c0a27b0676a19eea478c056a636f652b3cc9e6b1333aa38fb83ceb639514","eeb895f382b2135537b2270805ed239c9d70dc4c32313fd979c03b0adb951bdb"],"apps/web/src/pages/ClueDailyOverview.tsx":["1879f5ae64ac56c4fba8f0f51c255c77d9624a4dd02548ffd316453d40f93bd3","daf720f51bde84010ed86eb63a888a708ac3162a4a50d3238f68b79ef8a900d4"],"apps/web/src/pages/DouyinRankingPage.tsx":["32803bfcb9d8fe6566734179c2af177915a8b91a78cfd61d32fcdf764e73c1ae","ca9efaaacce20648590b4910a08e078a6750dc18be3a973b09a5a7223b7c89c0"],"apps/web/src/styles.css":["c8822bc2222ce5b298c25c01ef3c4e6388f2b344754e9fd36f56f64d85d244ac","2e97fa1522d218491f1bbaf9ac364f60a6aefca0f50084aa61468855381c9bff"],"apps/web/src/types/clueDaily.ts":["b5db2ac449dd603ce6216f1b44865cba8367c68375e5a539223fd040b01117ad","a0a2ac43cbd196878b0d00ab2a41b0bff5b2f232cc2afd117b2f4b718b082f13"],"apps/web/src/types/dashboard.ts":["c8dc4c6579de72ddb2d7869b448570267550814a92907c1c82845ad89fdd53d8","a1980c49fa4926a2e6578ef3957b807cebd41a32ced09080826b31ea1ec199c1"],"apps/web/src/utils/clueDailyMail.ts":["73ff2ad15b2d4e567e4b61edc5c00699c3319a5766a7939ef44b81bc17748d93","366a86503ce96edb2ec20dc42f068ec6c0e308c4b852125d585099de9bd8f766"],"apps/web/src/utils/clueDailyOrganizationMail.ts":["d7d9371161c4ffe45aff705d56d2bd1535574c3969eab9fc90378db33b3bdf11","18adf349b6aac0ed8f2254ae8aa1b69c4186b47f4a72eb71af267a81bf94919c"],"apps/web/src/utils/clueMetrics.ts":["062fa4896f9f2f2b3409053a0358cc632ffaf7d017ccb7da539d4f6d3967ec3d","f7a70cffdae98f0f533a8e3b2630aaa385f37c0a8a2538c70811a44b5294fc40"],"apps/web/src/utils/rankingOptions.ts":["2b9b6ddb8096a7d8cee32befcc68413d11fa4e4944fb6af28d949ec11f703668","35d3e3daa65f9841ec8f8d34f5af8571b2850ffd2756f5f5c4670ba90185e8a3"]}
+          names=[k for k in manifest if not k.startswith('apps/web/')]
+          reader="""import json,hashlib
+          from pathlib import Path
+          print(json.dumps({k:hashlib.sha256(Path(k).read_bytes().replace(b'\\r\\n',b'\\n').strip()).hexdigest() if Path(k).exists() else None for k in """+repr(names)+"""}))"""
+          for s in services:
+              if s=='web':
+                  got={k:digest((folder/k[9:]).read_bytes().strip()) if (folder/k[9:]).exists() else None for k in manifest if k not in names}
+              else:
+                  got=json.loads(docker(s,'python','-c',reader))
+              report("drift",s,sum(v!=manifest[k][0] for k,v in got.items()),len(got))
+              for k,v in got.items():
+                  if v!=manifest[k][0]:report('changed',s,k,v)
+          report('prechecked')
+          PY
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
