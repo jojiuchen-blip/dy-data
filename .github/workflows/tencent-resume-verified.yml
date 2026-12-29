@@ -68,19 +68,23 @@ jobs:
                   check(b'No such file' in value.stderr,'missing source')
                   return b''
               return value.stdout.replace(b'\r\n',b'\n')
-          report("schema",query_revision(),"capacity",usage.free,usage.free*100//usage.total)
-          hs={"apps/api/dy_api/clue_daily_wecom.py":"2852a43f5458dfa0839ec893656051eac1494f89e22cd96be60f6c51a15a8bdf","apps/api/dy_api/clue_daily_poster.py":"f114c445148332d740b740a5a32efcb8cb498e78cb2877fba2a1ad10a0b67f8b","apps/api/dy_api/dashboard_publications/sources.py":"8a5ffb0d9e7dc61b098f2cfef6b8f9cbda17561b043880b617dc3ecddda76985"}
-          for service in ['web','proxy','api','publication-worker','worker']:
-              info=settings(service)
-              layers=info['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
-              report(service,info['Image'][7:19],info['State']['Running'],len(layers),fp(layers[-1]))
-              if service not in ['web','proxy']:
-                  for name,h in hs.items():
-                      sha=digest(contents(service,name).strip())
-                      report(name.rsplit('/',1)[1],sha==h,sha[:16])
-          report('entry',docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16])
-          backups=sorted(p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if p.is_file() and not p.is_symlink() and p.stat().st_size)
-          report('latest backup hours',int((time.time()-backups[-1].stat().st_mtime)/3600) if backups else None)
-          report('last migration',query_revision())
+          hs={"apps/api/dy_api/clue_daily_wecom.py":"2852a43f5458dfa0839ec893656051eac1494f89e22cd96be60f6c51a15a8bdf","apps/api/dy_api/clue_daily_poster.py":"f114c445148332d740b740a5a32efcb8cb498e78cb2877fba2a1ad10a0b67f8b","apps/api/dy_api/dashboard_publications/sources.py":"8a5ffb0d9e7dc61b098f2cfef6b8f9cbda17561b043880b617dc3ecddda76985","apps/api/dy_api/cloud_push/business.py":"e52f8c6b9b918341e06b605c01150fb82c2c835266e09002f264bb3a09f1c92a","apps/api/dy_api/cloud_push/runner.py":"97accd4caef92dc8da80afcc1938732a7ee2138325d4c5bfb24d1ecb43f107f3","apps/api/dy_api/cloud_push/posters.py":"b4fe96f19f8ca318724aebb83fa473e6f38273049aa2d89fcf504ce80e5113ff","apps/api/dy_api/cloud_push/config.py":"80a80dab4451f9b31a7e411fe49f0e6cbb34af9c57e3458dd51e20f48a5ff819","apps/api/dy_api/cloud_push/sales.py":"6bd9a892baeb105e796b9c2384bd2432f4388de8c5ed26760ac67f6ea7f07700","apps/api/dy_api/routes/clue_daily.py":"1d1b8f1c4a6fdd50a880bb140ff825714e1d61e1886e52514ef3b40ca9b27cff","apps/web/src/api/client.ts":"6a522ff4c8b654e536fff8db46689f09ab5f1b556d4e795cf48d1169707344dd","apps/web/src/pages/CloudPush.tsx":"35fc8e85e9eddebb282d0b1cac3b4b6eb000d8544e21d041f8165d8708a81a05","apps/web/src/pages/AdminClueDailyPage.tsx":"ca59bdfc957124d82f7d3d7b24e4d4f82f73c9eebcac5279a94554fc8ce947ce"}
+          for service in ['api','worker','publication-worker']:
+              checknames=[n for n in hs if not n.startswith("apps/web/") and (service!='publication-worker' or n in ['apps/api/dy_api/clue_daily_wecom.py','apps/api/dy_api/dashboard_publications/sources.py'])]
+              diff=[(n.rsplit('/',1)[1],digest(contents(service,n).strip())[:16]) for n in checknames if digest(contents(service,n).strip())!=hs[n]]
+              report(service,'base_diff',diff,'preview_unused',not contents(service,'apps/api/dy_api/cloud_push/preview.py'))
+              report(service,'layers', [fp(t) for t in settings(service)['Config']['Labels']['com.docker.compose.project.config_files'].split(',')][-3:])
+          finance=base/'releases/finance-archive-v2-26b25483a6bfb571'
+          report('finance_manifest',(finance/'active.json').is_file(),(finance/'web').is_dir())
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          for folder in (base/'releases').glob('*/web'):
+              if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
+              if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
+              report('matched_front',fp(folder),folder==finance/'web',(folder/'node_modules/.bin/tsc').is_file())
+              for n in hs:
+                  if n.startswith('apps/web/'):
+                      d=(folder/n.removeprefix('apps/web/')).read_bytes()
+                      report(n.rsplit('/',1)[1],digest(d.strip())==hs[n],digest(d.strip())[:16])
+          report('api archive',[(fp(m['Source']),m['RW']) for m in settings('api')['Mounts'] if m['Destination']=='/run/private/registered.json'])
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
