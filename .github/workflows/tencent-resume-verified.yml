@@ -113,6 +113,30 @@ jobs:
                   m=[metrics(r,i) for r in data[l] if r["received"]]
                   seen=Counter(o for r in m for o in ass[r["path"]])
                   result[l]=dict(rows=m,transfers=sum(n>1 for n in seen.values()),cross=sum(n>1 and bool(events[o]) for o,n in seen.items()))
+              storelinked=Counter()
+              for oid,sid in s.execute(select(x.order_id,x.assigned_store_id).where(x.publication_id==ed.publication_id,x.is_jingcheng.is_(True),x.assigned_at>=start,x.assigned_at<end)):
+                  storelinked[sid]+=int(bool(events[oid]))
+              stores=data['stores']
+              rows,source_date=directory.read_directory(with_names=True)
+              owners=directory.organization_owners(stores,rows)
+              matched=directory.match_recipients(stores,rows,source_date,data['lead_store_counts'],data['metric_store_counts'])['mail']
+              keys='assigned followed pending ended unresolved actions tasks backlog overdue numerator denominator appointment further_follow_up unreachable lost request_store_change legacy asof_followed asof_pending asof_ended asof_unresolved todo waiting_first waiting_more waiting_contact open_appointments due_soon cumulative verified received activated eligible month_numerator month_cumulative month_denominator stores affected inactive_leads inactive_new_stores inactive_assigned inactive_todo existing_only'.split()
+              def fields(r):return {k:r[k] for k in keys if k in r and type(r[k]) in (int,bool)}
+              def org(r,i):
+                  m=metrics(r,i)
+                  return dict(fields(r),region=r.get("region",""),verified=m["local"],linked_verified=m["any"])
+              ranks={r['store_id']:r['rank'] for r in matched['ranking']}
+              numbers={m['store_id']:str(i+1) for i,m in enumerate(stores)}
+              report=dict(snapshot_at=data["snapshot_at"],activity_date=str(day-datetime.timedelta(days=1)),ranking_date=str(day-datetime.timedelta(days=2)),total=org(data["total"],0))
+              for i,l in enumerate(["centers","districts","regions"],1):report[l]=[org(r,i) for r in data[l]]
+              report["stores"]=[dict(fields(m),name=m["name"],region=m["region"],store_id=numbers[m["store_id"]],linked_verified=storelinked[m["store_id"]]) for m in stores if m["store_id"] in ranks or (m["eligible"] and not m["activated"])]
+              subset=set()
+              for oid,sid in s.execute(select(x.order_id,x.assigned_store_id).where(x.publication_id==ed.publication_id,x.is_jingcheng.is_(True),x.assigned_at>=start,x.assigned_at<end)):
+                  if sid in ranks:subset.add(oid)
+              mailtotal=fields(matched['total'])
+              mailtotal['linked_verified']=sum(bool(events[o]) for o in subset)
+              result['report']=report
+              result['mail']=dict(owners=owners,ranking=[dict(store_id=numbers[s],rank=rank) for s,rank in ranks.items()],total=mailtotal)
               seal(result)
           ''')
           print(json.dumps({'scope':stats}))
