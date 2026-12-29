@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from datetime import datetime, time, timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from ..models import DimStore
 from ..models import DimStorePoiMapping as Poi
@@ -119,6 +119,29 @@ def after_redemption(refunds, row):
     return min((stamp for stamp in times if stamp >= row["verify_time"]), default=None)
 
 
+def order_cohorts(session, cutoff, observed_at):
+    """Use the dashboard's paid cohort and a valid event per order, independent of daily net receipts."""
+    from ..clue_task_metrics_sources import load_effective_verifications, utc
+    from ..dashboard_publications.ranking_build import sold_orders
+    from ..models import DimSkuProductRule as Rule, RawDouyinOrder as Order
+
+    at = func.coalesce(Order.sale_time, Order.pay_time)
+    query = sold_orders(observed_at).where(
+        Order.sku_id.in_(select(Rule.sku_id).where(Rule.product_scope == "精诚养车")),
+        at >= utc(cutoff - timedelta(days=60)), at < utc(cutoff),
+    )
+    dates, verified = {}, set()
+    for batch in session.scalars(query.execution_options(yield_per=500)).partitions(500):
+        ids = []
+        for order in batch:
+            paid = utc(order.sale_time or order.pay_time).astimezone(TZ)
+            dates[order.order_id] = str(paid.date())
+            ids.append(order.order_id)
+        events = load_effective_verifications(session, ids, observed_through=observed_at)
+        verified.update(oid for oid, rows in events.items() if any(e.verified_at < cutoff for e in rows))
+    return dates, verified
+
+
 def snapshot(session, day, api=None):
     cutoff = datetime.combine(day, time(), TZ)
     yesterday = cutoff - timedelta(days=1)
@@ -147,7 +170,7 @@ def snapshot(session, day, api=None):
             latest[row["order_id"]] = item
         elif created >= yesterday - timedelta(days=1):
             prior += 1
-    verified, excluded = set(), set()
+    paid_dates, verified = order_cohorts(session, cutoff, datetime.now(TZ))
     links, events = {}, []
     missing = 0
     records = session.execute(text(VERIFY_SQL), params).mappings().all()
@@ -191,11 +214,7 @@ def snapshot(session, day, api=None):
             missing += 1
         else:
             links[cid] = (oid, status, int(refund.timestamp()) if refund else 0)
-            if canceled or (status == "301" and (not refund or refund < cutoff)):
-                excluded.add(oid)
-            elif status in ("401", "301"):
-                verified.add(oid)
-            else:
+            if not canceled and status not in ("401", "301"):
                 missing += 1
         if v["verify_time"] >= yesterday:
             events.append(
@@ -212,7 +231,7 @@ def snapshot(session, day, api=None):
     if not latest or not events or not prior:
         raise DataError("缺少订单或核销")
     summary = sales.summarize(latest, events, links, stores, t, b)
-    data = sales.report(yesterday.date(), dates, verified - excluded, amounts, missing)
+    data = sales.report(yesterday.date(), paid_dates, verified, amounts, missing, trend_orders=dates)
     if (summary["n"], summary["amount"]) != (data["trend"][-1]["n"], data["trend"][-1]["amount"]):
         raise DataError("图文数据不一致")
     return dict(

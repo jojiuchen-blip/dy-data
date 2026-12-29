@@ -79,6 +79,8 @@ def test_first_day_assets_fingerprint_and_mode_labels(part, count):
     if part == 1:
         assert "近 30 天全部已支付订单去向" in compact
         assert "共 18,000 单" in compact and "共 20,001 单" in compact
+    else:
+        assert "按关联订单已核销占比降序" in compact and "按订单核销率降序" not in compact
     assert compact.count('data-icon="minus"') == compact.count('aria-label="暂无昨日对比"') == count
     assert all(text not in compact for text in ("24h", "模拟", "历史", "回算", "试发", "更正", "达标", "低于均线"))
     assert "【试发】" in _render(content, part, target="test", fingerprint=True)

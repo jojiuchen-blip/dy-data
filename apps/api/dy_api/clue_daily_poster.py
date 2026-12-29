@@ -351,7 +351,8 @@ def render_wecom_html(
     district = part == 2
     if district:
         name, color = "大区明细", "sky"
-        tag, scope = f'全部 {len(report["ranks"]["districts"])} 个大区', "按订单核销率降序"
+        tag = f'全部 {len(report["ranks"]["districts"])} 个大区'
+        scope = "按关联订单已核销占比降序" if report.get("metric_scope") == 3 else "按订单核销率降序"
     else:
         name, color = "中心总览", "peach"
         tag, scope = "近 30 天滚动", f'全国 {len(report["ranks"]["centers"])} 个服务中心'

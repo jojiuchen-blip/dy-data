@@ -58,8 +58,8 @@ def trend_html(day, data):
         body += f'<article><div class="line"><h2>{label} · 近7天</h2><b>{diff(values[-1], avg)}</b></div><p>日均 {avg:,.1f} {unit}　·　橙色虚线为日均值</p><div class="axis">{bars}<i class="mean" style="bottom:{avg * factor:.1f}px"></i></div></article>'
     body += "<article><h2>订单核销率</h2>"
     for title, r in zip(("近30天", "满7天成熟期", "满30天成熟期"), data["rates"]):
-        body += f'<div class="row"><div>{title}<br><small>下单 {r["start"]} 至 {r["end"]}</small></div><span>{r["verified"]:,} / {r["n"]:,} 单</span><strong>{percent(r)}</strong></div>'
-    body += "<p>每组取连续 30 天下单订单，截至报告日按订单去重。</p>"
+        body += f'<div class="row"><div>{title}<br><small>支付 {r["start"]} 至 {r["end"]}</small></div><span>{r["verified"]:,} / {r["n"]:,} 单</span><strong>{percent(r)}</strong></div>'
+    body += "<p>每组取连续 30 天支付的订单，截至报告日按订单去重。</p>"
     if data["unlinked"]:
         body += f"<p>另有 {data['unlinked']} 张券待核对，核销率为暂估。</p>"
     return layout(

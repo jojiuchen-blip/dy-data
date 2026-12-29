@@ -159,15 +159,17 @@ def aggregate(rows, start, stop):
     return dict(n=len(seen), amount=amount, channels=dict(counts), products=dict(products))
 
 
-def report(day, orders, verified, amounts, unlinked=0):
+def report(day, orders, verified, amounts, unlinked=0, *, trend_orders=None):
+    # The 7-day chart must still reconcile to each daily sales run.
     total = Counter(orders.values())
+    trend_total = total if trend_orders is None else Counter(trend_orders.values())
     used = Counter(orders[k] for k in verified if k in orders)
     trend = []
     for i in reversed(range(7)):
         d = str(day - timedelta(days=i))
-        if d not in amounts or not total[d]:
+        if d not in amounts or not trend_total[d]:
             raise DataError(f"{d} 缺少趋势数据")
-        trend.append(dict(date=d, n=total[d], amount=amounts[d]))
+        trend.append(dict(date=d, n=trend_total[d], amount=amounts[d]))
     rates = []
     for lag in (0, 7, 30):
         end = day - timedelta(days=lag)
@@ -281,7 +283,7 @@ def render(data):
     lines.extend(
         [
             "",
-            "按精诚养车9个商品统计，销售额含平台补贴。核销量含往日下单，扣除截至当日日末已完成核销后退款的券。核销率按下单批次统计。",
+            "按精诚养车9个商品统计，销售额含平台补贴。核销量含往日下单，扣除截至当日日末已完成核销后退款的券。三档订单核销率按支付批次统计。",
             f"按{data['roster']}账号表匹配。仅统计直播成交，实际开播数、时长和平台GMV待接入。",
         ]
     )

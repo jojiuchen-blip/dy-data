@@ -118,6 +118,35 @@ def test_distribution_uses_all_formal_assignments_not_sales_or_follow_eligibilit
 
 
 
+def test_morning_order_rates_use_paid_cohort_without_losing_reverification(db_session):
+    from apps.api.dy_api.cloud_push import business, sales
+    from test_clue_task_metrics import AT
+
+    s = db_session
+    _ready(s)
+    _paid(s, "cross", "refunded", "verified", days=30)
+    _paid(s, "late", "verified", days=1)
+    _paid(s, "unpaid", "available", status="101")
+    _paid(s, "outside", "verified", days=60.1)
+    _paid(s, "next", "available", days=0)
+    _paid(s, "other", "verified", scope="其他")
+    order = s.scalar(select(RawDouyinOrder).where(RawDouyinOrder.order_id == "cross"))
+    order.create_order_time = order.pay_time - timedelta(minutes=1)
+    h = (MIDNIGHT - AT) / timedelta(hours=1)
+    _verify(s, "cancelled", order_id="cross", coupon_id="cross-0", hour=h-15, cancel_hour=h-14)
+    _verify(s, "valid", order_id="cross", coupon_id="cross-1", hour=h-12)
+    _verify(s, "today", order_id="late", coupon_id="late-0", hour=h)
+    s.flush()
+    dates, verified = business.order_cohorts(s, END, NOW)
+    assert dates == {"cross": "2026-11-23", "late": "2026-12-22"}
+    assert verified == {"cross"}
+    amounts = {str(DAY-timedelta(days=i)): 100 for i in range(1, 61)}
+    trend_orders = {str(i): str(DAY-timedelta(days=i)) for i in range(1, 61)}
+    data = sales.report(DAY-timedelta(days=1), dates, verified, amounts, trend_orders=trend_orders)
+    assert [(row["n"], row["verified"]) for row in data["rates"]] == [(2, 1), (1, 1), (0, 0)]
+    assert all(row["n"] == 1 for row in data["trend"])
+
+
 def test_national_includes_unassigned_and_child_sales_follow_period_start_roster(db_session, monkeypatch):
     from apps.api.dy_api.ranking_schema_v1 import org_history
 
