@@ -3,52 +3,33 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
-  prepare-finance-archive:
+  activate-finance-archive:
     if: github.ref == 'refs/heads/codex/dydata-141-invoice-check'
     runs-on: ubuntu-latest
     timeout-minutes: 22
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 6436d956d8cff52f29e0b52e9bf5a9f26ecdf5c9
-          fetch-depth: 8
-          persist-credentials: false
-      - name: Prepare strictly scoped source delta
+      - name: Require successful isolated verification and preparation on the pinned commits
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          umask 077
-          python3 - <<'PY' > "$RUNNER_TEMP/prepare151.py"
-          import base64,hashlib,json,subprocess
-          def git(*args):return subprocess.check_output(["git",*args])
-          old="950d29b66d11cfd65761fe464cb31d02362879c7"
-          rev="6436d956d8cff52f29e0b52e9bf5a9f26ecdf5c9"
-          base="950d29b66d11cfd65761fe464cb31d02362879c7"
-          assert git("rev-parse","HEAD").decode().strip()==rev
-          git("merge-base","--is-ancestor",base,rev)
-          git("diff","--check",base,rev)
-          web=git("diff","--name-only",old,rev,"--","apps/web/src").decode().splitlines()
-          api=git("diff","--name-only",base,rev,"--","apps/api").decode().splitlines()
-          assert set(web)=={"apps/web/src/"+k for k in ["components/StoreHistoryPanel.tsx","pages/FinanceFeePage.tsx"]}
-          assert set(api)=={"apps/api/dy_api/"+k for k in ["routes/dashboard.py"]}
-          def checksum(c,k):
-              return hashlib.sha256(git("show",c+":"+k).replace(b"\r\n",b"\n")).hexdigest()
-          manifest={}
-          diff=b""
-          for ancestor,paths in [(old,web),(base,api)]:
-              added=git("diff","--name-only","--diff-filter=A",ancestor,rev).decode().splitlines()
-              for k in paths:manifest[k]=(None if k in added else checksum(ancestor,k),checksum(rev,k))
-              diff+=git("diff","--no-ext-diff","--binary",ancestor,rev,"--",*paths)
-          print("import base64")
-          print("manifest=",repr(manifest))
-          print("rev=",repr(rev))
-          print("delta=base64.b64decode("+repr(base64.b64encode(diff))+")")
+          python3 - <<'PY'
+          import json,os,subprocess
+          for run_id,expected in [[52489465732,"939f6c0e84c7d9b3d0fb7f72ef47d93e7dcc89e5"]]:
+              run=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+str(run_id)]))
+              assert run["status"]=="completed" and run["conclusion"]=="success"
+              assert run["event"]=="workflow_dispatch" and run["head_sha"]==expected
+              assert run["head_branch"]=="codex/dydata-141-invoice-check"
+              assert run["path"]==".github/workflows/tencent-resume-verified.yml"
+              print("source141 gate",run_id,"success")
           PY
-      - name: Build finance pages against the live baseline and compare all four months before switching
+      - name: Activate verified financial history with rollback on failed checks
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -63,7 +44,8 @@ jobs:
           printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          cat <<'PYREMOTE' >> "$RUNNER_TEMP/prepare151.py"
+          cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
+          rev="6436d956d8cff52f29e0b52e9bf5a9f26ecdf5c9"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
@@ -161,188 +143,6 @@ jobs:
           def warmcheck(override):
               r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
               check(r.returncode==0,'dashboard readiness')
-          import re,tarfile,zipfile,collections
-          def listfiles(root):
-              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
-          def matchfile(name):
-              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
-          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
-          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
-          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
-          report("active_assets",len(live),"entry_deps",len(paths))
-          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
-          roots=[base]
-          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
-              if d.is_dir():
-                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
-          candidates=[]
-          seen=set()
-          for d in roots:
-              if d.is_file():continue
-              for rt,dirs,ls in os.walk(d,followlinks=False):
-                  p=Path(rt)
-                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
-                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
-                      folder=p.parent
-                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
-          folder=next(f for f in candidates if fp(f)=='e1e1bccc3b10')
-          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
-          check(fp(sorted(listfiles(folder).items()))=='4a3c9e2fd2ac','input sources')
-          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
-          report("confirmed_inputs",len(listfiles(folder)))
-          def artifact(path):
-              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
-          prior=artifact(folder/'dist')
-          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
-          report("confirmed_artifact",len(prior))
-          def copy_web(stage):
-              stage.mkdir(mode=0o755,parents=True)
-              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
-              for k in names:
-                  orig=folder/k
-                  if orig.is_symlink():raise RuntimeError("linked source")
-                  if orig.is_file():shutil.copyfile(orig,stage/k)
-                  elif orig.is_dir():
-                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
-                      shutil.copytree(orig,stage/k)
-              assert (modules/'node_modules').resolve()==modules/'node_modules'
-              assert (modules/'node_modules/.bin/tsc').is_file()
-              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
-              for path in stage.rglob('*'):
-                  if path.is_symlink():
-                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
-                  else:os.chown(path,1000,1000)
-              os.chown(stage,1000,1000)
-          def build_web(stage,tag):
-              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
-              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
-              if res.returncode:
-                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
-                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
-                  raise RuntimeError("isolated build failed")
-              return artifact(stage/'dist')
-          import base64
-          release=base/'releases'/('finance-display-'+rev[:16])
-          def verified_container(service,tag):
-              return call("docker","image","inspect","--format","{{.Id}}",tag)
-          def image_name(service,kind):return "dy-finance-display-"+service+":"+kind+"-"+rev[:16]
-          def build_image(root,service,files):
-              oldname=image_name(service,'previous')
-              newname=image_name(service,'candidate')
-              call('docker','tag',old[service]['Image'],oldname)
-              check(verified_container(service,oldname)==old[service]['Image'],'rollback identity')
-              data=['FROM '+oldname,'LABEL org.opencontainers.image.revision="'+rev+'"']
-              if service=='web':
-                  data.append("COPY dist/ /usr/share/nginx/html/")
-              else:
-                  data.extend("COPY "+k+" /app/"+k for k in files)
-              (root/'Dockerfile').write_text('\n'.join(data)+'\n')
-              r=subprocess.run(['docker','build','--pull=false','--network=none','-t',newname,str(root)],capture_output=True,timeout=185)
-              if r.returncode:
-                  report("derived_image_failed",service,r.returncode)
-                  raise RuntimeError("image build")
-              fingerprint=verified_container(service,newname)
-              report('image',service,fingerprint[7:19])
-              return fingerprint
-          def stage_code(tmp):
-              root=tmp/'inputs'
-              root.mkdir()
-              w=root/'apps/web'
-              copy_web(w)
-              proof=build_web(w,'baseline')
-              check(proof==prior,"current build changed")
-              report("reproduced_baseline",len(proof),entry[:16])
-              nonweb=[k for k in manifest if not k.startswith('apps/web/src/')]
-              existing=[k for k in nonweb if manifest[k][0]]
-              read_code="from pathlib import Path;import json,base64; print(json.dumps({k:base64.b64encode(Path(k).read_bytes()).decode() for k in "+repr(existing)+"}))"
-              digests={}
-              for service in ('api',):
-                  received=json.loads(docker(service,'python','-c',read_code))
-                  vals={k:base64.b64decode(v).replace(b'\r\n',b'\n') for k,v in received.items()}
-                  if digests:check(digests=={k:digest(v) for k,v in vals.items()},'different billing runtimes')
-                  else:
-                      digests={k:digest(v) for k,v in vals.items()}
-                      for k,v in vals.items():
-                          p=root/k
-                          p.parent.mkdir(exist_ok=True,parents=True)
-                          p.write_bytes(v)
-              same={}
-              for k,(prior_hash,new_hash) in manifest.items():
-                  path=root/k
-                  check(path.resolve().is_relative_to(root) and not path.is_symlink(),'unexpected source path')
-                  if prior_hash is None:
-                      check(not path.exists(),'addition already present')
-                      continue
-                  raw=path.read_bytes().replace(b'\r\n',b'\n')
-                  path.write_bytes(raw)
-                  same[k]=digest(raw)==prior_hash
-                  if not same[k]:
-                      check((k=='apps/api/dy_api/routes/dashboard.py' and digest(raw).startswith("dfcd954d86664221")) or k in ['apps/web/src/components/Shell.tsx','apps/web/src/api/client.ts'],'unexpected conflict')
-                      if k.endswith("dashboard.py"):
-                          check(b'def get_registered_fees(' in raw and b'"/admin/finance/registered-fees"' in raw,'existing finance handler')
-              report("exact_inputs",sum(same.values()),"shared_edits",sum(not v for v in same.values()))
-              for options in (['--check'],[]):
-                  res=subprocess.run(['git','apply','--whitespace=error',*options,'-'],input=delta,capture_output=True,cwd=root)
-                  if res.returncode:
-                      report("patch_blocked",*[Path(k).name for k in manifest if k.encode() in res.stderr])
-                      raise RuntimeError("unmatched edit")
-              for k,(prior_hash,new_hash) in manifest.items():
-                  path=root/k
-                  if same.get(k,True):
-                      check(digest(path.read_bytes())==new_hash,'candidate verification')
-                  else:
-                      # Require the inverse diff to reproduce the input. Never discard other edits.
-                      check(digest(path.read_bytes())!=prior_hash,'empty patch')
-                  if k.endswith('.py'):compile(path.read_bytes(),k,'exec')
-              for k in nonweb:
-                  target=tmp/'python'/k
-                  target.parent.mkdir(exist_ok=True,parents=True)
-                  shutil.copyfile(root/k,target)
-              for k in manifest:
-                  if k.startswith("apps/web/"):os.chown(root/k,1000,1000)
-              got=build_web(w,'candidate')
-              check(got['index.html']!=entry and len(got)>=len(prior)-2,'unexpected web output')
-              refs=set()
-              for k in got:
-                  content=(w/'dist'/k).read_text(errors='replace')
-                  refs.update(x for x in re.findall(r'(?:assets/|\./)[A-Za-z0-9_\-]+-[a-zA-Z0-9_\-]{6,}\.(?:js|css)',content))
-              check(not [x for x in refs if x.replace('./','assets/') not in got],'missing web dependency')
-              scripts=' '.join((w/'dist'/k).read_text() for k in got if k.endswith('.js'))
-              for token in ['财务原表明细','券码尾号','进入推广费开票','11 日起提交','结算办理月','财务原表','/admin/finance/registered-fees','财务主体','includeStoreHistory','查看原账单与发票','推广服务费发票号码','历史发票按费用所属月列示']:
-                  check(token in scripts,'missing merchant change')
-              check(not any(s in scripts for s in ['原表行号','汇总表第','明细表行号','原表行数']),'internal row labels')
-              check('账单待确认，尚不可开票' not in scripts and '确认当前账单' not in scripts,'obsolete browser')
-              report('compiled_frontend',len(got),"references",len(refs))
-              shutil.copytree(w/'dist',tmp/'nginx/dist')
-              source_copy=release/'finance-web'
-              if not source_copy.exists():
-                  source_copy.mkdir(mode=0o700)
-                  for key in ('src','public','index.html','package.json','package-lock.json','vite.config.ts','tsconfig.json','tsconfig.app.json','tsconfig.node.json','dist'):
-                      if (w/key).is_file():shutil.copyfile(w/key,source_copy/key)
-                      if (w/key).is_dir():shutil.copytree(w/key,source_copy/key)
-              check(artifact(source_copy/'dist')==got and listfiles(source_copy)==listfiles(w),'retained sources')
-              inversed=subprocess.run(['git','apply','-R','--whitespace=nowarn','-'],input=delta,capture_output=True,cwd=root)
-              check(inversed.returncode==0,'inverse diff')
-              for k in existing:check(digest((root/k).read_bytes())==digests[k],'runtime preservation')
-              for k in manifest:
-                  if k.startswith('apps/web/src/') and manifest[k][0]:
-                      check(digest((root/k).read_bytes())==digest((folder/k[9:]).read_bytes()),'web preservation')
-              check(set(nonweb)==set(existing),'backend scope')
-              created={s:build_image(tmp/('nginx' if s=='web' else 'python'),s,nonweb) for s in services}
-              def web_image(tag):
-                  raw=call('docker','run','--pull=never','--rm','--network=none','--cap-drop=ALL','--read-only','--entrypoint','sh',tag,'-ec','cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
-                  return {l.split(maxsplit=1)[1].removeprefix('./'):l.split()[0] for l in raw.splitlines()}
-              before_files=web_image(image_name('web','previous'))
-              after_files=web_image(image_name('web','candidate'))
-              check(before_files['index.html']==entry and after_files['index.html']!=entry,'web entry')
-              check(all(k in after_files and after_files[k]==v for k,v in before_files.items() if k.startswith('assets/')),'old tab preservation')
-              output={k:v for k,v in after_files.items() if before_files.get(k)!=v}
-              check(len(output)>1,'web changes')
-              report('preserved_browser_dependencies',len(before_files),len(after_files))
-              check(all(after_files.get(k)==v for k,v in got.items()),'candidate bundle')
-              check(before_files==live,'previous bundle')
-              return created,after_files
-
           readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261229_0157'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    from apps.api.dy_api.financial_history import read_history, registered_history, history_choices\n    from dy_api.routes.publications import publication_filters\n    from dy_api.routes._data import DashboardDataStore,camelize\n    from starlette.requests import Request\n    from types import SimpleNamespace\n    from fastapi import HTTPException\n    import json,hashlib\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/dashboard/publications/settlement/filters\",\"headers\":[]})\n    version,periods=registered_history()\n    assert version and len(periods)==4\n    amounts=[]\n    # The normal publication reader holds a PostgreSQL FOR SHARE row lock.\n    # Use its regular transaction mode with a SELECT-only guard, then roll it back.\n    session.rollback()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='20s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='3s'\"))\n    from sqlalchemy import event\n    def select_only(conn,cursor,statement,parameters,context,executemany):\n        assert statement.lstrip().upper().startswith(\"SELECT \") and not executemany\n    event.listen(session.connection(),\"before_cursor_execute\",select_only)\n    test_store=DashboardDataStore(session)\n    admin=SimpleNamespace(has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"B02\",))\n    def options(user):\n        return publication_filters(\"settlement\",req,publication_id=None,include_calculated=False,include_commission_ranking=False,include_store_history=True,current_user=user,store=test_store)\n    choices=options(admin)\n    sidset={x[\"storeId\"] for x in choices['data']['stores']+choices['data']['storeHistory']['additionalStores']}\n    assert len(choices[\"data\"][\"storeHistory\"][\"periods\"])==4\n    pub=choices[\"meta\"][\"publication\"][\"id\"]\n    def read_route(sid,m,user):\n        return route.monthly_settlement(req,sid,m,product_scope=\"all\",product_type=\"all\",publication_id=pub,history_version=version,current_user=user,store=test_store)[\"data\"]\n    valid=set(session.scalars(text(\"select store_id from dim_stores\")))\n    for m,group in sorted(periods.items()):\n        ids=set(group['stores'])\n        assert ids <= sidset and ids <= valid\n        results=[camelize(read_history(sid,m,version))[\"registration\"] for sid in ids]\n        lines=[l for d in results for l in d[\"lines\"]]\n        amounts.append((m,sum(len(x[\"summaryRows\"]) for x in results),len(ids),len({l[\"sourceRow\"] for l in lines}),sum(x[\"promotionCent\"] or 0 for x in results),sum(x[\"managementCent\"] or 0 for x in results)))\n        for d in results:\n            for key in (\"promotionCent\",\"managementCent\"):\n                assert sum(x[key] or 0 for x in d[\"lines\"])==(d[key] or 0)\n        sid=next(x for x in ids if group[\"stores\"][x][\"lines\"])\n        outside=next(iter(ids-{sid}))\n        user=SimpleNamespace(has_global_data_access=False,store_ids=(sid,),role=\"store\",page_keys=(\"B02\",))\n        assert read_route(sid,m,user)==camelize(read_history(sid,m,version))\n        assert read_route(next(iter(valid-ids)),m,admin)[\"registration\"] is None\n        try:read_route(outside,m,user)\n        except HTTPException as e:assert e.status_code==403\n        else:raise AssertionError(\"scope\")\n        opt=options(user)[\"data\"]\n        assert {x[\"storeId\"] for x in opt[\"stores\"]+opt[\"storeHistory\"][\"additionalStores\"]}=={sid}\n    assert hashlib.sha256(json.dumps(amounts).encode()).hexdigest()=='84e8a69b013deb47a67d4545bb7cb14dbd6191198299bb5691d43bcb78702216'\n    print(\"HISTORY_BALANCED\")\n    session.rollback()\nprint('READBACK_OK')\nimport csv,io,decimal\nfrom urllib.parse import urlencode\nadmin=SimpleNamespace(is_admin=True,has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"FIN01\",\"FIN02\"))\nscoped=SimpleNamespace(is_admin=True,has_global_data_access=False,store_ids=(sid,),role=\"admin\",page_keys=(\"FIN01\",))\ndef route_input(m,d,who,q=\"\",scope=\"MONTH\"):\n    params={\"month\":m,\"feeDirection\":d,\"locale\":\"zh-CN\",\"includeStoreHistory\":\"true\",\"metricScope\":scope,\"q\":q}\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/admin/finance/registered-fees\",\"headers\":[],\"query_string\":urlencode(params).encode()})\n    query=route._registered_query(req,month=m,fee_direction=d,metric_scope=scope,q=q,current_user=who)\n    return req,query\ndef page(req,query,num=1):\n    return route.get_registered_fees(req,page=num,page_size=50,query=query)[\"data\"]\ndef download(req,query,version):\n    doc=route.export_registered_fees(req,version=version,query=query)\n    assert doc.status_code==200 and doc.headers[\"x-export-result\"]==\"SUCCESS\"\n    return list(csv.DictReader(io.StringIO(doc.body.decode(\"utf-8-sig\"))))\ndef denied(code,fn):\n    try:fn()\n    except HTTPException as e:assert e.status_code==code\n    else:raise AssertionError(\"access was not rejected\")\nfrom pathlib import Path\nraw=Path(os.environ[\"STORE_PROMOTION_HISTORY_FILE\"]).read_bytes()\nassert hashlib.sha256(raw).hexdigest()==\"d6c1503a1288fe5c69bff97ab13f5405cab39c5a555d9c8dcadc5f16120eb31e\"\nproof=json.loads(raw)\nassert proof[\"fee_direction\"]==\"PROMOTION\" and proof[\"statement_month\"]==\"2026-08\"\ninvoices={e[\"source_row\"]:e for e in proof[\"invoices\"]}\nassert len(invoices)==len(proof[\"invoices\"])==len(set(i[\"invoice_number\"] for i in invoices.values()))\nobserved=set()\nchecks=0\nfor m,group in sorted(periods.items()):\n    for direction,label,col in [(\"PROMOTION\",\"推广费（元）\",\"promotion_cent\"),(\"MANAGEMENT\",\"管理费（元）\",\"management_cent\")]:\n        req,query=route_input(m,direction,admin)\n        first=page(req,query)\n        v=first[\"version\"]\n        expected=group['stores']\n        assert first[\"source\"]==\"STORE_HISTORY\" and first[\"total\"]==len(expected)\n        rows=[]\n        for number in range(1,1+(len(expected)+49)//50):\n            part=page(req,query,number)\n            assert part[\"version\"]==v and first[\"amountCent\"]==part[\"amountCent\"]\n            rows.extend(part[\"list\"])\n        assert len(rows)==len(expected) and {r[\"storeId\"] for r in rows}==set(expected)\n        exported=download(req,query,v)\n        assert len(exported)==len(rows)\n        match=m==proof[\"statement_month\"] and direction==\"PROMOTION\"\n        if match:\n            assert first[\"invoiceCount\"]==len(invoices)\n            assert first[\"invoiceAmountCent\"]==sum(e[\"invoice_amount_cent\"] for e in invoices.values())\n            assert first[\"amountCent\"]>first[\"invoiceAmountCent\"]\n        else:\n            assert \"invoiceCount\" not in first and \"推广服务费发票号码\" not in exported[0]\n        for line,record in zip(exported,rows):\n            store=expected[record[\"storeId\"]]\n            assert record[\"amountCent\"]==store[col] and record[\"subject\"]==store[\"subject\"] and record[\"storeName\"]==store[\"store_name\"]\n            assert not {\"原表行号\",\"source_rows\",\"source_row\"}.intersection(line)\n            assert record[\"sourceRows\"]==\"、\".join(map(str,store[\"summary_rows\"]))\n            original=invoices.get(store[\"summary_rows\"][0]) if match else None\n            if original:\n                no=original[\"invoice_number\"]\n                assert record[\"invoiceNumber\"]==no and no not in observed\n                assert line[\"推广服务费发票号码\"]==\"'\"+no\n                assert record[\"invoiceDate\"]==original[\"invoice_date\"]\n                assert line[\"推广费开票日期\"]==datetime.strptime(original[\"invoice_date\"],\"%Y-%m-%d\").strftime(\"%Y年%m月%d日\")\n                assert record[\"invoiceAmountCent\"]==original[\"invoice_amount_cent\"]==record[\"amountCent\"]\n                assert line[\"推广费发票金额（元）\"]==line[label]\n                observed.add(no)\n            else:\n                assert not record.get(\"invoiceNumber\") and not line.get(\"推广服务费发票号码\")\n            assert line[label]==(\"\" if store[col] is None else format(decimal.Decimal(store[col])/100,\".2f\"))\n        assert sum(r[\"amountCent\"] or 0 for r in rows)==sum(s[col] or 0 for s in expected.values())==first[\"amountCent\"]\n        assert first[\"amountCent\"]==sum(int(decimal.Decimal(x[label] or \"0\")*100) for x in exported)\n        denied(409,lambda:download(req,query,\"0\"*64))\n        checks+=1\n    print(\"VERIFIED_PERIOD\",m,len(group[\"stores\"]),checks,flush=True)\nreq,query=route_input(\"2026-11\",\"PROMOTION\",scoped)\none=page(req,query)\nassert len(one[\"list\"])==one[\"total\"]==1 and one[\"list\"][0][\"storeId\"]==sid\nassert len(download(req,query,one[\"version\"]))==1\ndenied(403,lambda:route_input(\"2026-11\",\"MANAGEMENT\",scoped))\ndenied(409,lambda:download(req,query,v))\nassert page(*route_input(\"2026-10\",\"PROMOTION\",admin,q=\"____no_matching_store_141_____\"))[\"total\"]==0\nassert page(*route_input(\"2026-11\",\"PROMOTION\",admin,scope=\"CUMULATIVE\"))[\"amountCent\"]==sum(x[-2] for x in amounts)\nassert len(observed)==len(invoices)>0\nq=next(iter(observed))\nreq,query=route_input(\"2026-08\",\"PROMOTION\",admin,q=q)\nx=page(req,query)\nassert x[\"total\"]==x[\"invoiceCount\"]==1 and x[\"list\"][0][\"invoiceNumber\"]==q\nassert len(download(req,query,x[\"version\"]))==1\nwrong=next(k for k in periods[\"2026-08\"][\"stores\"] if k!=x[\"list\"][0][\"storeId\"])\nrestricted=SimpleNamespace(is_admin=True,has_global_data_access=False,store_ids=(wrong,),role=\"admin\",page_keys=(\"FIN01\",))\nreq,query=route_input(\"2026-08\",\"PROMOTION\",restricted,q=q)\nscoped_result=page(req,query)\nassert scoped_result[\"invoiceCount\"]==scoped_result[\"invoiceAmountCent\"]==scoped_result[\"total\"]==0\ndenied(409,lambda:download(req,query,x[\"version\"]))\nassert page(*route_input(\"2026-11\",\"PROMOTION\",admin,scope=\"CUMULATIVE\"))[\"invoiceCount\"]==len(observed)\nprint('PROMO_INVOICES_MATCHED',len(observed),flush=True)\nfor direction in (\"PROMOTION\",\"MANAGEMENT\"):\n    req,query=route_input(\"2026-11\",direction,admin,scope=\"CUMULATIVE\")\n    result=page(req,query)\n    all_rows=download(req,query,result[\"version\"])\n    assert len(all_rows)==result[\"total\"]==sum(len(g[\"stores\"]) for g in periods.values())\n    assert not {\"原表行号\",\"source_rows\",\"source_row\"}.intersection(all_rows[0])\nprint(\"NO_SHEET_COLUMNS\",checks,flush=True)\nassert checks==8\nprint(\"FINANCE_ARCHIVE_OK\",checks)"
           def probe_history_api(override=None,service="api"):
               script=readback.encode()
@@ -359,95 +159,136 @@ jobs:
               check(b"NO_SHEET_COLUMNS 8" in r.stdout and b'PROMO_INVOICES_MATCHED 68' in r.stdout and b"HISTORY_BALANCED" in r.stdout and b"FINANCE_ARCHIVE_OK 8" in r.stdout,'financial history')
               report('promotion_evidence_and_csv_match',68,'no_sheet_columns',8,'cumulative',2)
               report('financial_history_all_totals_scoped',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
-          check(release.resolve()==release,"release path")
-          release.mkdir(mode=0o700,exist_ok=True)
-          check(release.stat().st_uid==0 and not release.stat().st_mode & 0o077,'release permissions')
-          check(not (release/'active.json').exists() and not (release/'before.json').exists(),'already switched')
-          with tempfile.TemporaryDirectory(dir=release) as tmp:
-              images,output=stage_code(Path(tmp))
-          def save(name,obj):
-              value=release/name
-              t=release/(name+'.partial')
-              t.write_text(json.dumps(obj,sort_keys=True))
-              t.replace(value)
+          import signal,urllib.request,urllib.error
+          release=base/'releases'/('finance-display-'+rev[:16])
+          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release permissions')
+          prepared=json.loads((release/'prepared.json').read_text())
+          check(prepared['rev']==rev and prepared['time']>time.time()-10800,'unverified artifact')
+          check(not (release/'active.json').exists(),'already deployed')
+          candidate=release/'candidate.json'
+          previous=release/'previous.json'
+          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
+          for cfg,kind in [(candidate,'created'),(previous,'original')]:
+              data=json.loads(cfg.read_text())
+              check(set(data)=={'services'} and set(data['services'])==set(services),'manifest services')
+              for service,spec in data['services'].items():
+                  expected={}
+                  check({k:v for k,v in spec.items() if k!='image'}==expected and image_id(spec['image'])==prepared[kind][service],'unexpected image or register')
+              ensure_environment(cfg)
+          for service in prev:
+              check(old[service]['Image']==prepared['original'][service],'concurrent update')
+          def proxy_request(path,expected):
+              addr='http://127.0.0.1:8080'
+              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
+              try:
+                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
+                      check(response.status==expected,'HTTP status')
+                      return response.read()
+              except urllib.error.HTTPError as err:
+                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
+                  check(err.code==expected,'auth boundary')
+                  return b""
+          def smoke(live_files):
+              current=proxy_request('/',200)
+              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
+              for k in ['api/v1/stores/store-placeholder/monthly-settlement?month=2026-11','api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
+                  proxy_request('/'+k,401)
+              if live_files["index.html"]==prepared["web"]["index.html"]:
+                  proxy_request("/api/v1/admin/finance/registered-fees?month=2026-08&feeDirection=PROMOTION&includeStoreHistory=true",401)
+                  proxy_request("/api/v1/admin/finance/registered-fees/export?month=2026-08&feeDirection=PROMOTION&includeStoreHistory=true&version="+"0"*64,401)
+              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
+              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
+              verified=0
+              for path,h in live_files.items():
+                  if not path.startswith('assets/'):continue
+                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
+                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
+                  verified+=1
+                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
+              report('web_and_auth_verified',verified,'active_deps',len(referenced))
+          def idle():
+              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
+              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
+              check(r.returncode==0,'workload status')
+              return r.stdout.strip()==b'0'
+          def when_idle():
+              for i in range(45):
+                  if idle():return
+                  if i%10==0:report('waiting_for_business_task')
+                  time.sleep(8)
+              raise RuntimeError('active business task')
+          def wait_service(service,want):
+              for _ in range(42):
+                  state=settings(service)
+                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
+                      before=envmap(old[service]);now=envmap(state)
+                      check(all(before.get(k)==now.get(k) for k in before ),'runtime config parity')
+                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
+                      if want!=prepared['original'][service] and service!='web':
+                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
+                      return
+                  time.sleep(2)
+              raise RuntimeError('unhealthy '+service)
+          def reload_web():
+              docker('proxy','nginx','-t')
+              docker('proxy','nginx','-s','reload')
+              time.sleep(2)
+          def switch(override,service):
+              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
+              if r.returncode:
+                  report('switch_error',service,r.returncode)
+                  raise RuntimeError('service start')
+              kind='created' if override==candidate else 'original'
+              wait_service(service,prepared[kind][service])
+              report('started',service,kind,prepared[kind][service][7:19])
+          def record(name,fields):
+              p=release/name
+              tmp=release/(name+'.partial')
+              tmp.write_text(json.dumps(fields,sort_keys=True))
+              tmp.replace(p)
+          smoke(prepared['previous_web'])
+          warmcheck(candidate)
+          probe_history_api(candidate)
 
-          for target in ('previous','candidate'):
-              spec={s:{'image':image_name(s,target)} for s in services}
-
-              save(target+'.json',{'services':spec})
-              ensure_environment(release/(target+'.json'))
-          report('service_environment_matches')
-          override=release/'candidate.json'
-          warmcheck(override)
-          probe_history_api(override)
-
-          save('prepared.json',{'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':images,'web':output,'previous_web':live,'time':int(time.time())})
-          report('prepared_no_cutover',rev,output['index.html'][:16])
+          when_idle()
+          check(all(x['Id']==old[k]['Id'] for k,x in collect_live().items()),'deployment changed')
+          check(query_revision()=='20261229_0157','database changed')
+          before={s:old[s]['Image'] for s in prev}
+          record('before.json',{'images':before,'entry':entry,'time':int(time.time()),'schema':query_revision()})
+          changed=[]
+          def abort(*args): raise RuntimeError('interrupted')
+          for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,abort)
+          try:
+              for s in services:
+                  changed.append(s)
+                  switch(candidate,s)
+                  reload_web()
+              smoke(prepared['web'])
+              probe_history_api()
+              check(query_revision()=='20261229_0157','unexpected migration')
+              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in settings("api")["Mounts"]),'read-only mount')
+              report("read_only_history_mount",True)
+              check(any(m["Destination"]==proof_target and not m["RW"] and m["Source"]==str(proof_file) for m in settings("api")["Mounts"]),"readonly invoices")
+              check(all(settings(s)['Id']==old[s]['Id'] for s in ['worker','publication-worker','proxy']),"unrelated restart")
+              for s in services:wait_service(s,prepared['created'][s])
+              record('active.json',{'rev':rev,'time':int(time.time()),'images':prepared['created'],'web':prepared['web']['index.html'],'schema':query_revision()})
+              report('active',rev,prepared['web']['index.html'][:16],query_revision())
+          except BaseException:
+              report('rollback_start')
+              for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
+              errors=[]
+              for s in services:
+                  if s not in changed:continue
+                  try:switch(previous,s)
+                  except Exception:errors.append(s)
+              try:
+                  reload_web()
+                  smoke(prepared['previous_web'])
+              except Exception:errors.append('smoke')
+              report('rollback_finished',not errors,*errors)
+              record('rollback.json',{'time':int(time.time()),'errors':errors,'rev':rev})
+              raise
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
-  verify-finance-presentation:
-    if: github.ref == 'refs/heads/codex/dydata-141-invoice-check'
-    runs-on: ubuntu-latest
-    timeout-minutes: 32
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: dydata_release
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 127.0.0.1:5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d dydata_release"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 6436d956d8cff52f29e0b52e9bf5a9f26ecdf5c9
-          fetch-depth: 3
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - name: Verify immutable application scope and install dependencies
-        run: |
-          set -eu
-          test "$(git rev-parse HEAD~1)" = "950d29b66d11cfd65761fe464cb31d02362879c7"
-          git diff --check HEAD~1 HEAD
-          git diff --quiet HEAD~1 HEAD -- alembic deploy .github
-          pip install -q -r requirements.txt
-          npm --prefix apps/web ci --no-audit --no-fund
-          docker exec "${{ job.services.postgres.id }}" createdb -U postgres dydata_delivery_test
-      - name: Verify promotion invoices, historical views, permissions and localized exports
-        env:
-          PYTHONPATH: .:apps/api:apps/cli/src
-          DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
-          DYDATA_FINANCE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PUBLICATION_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-          DYDATA_PROTECTED_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
-        run: |
-          set -eu
-          python -m pytest -q -rs --tb=short --junitxml=/tmp/direct-result.xml \
-            tests/test_financial_history.py tests/test_finance_store_archive.py tests/test_api_account_permissions.py \
-            tests/test_design_system_enforcement.py \
-            tests/test_frontend_store_finance_pages.py \
-            tests/test_frontend_store_settlement_confirmation.py \
-            tests/test_frontend_finance_contracts.py \
-            tests/test_finance_download_localization.py \
-            tests/test_api_management_invoice_current.py
-          python - <<'PY'
-          from xml.etree import ElementTree as ET
-          cases=list(ET.parse('/tmp/direct-result.xml').iter("testcase"))
-          skipped=[q for q in cases if q.find('skipped') is not None]
-          print('source141 verified cases',len(cases),'skipped',len(skipped))
-          assert not skipped and all(any(k in case.get("classname","") for case in cases) for k in ("test_finance_store_archive","test_financial_history","test_finance_download_localization","test_design_system_enforcement"))
-          PY
-      - name: Build production browser assets
-        run: npm --prefix apps/web run build
