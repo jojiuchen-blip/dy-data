@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Render dashboard previews using read-only inputs and validate only part counts
+      - name: Read only the two daily schedules and aggregate delivery states
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,7 +29,6 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          rev="a33e077546497f7d20a4376dcebec7467b45d093"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
@@ -48,31 +47,19 @@ jobs:
               if not ok:raise RuntimeError(error)
           def query_revision():
               return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
           
-          release=base/'releases'/('metrics-v3-'+rev[:16])
-          prepared=json.loads((release/'prepared.json').read_text())
-          record=json.loads((release/'active.json').read_text())
-          check(record["rev"]==prepared["rev"]==rev,'manifest')
-          check(query_revision()==record["schema"]=="20261229_0157",'schema')
-          for s,k in prepared['original'].items():
-              st=settings(s)
-              check(st['Image']==prepared['created'].get(s,k),'runtime drift')
-              check(st['State']['Running'] and st['State'].get('Health',{}).get('Status','healthy')=='healthy','service readiness')
-              report('verified_service',s,st['Image'][7:19])
-          check(docker("web","sha256sum","/usr/share/nginx/html/index.html").split()[0]==record['web'],'entry changed')
-          report("verified_entry",record['web'][:16],query_revision())
-          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] for m in settings('api')['Mounts']),'readonly')
-          docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-          
-          script="from apps.api.dy_api.cloud_push import preview,config\nfrom apps.api.dy_api.db import get_session_factory\nfrom datetime import datetime\nfrom apps.api.dy_api import clue_daily\nfrom sqlalchemy import text\nfrom contextlib import contextmanager\n@contextmanager\ndef ro():\n    with get_session_factory()() as s:\n        s.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n        yield s\nnow=datetime.now(clue_daily.SHANGHAI)\nfor job in ('sales','surge',*config.PATHS):\n    try:\n        result=preview.generate(ro,job,now)\n        assert result['status']=='ready' and result['parts']\n        assert all(p['text'] and (job=='surge' or p['image']) for p in result['parts'])\n        print('SAMPLE',job,len(result['parts']),flush=True)\n    except Exception as exc:\n        print(\"ISSUE\",job,type(exc).__name__,flush=True)\n"
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-B','-'],input=script.encode(),capture_output=True,timeout=490)
-          for line in r.stdout.decode(errors='replace').splitlines():
-              if re.fullmatch(r'(?:SAMPLE|ISSUE) (?:sales|surge|gz|yd|ln|wb|jn|sn) [a-zA-Z0-9_]+',line): report(line)
-          check(r.returncode==0 and r.stdout.count(b'SAMPLE ')==8,'preview check')
+          check(settings("worker")['State']['Running'],"worker")
+          report('worker_running')
+          schedule=sql("""SELECT t.target,CASE WHEN r.target IS NULL THEN 'absent' WHEN r.enabled THEN 'enabled' ELSE 'disabled' END,COALESCE(r.send_at,'none') FROM (VALUES ('live'), ('sales')) t(target) LEFT JOIN clue_daily_robots r ON t.target=r.target ORDER BY t.target""")
+          for line in schedule.splitlines():
+              if re.fullmatch(r'(live|sales)\|(absent|enabled|disabled)\|(none|[0-9]{2}:[0-9]{2})',line):report("schedule",line)
+          receipts=sql("""SELECT report_date,target,status,count(*),to_char(min(updated_at AT TIME ZONE 'Asia/Shanghai'),'HH24:MI'),to_char(max(updated_at AT TIME ZONE 'Asia/Shanghai'),'HH24:MI') FROM clue_daily_deliveries WHERE target IN ('live','sales') AND report_date=(now() AT TIME ZONE 'Asia/Shanghai')::date GROUP BY 1,2,3 ORDER BY 1,2,3""")
+          for line in receipts.splitlines():
+              if re.fullmatch(r'[0-9-]+\|(live|sales)\|[a-z_]+\|[0-9]+\|[0-9:]+\|[0-9:]+',line):report("today",line)
+          from_worker=docker('worker','python','-B','-c',"from apps.api.dy_api.cloud_push.config import JOBS;print(JOBS['sales'][1],JOBS['surge'][1])")
+          check(re.fullmatch('[0-9:]+ [0-9:]+',from_worker),'timing')
+          report('sales_times',from_worker)
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
