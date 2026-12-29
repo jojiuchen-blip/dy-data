@@ -29,7 +29,7 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import subprocess,base64,re,sys
+          import subprocess,base64,re,sys,json
           common=r'''
           import datetime,json,os,zlib,base64
           from cryptography.hazmat.primitives.asymmetric import padding
