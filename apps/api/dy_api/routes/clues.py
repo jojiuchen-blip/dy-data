@@ -253,7 +253,7 @@ def clue_overview(
                 "scope_store_ids": _scope_store_ids(current_user),
                 "organization_store_ids": org_scope,
                 "store_view": current_user.role == "store" or org_level == "store",
-            }, legacy_contract=publication.task_metrics_contract != "clue-task-v4", **_published_clue_access(store)))
+            }, legacy_contract=publication.task_metrics_contract != "clue-task-v5", **_published_clue_access(store)))
     return attach_publication({
         "data": dump_model(data),
         "meta": {"generated_at": generated_at(), "source": "postgres"},

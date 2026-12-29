@@ -127,7 +127,7 @@ STORE_FINANCE_RANKING_BASES = {
 }
 DOUYIN_RANKING_LEVELS = {"group", "service_center", "district", "area", "store"}
 DOUYIN_RANKING_SORT_FIELDS = {"order_count", "order_average", "follow_24h_rate", "follow_any_rate",
-                            "verification_rate", "order_verification_rate", "self_store_verification_count"}
+                            "verification_rate", "linked_verification_rate", "order_verification_rate", "self_store_verification_count"}
 DOUYIN_RANKING_DEFINITIONS = [
     {
         "key": "order_count",
@@ -146,8 +146,13 @@ DOUYIN_RANKING_DEFINITIONS = [
     },
     {
         "key": "verification_rate",
-        "label": "线索核销率（考核）",
-        "description": "有效轮次内自店核销，整条线索关闭后回原承接店可补计。一单最多一次，门店按接收轮次，管理层按辖区内订单去重。",
+        "label": "线索自店核销率（考核）",
+        "description": "门店按接收轮次考核自店核销，保留原店回补。管理层按辖区接收订单去重，接收后在辖区内任一门店有效核销计一次。",
+    },
+    {
+        "key": "linked_verification_rate",
+        "label": "线索核销率（参考）",
+        "description": "按接收线索看关联订单的最终有效核销状态，不限核销门店或辖区。与线索自店核销率共用分母，仅供参考。",
     },
     {
         "key": "order_verification_rate",
@@ -651,7 +656,7 @@ def douyin_ranking(
             from apps.api.dy_api.dashboard_publications.ranking import read_report
             with publication_read(session, "douyin-ranking", publication_id) as publication:
                 data = read_report(session, publication.id, **report_filters,
-                    legacy_contract=publication.task_metrics_contract != "clue-task-v2")
+                    legacy_contract=publication.task_metrics_contract != "clue-task-v3")
     except ValueError as exc:
         session.rollback()
         _raise_reporting_error(request, status.HTTP_422_UNPROCESSABLE_ENTITY, "INVALID_RANKING_FILTER", str(exc))
@@ -672,7 +677,7 @@ def export_douyin_ranking(
     period_start: date = Query(alias="periodStart"),
     period_end: date = Query(alias="periodEnd"),
     levels: str = Query(default="group"),
-    metrics: str = Query(default="order_average,follow_24h_rate,verification_rate,order_verification_rate"),
+    metrics: str = Query(default="order_average,follow_24h_rate,verification_rate,linked_verification_rate,order_verification_rate"),
     group_name: str | None = Query(default=None, alias="groupName"),
     service_center_name: str | None = Query(default=None, alias="serviceCenterName"),
     district_name: str | None = Query(default=None, alias="districtName"),
@@ -722,7 +727,7 @@ def export_douyin_ranking(
             with publication_read(session, "douyin-ranking", publication_id) as publication:
                 def published_reader(read_session, **filters):
                     return {**read_report(read_session, publication.id, **filters,
-                                        legacy_contract=publication.task_metrics_contract != "clue-task-v2"),
+                                        legacy_contract=publication.task_metrics_contract != "clue-task-v3"),
                             "publication": publication.meta()}
                 content = build_ranking_workbook(
                     session, levels=selected_levels, metrics=selected_metrics,

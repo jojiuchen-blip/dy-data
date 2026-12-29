@@ -886,6 +886,8 @@ class ClueOverviewMetrics(BaseModel):
     follow_24h_rate: float | None = None
     follow_any_rate: float | None = None
     verification_rate: float | None = None
+    linked_verification_rate: float | None = None
+    linked_verification_numerator: int | None = None
     self_store_verification_count: int | None = None
     follow_24h_numerator: int | None = None
     follow_any_numerator: int | None = None

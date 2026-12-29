@@ -3,7 +3,7 @@ import { accent, bodyFont, graphite, ink, line, paper, reportStyles, warm, wash 
 import type { MailRow } from "./clueDailyMail";
 import { formatDateTime, formatInteger as count } from "./format";
 
-export const ratio = (n: number, d: number) => d ? (100 * n / d).toFixed(1) + "%" : "—";
+export const ratio = (n: number | undefined, d: number) => d && n != null ? (100 * n / d).toFixed(1) + "%" : "—";
 export const escapeMailText = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 export const safeLabel = (value: string) => !!value && !/[@＠\r\n]|:\/\//.test(value);
 const esc = escapeMailText;
@@ -62,8 +62,12 @@ function workload(row: DailyCounts) {
   return `有效待办 ${count(row.todo)}（待首跟 ${count(row.waiting_first)}，续跟 ${count(row.waiting_more)}，未联系上 ${count(row.waiting_contact)}），24 小时内到期 ${count(row.due_soon)}，另有预约 ${count(row.open_appointments)}`;
 }
 
+function verificationRates(row: DailyCounts) {
+  return `近 30 天线索自店核销率（考核） ${ratio(row.verified, row.received)}，线索核销率（参考） ${ratio(row.linked_verified, row.received)}`;
+}
+
 function rates(row: DailyCounts) {
-  return `24 小时跟进率 ${ratio(row.numerator, row.denominator)}，累计跟进率 ${ratio(row.cumulative, row.denominator)}，近30天线索核销率（考核） ${ratio(row.verified, row.received)}`;
+  return `24 小时跟进率 ${ratio(row.numerator, row.denominator)}，累计跟进率 ${ratio(row.cumulative, row.denominator)}，${verificationRates(row)}`;
 }
 
 function activation(group: Group) {
@@ -158,7 +162,7 @@ function metrics(row: DailyCounts) {
     `<td><strong>${count(row.todo)}</strong><br><small>${[row.waiting_first, row.waiting_more, row.waiting_contact].map(count).join(" / ")}</small></td>` +
     `<td>${due}<br><small>${count(row.open_appointments)}</small></td>` +
     `<td><strong>${ratio(row.numerator, row.denominator)}</strong><br><small>${sample}</small></td>` +
-    `<td>${ratio(row.cumulative, row.denominator)}</td><td>${ratio(row.verified, row.received)}</td>`;
+    `<td>${ratio(row.cumulative, row.denominator)}</td><td>${ratio(row.verified, row.received)}</td><td>${ratio(row.linked_verified, row.received)}</td>`;
 }
 
 // All rows are readable if a mail client drops the stylesheet or the controls.
@@ -184,9 +188,10 @@ function followTable(groups: Group[], rows: MailRow[]) {
       (r.assigned && r.assigned === r.asof_followed ? " dy149-a3" : "") +
       (r.todo ? " dy149-s5" : "") + (r.due_soon ? " dy149-s6" : "");
   }
-  const header = tableStart([[7, "层级<br>名次"], [24, "组织及责任人 / 门店"], [7, "昨日<br>下发"],
-    [11, "其中已跟<br>待首跟 / 结束"], [13, "有效待办<br>首跟 / 续跟 / 未联"], [9, "24h 内到期<br>另有预约"],
-    [11, "24h 跟进率<br>已跟 / 样本"], [9, "累计<br>跟进率"], [9, "线索核销率<br>近30天 · 考核"]], [1], 992);
+  const header = tableStart([[7, "层级<br>名次"], [18, "组织及责任人 / 门店"], [7, "昨日<br>下发"],
+    [10, "其中已跟<br>待首跟 / 结束"], [12, "有效待办<br>首跟 / 续跟 / 未联"], [9, "24h 内到期<br>另有预约"],
+    [10, "24h 跟进率<br>已跟 / 样本"], [8, "累计<br>跟进率"],
+    [10, "线索自店核销率<br>近30天 · 考核"], [9, "线索核销率<br>近30天 · 参考"]], [1], 1060);
   const groupRows = groups.map(({ data, path, name, owner, label, level }) => {
     const tint = [paper, wash, warm, paper][level];
     const parent = path.split(" / ").slice(0, -1).join(" / ");
@@ -237,7 +242,7 @@ function followSummary(report: DailyReport, rows: MailRow[], scope: MailScope) {
   const fields = [
     ["昨日下发", count(t.assigned) + " 轮", `已跟进 ${count(t.asof_followed)}，待首跟 ${count(t.asof_pending)}，已结束未跟 ${count(t.asof_ended)}。昨日实际跟进 ${count(t.actions)} 次，覆盖 ${count(t.tasks)} 轮，首跟超时 ${count(t.overdue)} 轮。`],
     ["有效待办", count(t.todo) + " 轮", `待首跟 ${count(t.waiting_first)}，续跟 ${count(t.waiting_more)}，未联系上 ${count(t.waiting_contact)}。24 小时内到期 ${count(t.due_soon)} 轮，另有预约 ${count(t.open_appointments)} 轮。`],
-    ["同批累计跟进率", ratio(t.cumulative, t.denominator), `${report.ranking_date} 下发，24 小时跟进率 ${ratio(t.numerator, t.denominator)}。近 30 天线索核销率（考核） ${ratio(t.verified, t.received)}。`],
+    ["同批累计跟进率", ratio(t.cumulative, t.denominator), `${report.ranking_date} 下发，24 小时跟进率 ${ratio(t.numerator, t.denominator)}。${verificationRates(t)}。`],
   ];
   const columns = fields.map(([label, value, detail], i) =>
     `<div class="dy149-report-row" style="display:inline-block;box-sizing:border-box;width:33.33%;padding:0 16px;vertical-align:top;${i ? "border-left:1px solid " + line : ""}">` +
@@ -249,7 +254,7 @@ function followSummary(report: DailyReport, rows: MailRow[], scope: MailScope) {
     `<span class="dy149-meta">昨日有新分配且邮箱已核对的门店。按 ${esc(report.ranking_date)} 下发批次的 24 小时跟进率排名，同分并列。${noSample ? count(noSample) + " 家无样本不排名。" : ""}</span></div>` +
     `<details style="font-size:13px;color:${graphite};margin-top:4px"><summary style="cursor:pointer">查看参榜门店合计与统计口径</summary>` +
     `<p>参榜门店${progress(scope.total)}。${rates(scope.total)}。</p>` +
-    `<p>待办包含往日仍有效的任务。累计跟进率沿用同一批次。门店按接收轮次统计，从本轮分配计时。管理层按辖区内订单去重，从首次分配计时，转派不重置。线索核销计有效轮次内自店核销，整条线索关闭后回原承接店可补计，一单最多一次。</p></details>`;
+    `<p>待办包含往日仍有效的任务。累计跟进率沿用同一批次。门店按接收轮次统计，从本轮分配计时。管理层按辖区内订单去重，从首次分配计时，转派不重置。门店按有效承接轮次考核自店核销，保留原店回补。管理层考核接收后在本辖区任一门店有效核销的订单，每单最多计一次。参考列使用相同分母，只看关联订单是否已核销，不限地点。</p></details>`;
 }
 
 export function organizationMail(report: DailyReport, scope: MailScope, rows: MailRow[]) {
@@ -269,7 +274,7 @@ export function organizationMail(report: DailyReport, scope: MailScope, rows: Ma
     ["潜在影响", `当前未激活门店中，${count(t.inactive_new_stores)} 家昨日共分到 ${count(t.inactive_assigned)} 轮线索。全部未激活门店仍有 ${count(t.inactive_todo)} 轮有效待办。两项可能重叠，不代表实际流失。`],
     ["昨日下发进度", `${progress(t)}。昨日实际跟进 ${count(t.actions)} 次，覆盖 ${count(t.tasks)} 轮，首跟超时 ${count(t.overdue)} 轮。`],
     ["当前有效待办", `${workload(t)}。含此前下发的有效任务，请优先处理即将到期的线索。`],
-    [`${report.ranking_date} 下发批次`, `24 小时跟进率 ${ratio(t.numerator, t.denominator)}，同批累计跟进率 ${ratio(t.cumulative, t.denominator)}。近 30 天线索核销率（考核） ${ratio(t.verified, t.received)}，整条线索关闭后回原承接店可补计。`],
+    [`${report.ranking_date} 下发批次`, `24 小时跟进率 ${ratio(t.numerator, t.denominator)}，同批累计跟进率 ${ratio(t.cumulative, t.denominator)}。${verificationRates(t)}。`],
   ];
   const paragraphText = paragraphs.map(pair => pair.join("　"));
   const first = "01　区域账号激活";

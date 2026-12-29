@@ -120,8 +120,8 @@ def test_reads_filters_and_exports_pin_one_version_without_source_calculation(an
         assert exported.status_code == 200, exported.text[:200]
         assert exported.headers["X-Publication-ID"] == publications["douyin-ranking"].id
         book = load_workbook(BytesIO(exported.content))
-        assert len(book.worksheets) == 4
-        assert {"线索核销率排行（考核）", "订单核销率排行（非考核）"} <= set(book.sheetnames)
+        assert len(book.worksheets) == 5
+        assert {"线索自店核销率排行（考核）", "线索核销率排行（参考）", "订单核销率排行（非考核）"} <= set(book.sheetnames)
         assert all(publications["douyin-ranking"].id in str(sheet["A3"].value) for sheet in book)
         assert all("版本发布时间" in sheet["A3"].value and "上游尚未提供完整截止时间" in sheet["A3"].value for sheet in book)
         exported = client.get("/api/v1/admin/finance/invoices/export",

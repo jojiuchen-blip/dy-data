@@ -132,7 +132,7 @@ def _distribution(orders: dict, style: str) -> str:
 
 
 def _metrics(
-    activation: dict, clues: dict, orders: dict, national: dict, *, district: bool, total: bool = False,
+    activation: dict, clues: dict, orders: dict, national: dict, *, district: bool, linked: bool, total: bool = False,
 ) -> str:
     activated, eligible = activation.get("activated", 0), activation.get("eligible", 0)
     activation_class = "stack-bold" if total else "stack-main"
@@ -150,6 +150,15 @@ def _metrics(
     marker = ""
     if national["leads"]:
         marker = f'<i class="ref-line" style="left:{_width(national["followed"], national["leads"])}"></i>'
+    rates = ""
+    if linked and "linked_verified" in activation:
+        # The primary rate and the first segment use the same order population.
+        rates = (
+            '<div class="lead-rates">'
+            f'<span class="lead-rate">线索核销率 <b>{_percent(orders["verified"], orders["total"])}</b></span>'
+            f'<span class="local-rate">线索自店核销率 <b>{_percent(activation["verified"], activation["received"])}</b></span>'
+            '</div>'
+        )
     return f"""
         <td class="col-act"><div class="cell-stack">
           <span class="{activation_class}">{_percent(activated, eligible)}</span>
@@ -161,7 +170,7 @@ def _metrics(
           </div>
           <span class="rate-val {comparison}">{_percent(followed, leads)}</span>
         </div></td>
-        <td class="col-seg">{_distribution(orders, "bar" if district else "tile")}</td>"""
+        <td class="col-seg">{rates}{_distribution(orders, "bar" if district else "tile")}</td>"""
 
 
 def _table(content: dict, *, district: bool) -> str:
@@ -181,7 +190,8 @@ def _table(content: dict, *, district: bool) -> str:
             raise ValueError("当前名次必须是正整数")
         orders = outcomes.get(region, _EMPTY_ORDERS)
         clues = report[level].get(region, _EMPTY_CLUES)
-        cells = _metrics(by_region.get(region, {}), clues, orders, report["total"], district=district)
+        cells = _metrics(by_region.get(region, {}), clues, orders, report["total"],
+                         district=district, linked=linked is not None)
         rows.append(f"""<tr>
           <th scope="row" class="col-c1"><div class="rank-row">
             <span class="rank">{rank:02d}</span>
@@ -195,7 +205,7 @@ def _table(content: dict, *, district: bool) -> str:
     if not district:
         orders = linked["total"] if linked is not None else report["orders_30d"]
         clues = report["total"]
-        cells = _metrics(content["total"], clues, orders, clues, district=False, total=True)
+        cells = _metrics(content["total"], clues, orders, clues, district=False, linked=linked is not None, total=True)
         footer = f"""<tfoot><tr>
           <th scope="row" class="col-c1">
             <div class="c1-id"><span class="total-label">全国合计</span></div>
@@ -293,7 +303,7 @@ def _notes(content: dict, snapshot: datetime, window: str, *, district: bool) ->
         end = date.fromisoformat(report["window_end"])
         return (
             f'<div><b>口径说明</b>　按近 30 天正式分到各{scope}的线索关联订单统计去向，'
-            f'同一{scope}内按订单去重，按已核销占比降序。跨店核销计入已核销。</div>'
+            f'同一{scope}内按订单去重。绿色已核销部分的占比即线索核销率，不限核销地点，按该比例降序排名。线索自店核销率只计接收后在本{scope}内的有效核销。</div>'
             f'<div><b>数据范围</b>　分配截至 {end.month}月{end.day}日，订单状态、跟进与激活截至 '
             f'{snapshot.month}月{snapshot.day}日 {snapshot:%H:%M}。跟进率低于全国时标红，激活率低于 20% 时标红。</div>'
         )
@@ -352,7 +362,7 @@ def render_wecom_html(
     if district:
         name, color = "大区明细", "sky"
         tag = f'全部 {len(report["ranks"]["districts"])} 个大区'
-        scope = "按关联订单已核销占比降序" if report.get("metric_scope") == 3 else "按订单核销率降序"
+        scope = "按线索核销率降序" if report.get("metric_scope") == 3 else "按订单核销率降序"
     else:
         name, color = "中心总览", "peach"
         tag, scope = "近 30 天滚动", f'全国 {len(report["ranks"]["centers"])} 个服务中心'
@@ -415,7 +425,7 @@ _LAYOUT_CHECK = """async () => {
     }
     const selectors = 'th,td,.sheet,.topbar-pill,.masthead-card,.kpi-meta,.kpi-bubble,.kpi-val,.sub-pill,' +
         '.pool-head,.bench-card,.sec-head,.table-wrap,.rank-row,.rank-change,.c1-id,.c1-sub,.cell-stack,' +
-        '.bar-cell,.th-seg-flex,.tile,.htile,.seg-grid,.breezy-footer';
+        '.bar-cell,.th-seg-flex,.lead-rates,.tile,.htile,.seg-grid,.breezy-footer';
     const clipped = [...document.querySelectorAll(selectors)].some(el =>
         el.clientWidth && (el.scrollWidth > el.clientWidth + 1 ||
             (getComputedStyle(el).overflowY === 'hidden' && el.scrollHeight > el.clientHeight + 1)));

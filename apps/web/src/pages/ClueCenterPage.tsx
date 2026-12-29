@@ -61,6 +61,7 @@ import {
   FOLLOW_ANY_DESCRIPTION,
   SELF_STORE_VERIFICATION_DESCRIPTION,
   VERIFICATION_RATE_DESCRIPTION,
+  LINKED_VERIFICATION_DESCRIPTION,
   normalizeClueProductScope,
 } from "../utils/clueMetrics";
 import { userFacingError } from "../utils/userFacingError";
@@ -690,7 +691,7 @@ export function ClueCenterPage({
   );
   const overview = overviewResource.data?.data;
   const overviewPublication = overviewResource.data?.meta.publication;
-  const metricsWarming = Boolean(overviewPublication && overviewPublication.taskMetricsContract !== "clue-task-v4");
+  const metricsWarming = Boolean(overviewPublication && overviewPublication.taskMetricsContract !== "clue-task-v5");
   const rows = roundsResource.data?.data.rows ?? [];
   const pagination = roundsResource.data?.data.pagination;
   const selectedRoundIndex = selectedRound
@@ -1593,10 +1594,17 @@ export function ClueCenterPage({
             interactiveTooltip
           />
           <MetricCard
-            label="线索核销率（考核）"
+            label="线索自店核销率（考核）"
             meta={metricsWarming ? "统一指标暂不可用" : metricSample(overview.verification_numerator, overview.verification_denominator)}
             value={overviewRate(metricsWarming ? undefined : overview.verification_rate)}
             description={VERIFICATION_RATE_DESCRIPTION}
+            interactiveTooltip
+          />
+          <MetricCard
+            label="线索核销率（参考）"
+            meta={metricsWarming ? "统一指标暂不可用" : metricSample(overview.linked_verification_numerator, overview.verification_denominator)}
+            value={overviewRate(metricsWarming ? undefined : overview.linked_verification_rate)}
+            description={LINKED_VERIFICATION_DESCRIPTION}
             interactiveTooltip
           />
           <MetricCard
@@ -2090,7 +2098,7 @@ export function ClueCenterPage({
                                         <div><dt>核销门店</dt><dd>{fact.verified_store_name || fact.verified_store_id || "核销门店暂缺"}</dd></div>
                                         <div><dt>实际核销时间</dt><dd>{formatDateTime(fact.verified_at)}</dd></div>
                                         <div><dt>核销前有效跟进</dt><dd>{fact.had_valid_follow_before_verify ? "是" : "否"}</dd></div>
-                                        <div><dt>计入本轮门店线索核销率</dt><dd>{fact.counts_for_store_verification_rate ? "是" : "否"}</dd></div>
+                                        <div><dt>计入本轮门店线索自店核销率</dt><dd>{fact.counts_for_store_verification_rate ? "是" : "否"}</dd></div>
                                         <div><dt>补计轮次</dt><dd>{fact.is_back_credit ? (creditedRound ? roundLabel(creditedRound.round_no) : "原承接轮次") : "无"}</dd></div>
                                       </dl>;
                                     })}

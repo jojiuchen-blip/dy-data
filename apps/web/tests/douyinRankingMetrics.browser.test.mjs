@@ -18,6 +18,7 @@ const metrics = {
   storeCount: 3, orderCount: 10, orderAverage: 10 / 3,
   followNumerator: 3, followDenominator: 10, follow24hRate: .3,
   followRate: .1, followAnyRate: .5, followAnyNumerator: 5, followAnyDenominator: 10,
+  linkedVerificationNumerator: 5, linkedVerificationRate: .5,
   verificationNumerator: 2, verificationDenominator: 10, verificationRate: .2,
   orderVerificationNumerator: 4, orderVerificationDenominator: 10, orderVerificationRate: .4,
   selfStoreVerificationCount: 7,
@@ -35,7 +36,7 @@ for (const width of [1440, 390]) {
     page.on("console", (message) => { if (message.type() === "error") errors.push(message.text()); });
     let mode = "current";
     const payload = (data, published = false) => ({ data, meta: { source: "postgres", generatedAt: "2026-11-18T06:00:00Z",
-      ...(published ? { publication: { id: "ranking-test", module: "douyin-ranking", status: mode === "warming" ? "refreshing" : "available", taskMetricsContract: mode === "warming" ? null : "clue-task-v2", publishedAt: "2026-11-18T06:00:00Z", dataAsOf: "2026-11-18T05:00:00Z" } } : {}) } });
+      ...(published ? { publication: { id: "ranking-test", module: "douyin-ranking", status: mode === "warming" ? "refreshing" : "available", taskMetricsContract: mode === "warming" ? null : "clue-task-v3", publishedAt: "2026-11-18T06:00:00Z", dataAsOf: "2026-11-18T05:00:00Z" } } : {}) } });
     try {
       await page.route("**/api/v1/**", (route) => {
         const url = new URL(route.request().url());
@@ -63,7 +64,8 @@ for (const width of [1440, 390]) {
       assert.match(await card.innerText(), /有效 3 \/ 样本 10/);
       const orders = page.locator(".metric-card").filter({ hasText: "订单核销率（非考核）" });
       assert.match(await orders.innerText(), /40%/);
-      assert.match(await page.locator(".metric-card").filter({ hasText: "线索核销率（考核）" }).innerText(), /20%/);
+      assert.match(await page.locator(".metric-card").filter({ hasText: "线索自店核销率（考核）" }).innerText(), /20%/);
+      assert.match(await page.locator(".metric-card").filter({ hasText: "线索核销率（参考）" }).innerText(), /50%/);
       const selfCard = page.locator(".metric-card").filter({ hasText: "抖音核销量（非考核）" });
       assert.equal(await selfCard.locator(".metric-card__value").innerText(), "7");
       const row = width === 1440 ? page.locator("tbody tr").first() : page.locator(".data-table-mobile-card").first();

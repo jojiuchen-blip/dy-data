@@ -65,6 +65,16 @@ def seed_frozen(session, count, *, include_self_verification=True):
 def test_sql_aggregates_before_hydration_at_scale(pg):
     with Session(pg) as session:
         seed_frozen(session, 100000)
+        # Real post-assignment evidence is independent of the old task winner.
+        # Redeem after the reporting window so the volume sample stays unchanged.
+        session.execute(text("""
+            INSERT INTO dashboard_publication_self_store_verifications
+                (publication_id,order_id,store_id,verify_id,verified_at,last_verified_at,business_date,is_jingcheng)
+            SELECT 'pub', CAST(i AS text), 'B', CAST(i AS text), :at, :at, :day, TRUE
+            FROM generate_series(0,49999) i
+        """), {"at": END, "day": END.date()})
+        session.execute(text("ANALYZE dashboard_publication_self_store_verifications"))
+        session.commit()
         returned_rows, plans, statements = [], [], []
 
         def inspect_sql(connection, cursor, statement, parameters, context, executemany):

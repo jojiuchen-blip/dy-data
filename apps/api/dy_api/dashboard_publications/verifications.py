@@ -12,6 +12,7 @@ self_store_verifications = Table(
     Column("publication_id", String(64), ForeignKey("dashboard_publication_runs.id", ondelete="CASCADE"), primary_key=True),
     Column("order_id", Text, primary_key=True), Column("store_id", Text, primary_key=True),
     Column("verify_id", Text, nullable=False), Column("verified_at", DateTime(timezone=True), nullable=False),
+    Column("last_verified_at", DateTime(timezone=True)),
     Column("business_date", Date, nullable=False), Column("product_type", Text),
     Column("is_jingcheng", Boolean, nullable=False),
     Column("store_name", Text), Column("province", Text), Column("city", Text),
@@ -48,7 +49,7 @@ def build(session: Session, publication_id: str, cutoff: datetime) -> int:
             store = stores.get(fact.store_id)
             values.append(dict(publication_id=publication_id, order_id=fact.order_id,
                 store_id=fact.store_id, verify_id=fact.verify_id, verified_at=fact.verified_at,
-                business_date=fact.business_date, product_type=fact.product_type,
+                last_verified_at=fact.last_verified_at, business_date=fact.business_date, product_type=fact.product_type,
                 is_jingcheng=fact.is_jingcheng, store_name=store.store_name if store else None,
                 province=store.standard_province if store else None, city=store.standard_city if store else None))
         if values:

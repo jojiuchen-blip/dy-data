@@ -80,7 +80,7 @@ def test_first_day_assets_fingerprint_and_mode_labels(part, count):
         assert "近 30 天全部已支付订单去向" in compact
         assert "共 18,000 单" in compact and "共 20,001 单" in compact
     else:
-        assert "按关联订单已核销占比降序" in compact and "按订单核销率降序" not in compact
+        assert "按线索核销率降序" in compact and "按订单核销率降序" not in compact
     assert compact.count('data-icon="minus"') == compact.count('aria-label="暂无昨日对比"') == count
     assert all(text not in compact for text in ("24h", "模拟", "历史", "回算", "试发", "更正", "达标", "低于均线"))
     assert "【试发】" in _render(content, part, target="test", fingerprint=True)
@@ -105,6 +105,11 @@ def test_missing_snapshot_invalid_part_and_escaped_region():
 
 def test_both_layouts_use_frozen_full_path_ranks_and_real_png():
     content = _edition()
+    for level in ("centers", "districts"):
+        for row in content[level]:
+            if row["region"]:
+                orders = content["wecom_v33"]["linked_orders_30d"][level][row["region"]]
+                row.update(received=orders["total"], verified=1000, linked_verified=orders["verified"])
     content["wecom_v33"]["previous_ranks"] = {
         "centers": {_EAST: 1, _WEST: 2}, "districts": {_FIRST: 2, _SECOND: 3, _EMPTY: 1},
     }
@@ -142,6 +147,14 @@ def test_both_layouts_use_frozen_full_path_ranks_and_real_png():
             for width in (820, 390, 320):
                 page.set_viewport_size({"width": width, "height": 900})
                 assert not page.evaluate(poster._LAYOUT_CHECK)
+                assert page.locator(".lead-rates").count() == 2
+                assert page.locator(".lead-rates").evaluate_all("""rows => rows.every(row => {
+                    const main = row.querySelector(".lead-rate b"), local = row.querySelector(".local-rate b");
+                    const segment = row.parentElement.querySelector(".tile.is-ver span,.sn-ver span");
+                    return main.textContent === segment.textContent &&
+                        parseFloat(getComputedStyle(main).fontSize) > parseFloat(getComputedStyle(local).fontSize) &&
+                        main.getBoundingClientRect().right < local.getBoundingClientRect().left;
+                })""")
                 assert page.evaluate("""() => {
                     const box = selector => document.querySelector(selector).getBoundingClientRect();
                     const head = box('.sec-head'), legend = box('.sec-legend'), title = box('.sec-title-wrap');
@@ -242,10 +255,16 @@ def test_linked_table_and_archived_sales_are_distinct(part):
     report = content["wecom_v33"]
     for level, path in (("centers", _EAST), ("districts", _FIRST)):
         report["linked_orders_30d"][level][path] = dict(total=47, verified=9, open=27, refunded=11)
+        next(row for row in content[level] if row["region"] == path).update(
+            received=47, verified=3, linked_verified=9)
     doc = _render(content, part, fingerprint=True)
     assert "共 47 单" in doc and "27单" in doc and "全部线索关联订单的去向分布" in doc
     assert "7,002" in doc and "50.0%" in doc
+    assert "（考核）" not in doc and "（参考）" not in doc
+    assert doc.index("线索核销率 <b>19.1%") < doc.index("线索自店核销率 <b>6.4%")
+    assert "绿色已核销部分的占比即线索核销率" in doc
     report["metric_scope"] = 2
     del report["linked_orders_30d"]
     doc = _render(content, part, fingerprint=True)
+    assert 'class="lead-rates"' not in doc
     assert "共 47 单" not in doc and "全部订单去向分布" in doc

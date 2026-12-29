@@ -4951,11 +4951,17 @@ class DashboardDataStore:
 
         store_view = filters.get("store_view") or filters.get("assigned_store_id") not in (None, "", "all")
         coverage = Coverage()
+        scopes = [set(filters[key]) for key in ("organization_store_ids", "scope_store_ids")
+                  if filters.get(key) is not None]
+
+        def in_scope(sid):
+            return all(sid in selection for selection in scopes)
+
         where_sql, params = self._clue_where(filters, include_round=True)
         product_scope = validate_product_scope(_to_str(filters.get("product_scope")) or "all")
         cutoff = datetime.now(timezone.utc)
         fields = ("follow_24h_numerator", "follow_any_numerator", "follow_denominator",
-                  "verification_numerator", "verification_denominator")
+                  "verification_numerator", "linked_verification_numerator", "verification_denominator")
         counts = dict.fromkeys((*fields, "received_task_count"), 0)
         order_flags: dict[str, list[bool]] = {}
         query = text(f"""
@@ -4979,7 +4985,7 @@ class DashboardDataStore:
                         counts[field] += (credit.verification_numerator if field == "verification_numerator"
                                           else getattr(fact, field))
                 else:
-                    coverage.include(fact, credit)
+                    coverage.include(fact, credit, in_scope=in_scope)
                 counts["received_task_count"] += 1
                 current = row["assignment_round_id"] == row["current_assignment_round_id"]
                 flags = order_flags.setdefault(row["order_id"], [False, False, False])
@@ -5010,6 +5016,7 @@ class DashboardDataStore:
             "follow_24h_rate": follow_24h_rate,
             "follow_any_rate": follow_any_rate,
             "verification_rate": verification_rate,
+            "linked_verification_rate": rate(counts["linked_verification_numerator"], counts["verification_denominator"]),
             "self_store_verification_count": self._live_self_store_verification_count(filters, cutoff=cutoff),
         }
 

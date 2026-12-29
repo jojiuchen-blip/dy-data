@@ -1,3 +1,7 @@
+# 线索考核与最终核销状态分列（2026-12-29）
+
+[DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。看板和导出并列展示三项比例，邮件及各层级日报同时展示两项线索指标。企微去向按线索核销率（参考）排名。已按[统一口径](../verification/dydata-156-metrics.md)生成四类离线预览，待用户确认后才可上线，本次没有生产变更或消息投递。
+
 # 线索指标与日报口径统一（2026-12-28）
 
 [DYDATA-156](https://linear.app/keith-lim/issue/DYDATA-156) / S4。门店按轮次，管理层按辖区内订单去重。订单核销按销售归属。详见[口径和发布检查](../verification/dydata-156-metrics.md)。腾讯云已部署，全国与各中心销售汇总、跟进覆盖及线索核销核对通过。待业务验收。

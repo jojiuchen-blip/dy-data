@@ -2925,7 +2925,7 @@ h2 {
 }
 
 .clue-metric-grid {
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 
 .metric-card {

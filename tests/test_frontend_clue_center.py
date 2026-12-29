@@ -489,18 +489,19 @@ def test_clue_dashboard_metrics_use_current_business_labels() -> None:
             'label="可跟进线索"',
             'label="24小时跟进率"',
             'label="累计跟进率（辅助）"',
-            'label="线索核销率（考核）"',
+            'label="线索自店核销率（考核）"',
+            'label="线索核销率（参考）"',
             'label="抖音核销量（非考核）"',
         ],
     )
-    for field in ("follow_24h_rate", "follow_any_rate", "verification_rate", "self_store_verification_count"):
+    for field in ("follow_24h_rate", "follow_any_rate", "verification_rate", "linked_verification_rate", "self_store_verification_count"):
         assert f"overview.{field}" in metric_section
         assert f"{field}?: number | null;" in types_source
     assert "overview.follow_success_rate" not in metric_section
     assert "overview.self_store_verify_rate" not in metric_section
     assert "metricsWarming" in metric_section
     assert '"暂不可用"' in metric_section
-    assert 'overviewPublication.taskMetricsContract !== "clue-task-v4"' in source
+    assert 'overviewPublication.taskMetricsContract !== "clue-task-v5"' in source
 
 
 def test_clue_center_splits_dashboard_and_detail_routes() -> None:

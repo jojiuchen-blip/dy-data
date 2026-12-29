@@ -108,6 +108,12 @@ def test_frozen_migration_has_no_runtime_import_and_matches_final_schema(monkeyp
     operations.add_column = lambda name, column: frozen.tables[name].append_column(column)
     monkeypatch.setattr(scope, "op", operations)
     scope.upgrade()
+    path = ROOT / "alembic/versions/20261229_0157_jurisdiction_verification.py"
+    spec = importlib.util.spec_from_file_location("jurisdiction_verification", path)
+    jurisdiction = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(jurisdiction)
+    monkeypatch.setattr(jurisdiction, "op", operations)
+    jurisdiction.upgrade()
     assert set(frozen.tables) == set(metadata.tables)
     # Later additive migrations own these counters; the 0063 DDL stays frozen.
     later_sources = {
@@ -197,7 +203,7 @@ def test_clean_and_populated_full_postgres_chain_upgrade(full_pg_stack, populate
             session.commit()
     command.upgrade(config, "head")
     with Session(engine) as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_0156"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261229_0157"
         assert session.scalar(text("SELECT count(*) FROM dashboard_publication_source_counters")) == len(SOURCE_TABLES)
         assert source_fingerprint(session, "sales")
         if populated:
@@ -235,7 +241,7 @@ def test_production_0071_upgrades_to_monthly_evidence_and_trial(full_pg_stack):
 
     command.upgrade(config, "head")
     with Session(engine) as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261226_0156"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "20261229_0157"
         assert session.get(DimStore, "pre-trial-store").store_name == "Original Store"
     schema = inspect(engine)
     assert {"monthly_store_evidence_snapshot", "dashboard_publication_fee_trial"} <= set(schema.get_table_names())

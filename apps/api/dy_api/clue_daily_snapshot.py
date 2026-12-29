@@ -59,6 +59,7 @@ def add_snapshot(row, fact, current, cutoff, midnight, month_start, *, credit):
     if midnight - timedelta(days=30) <= assigned < midnight:
         row["received"] += fact.verification_denominator
         row["verified"] += credit
+        row["linked_verified"] += fact.linked_verification_numerator
     if assigned >= VISIBLE_START:
         if month_start <= assigned < midnight - timedelta(days=1):
             row["month_numerator"] += fact.follow_24h_numerator

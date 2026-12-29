@@ -23,7 +23,7 @@ COUNTS = ("assigned", "followed", "pending", "ended", "actions", "tasks", "backl
           "asof_followed", "asof_ended", "asof_pending", "asof_unresolved",
           "waiting_first", "waiting_more", "waiting_contact", "open_appointments", "todo", "due_soon",
           "cumulative", "month_numerator", "month_cumulative", "month_denominator",
-          "verified", "received", "eligible", "activated")
+          "verified", "linked_verified", "received", "eligible", "activated")
 
 
 RECOVERY_DAYS = 7
@@ -82,9 +82,14 @@ def _empty():
     return dict.fromkeys(COUNTS, 0)
 
 
-def _total(rows, coverage=None):
+def _total(rows, coverage=None, *, path=None, allowed=None):
     inactive = [r for r in rows if r.get("eligible") and not r.get("activated")]
-    return {key: sum(row.get(key, 0) for row in rows) for key in COUNTS} | scoped_counts(rows, coverage) | {
+    counts = {key: sum(row.get(key, 0) for row in rows) for key in COUNTS}
+    counts.update(scoped_counts(rows, coverage, path=path, allowed=allowed))
+    if any("linked_verified" not in row for row in rows):
+        # Earlier editions did not freeze a final-state numerator.
+        counts.pop("linked_verified", None)
+    return counts | {
         "stores": len(rows), "affected": sum(row["overdue"] > 0 for row in rows),
         "inactive_leads": sum(bool(r["assigned"] or r.get("todo")) for r in inactive),
         "inactive_new_stores": sum(r["assigned"] > 0 for r in inactive),
@@ -124,7 +129,7 @@ def scoped_content(content, store_ids):
     current = [dict(row) for row in content["stores"] if row["store_id"] in allowed]
     dates = {key: content[key] for key in ("activity_date", "ranking_date", "month_start", "snapshot_at",
                                           "backfill_only", "product_scope") if key in content}
-    return dates | DailyRollup.summarize(current, coverage=content.get("metric_store_counts"))
+    return dates | DailyRollup.summarize(current, coverage=content.get("metric_store_counts"), allowed=allowed)
 
 
 class DailyRollup:
@@ -232,14 +237,14 @@ class DailyRollup:
                     continue
                 name, path = roster.get(store_id, (self.names.get(store_id, store_id), ""))
                 rows.append(dict(counts, store_id=store_id, name=name or store_id, region=path))
-        coverage = self.coverage.buckets() or None
+        coverage = self.coverage.buckets(roster) or None
         return self.summarize(current, prior, coverage=coverage) | {
             "metric_store_counts": coverage,
             "product_scope": "jingcheng", "ranking_date": (self.day - 2 * DAY).isoformat(),
             "month_start": self.month_start.date().isoformat(), "activity_date": (self.day - DAY).isoformat()}
 
     @staticmethod
-    def summarize(current, prior=None, *, coverage=None):
+    def summarize(current, prior=None, *, coverage=None, allowed=None):
         _rank(current)
         paths = defaultdict(list)
         baseline = defaultdict(list)
@@ -250,14 +255,14 @@ class DailyRollup:
                     grouped[depth, " / ".join(parts[:depth])].append(row)
         levels = {1: [], 2: [], 3: []}
         for depth, path in sorted(paths.keys() | baseline.keys()):
-            entry = dict(_total(paths[depth, path], coverage), region=path)
+            entry = dict(_total(paths[depth, path], coverage, path=path, allowed=allowed), region=path)
             if prior is not None:
                 entry["previous"] = _total(baseline[depth, path])
             levels[depth].append(entry)
         for rows in levels.values():
             _rank(rows, "region")
             rows.sort(key=lambda r: (-r["overdue"], -r["todo"], -r["assigned"], r["region"]))
-        summary = {"stores": current, "total": _total(current, coverage),
+        summary = {"stores": current, "total": _total(current, coverage, allowed=allowed),
                    "centers": levels[1], "districts": levels[2], "regions": levels[3]}
         if prior is not None:
             summary["previous"] = _total(prior)

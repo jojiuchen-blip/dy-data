@@ -113,7 +113,9 @@ def test_postgres_ranking_http_counts_and_ratios_are_json_numbers(ranking_http, 
         assert row["follow24hRate"] == .5
         assert row["followNumerator"] == 1 and row["followDenominator"] == 2
         assert row["followAnyNumerator"] == 2 and row["followAnyRate"] == 1
-        assert row["verificationNumerator"] == row["verificationDenominator"] == 2
+        # Only order 0 is in both the received (0, 1) and redeemed (0, 2) sets.
+        assert row["verificationNumerator"] == 1 and row["verificationDenominator"] == 2
+        assert row["verificationRate"] == 0.5
         assert row["selfStoreVerificationCount"] == 2
     empty = http_client.get("/api/v1/dashboard/douyin-ranking", params={
         "periodStart": "2026-09-01", "periodEnd": "2026-09-30", "groupName": "absent"})

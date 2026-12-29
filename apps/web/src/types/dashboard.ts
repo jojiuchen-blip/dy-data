@@ -679,6 +679,8 @@ export interface DouyinRankingRow {
   verificationNumerator: number;
   verificationDenominator: number;
   verificationRate: number | null;
+  linkedVerificationRate?: number | null;
+  linkedVerificationNumerator?: number | null;
   orderVerificationNumerator?: number | null;
   orderVerificationDenominator?: number | null;
   orderVerificationRate?: number | null;
@@ -702,6 +704,8 @@ export interface DouyinRankingTotals {
   verificationNumerator: number;
   verificationDenominator: number;
   verificationRate: number | null;
+  linkedVerificationRate?: number | null;
+  linkedVerificationNumerator?: number | null;
   orderVerificationNumerator?: number | null;
   orderVerificationDenominator?: number | null;
   orderVerificationRate?: number | null;
@@ -1470,6 +1474,8 @@ export interface ClueOverviewMetrics {
   follow_24h_rate?: number | null;
   follow_any_rate?: number | null;
   verification_rate?: number | null;
+  linked_verification_rate?: number | null;
+  linked_verification_numerator?: number | null;
   self_store_verification_count?: number | null;
   follow_24h_numerator?: number | null;
   follow_any_numerator?: number | null;

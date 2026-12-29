@@ -150,7 +150,7 @@ def _stub(page, *, size=3, global_admin=True, state=None):
             if state.get("snapshot"):
                 report.today[str(idx)].update(eligible=1, activated=int(idx % 3 != 0),
                     month_numerator=3, month_cumulative=4, month_denominator=5, cumulative=2,
-                    received=10, verified=1, todo=3, waiting_first=1, waiting_more=1, waiting_contact=1,
+                    received=10, verified=1, linked_verified=2, todo=3, waiting_first=1, waiting_more=1, waiting_contact=1,
                     due_soon=1, open_appointments=2, asof_followed=1, asof_pending=1)
                 if idx == 1:
                     report.today[str(idx)].update(activated=0, assigned=0, followed=0, pending=0, asof_followed=0, asof_pending=0)
@@ -259,7 +259,8 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
         expect(mail).to_contain_text("19 家门店参报")
         expect(mail).to_contain_text("当前有效待办")
         expect(mail).to_contain_text("累计跟进率 100.0%")
-        expect(mail).to_contain_text("线索核销率（考核） 10.0%")
+        expect(mail).to_contain_text("线索自店核销率（考核） 10.0%")
+        expect(mail).to_contain_text("线索核销率（参考） 20.0%")
         expect(mail).to_contain_text("模拟经理")
         expect(mail).to_contain_text("模拟督导")
         toggle = mail.get_by_role("button", name="区域激活明细 2 个区域")
@@ -349,7 +350,7 @@ def test_operations_drilldown(browser, vite_real_api_base_url, tmp_path, theme, 
             text = part.get_content()
             assert "模拟督导" in text and "模拟经理" in text
             assert "@" not in re.sub(r"<style>.*?</style>", "", text, flags=re.DOTALL)
-            assert "24 小时内到期" in text and "线索核销率（考核）" in text
+            assert "24 小时内到期" in text and "线索自店核销率（考核）" in text
         assert all(hit.method == "GET" for hit in hits)
 
 

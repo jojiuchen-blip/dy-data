@@ -325,6 +325,21 @@ h1,h2,p { margin:0; }
 .th-seg-legend { display:inline-flex; align-items:center; gap:10px; font-size:11.5px; font-weight:400; color:var(--breezy-muted); }
 .th-seg-legend .leg-item { gap:5px; }
 
+/* The leading figure labels the mint segment on both organization charts. */
+.lead-rates {
+  display:flex; align-items:baseline; justify-content:space-between;
+  gap:2px 10px; flex-wrap:wrap; margin:0 0 5px; line-height:1.25;
+}
+.lead-rate,.local-rate { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.lead-rate { color:var(--tile-mint-ink); font-size:13px; font-weight:500; }
+.lead-rate::before {
+  content:""; display:inline-block; width:8px; height:8px; margin-right:5px;
+  border-radius:50%; background:var(--mint-chart); vertical-align:1px;
+}
+.lead-rate b { font-size:16px; font-weight:700; margin-left:2px; }
+.local-rate { font-size:11.5px; color:var(--breezy-muted); font-weight:400; }
+.local-rate b { font-size:12px; font-weight:500; margin-left:2px; }
+
 /* P1 高矩形圆角色块条内字 */
 .tile-bar { display:flex; width:100%; height:44px; gap:4px; }
 .tile {

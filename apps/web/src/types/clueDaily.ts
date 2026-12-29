@@ -49,6 +49,7 @@ export interface DailyCounts {
   due_soon: number;
   cumulative: number;
   verified: number;
+  linked_verified?: number;
   received: number;
 }
 

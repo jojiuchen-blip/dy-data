@@ -192,6 +192,32 @@ def test_invalid_contact_held_and_total_failure_blocks():
         sms.resolve(fake, {"1": {"b"}})
 
 
+def test_regional_report_separates_report_day_and_cohorts():
+    path = config.PATHS["gz"][0]
+    counts = dict.fromkeys(
+        "assigned asof_followed asof_pending todo due_soon numerator denominator cumulative".split(), 0
+    )
+    counts.update(region=path, received=100, verified=8, linked_verified=13)
+    report = dict(
+        snapshot_at="2027-01-01T09:30:00+08:00", activity_date="2026-12-31",
+        ranking_date="2026-12-30", regions=[counts], stores=[],
+    )
+    html = posters.area_html(report, path, "负责人甲", {})
+    assert "2027-01-01 日报" in html
+    assert "12月31日下发" in html and "12月30日下发" in html
+    assert "参考" not in html and "两列跟进率" not in html
+    import re
+    headers = re.sub(r"<[^>]+>", "", html.split("<thead>")[1].split("</thead>")[0])
+    assert headers.endswith("24小时跟进率（考核）累计跟进率线索自店核销率（考核）线索核销率")
+    notes = html.split('<div class="area-notes">')[1].split('<p class="scope">')[0]
+    assert notes.count("<p>") == 2 and "本区接收" not in notes
+    assert "门店只计本店核销，区域只计接收后在本区核销" in notes
+    assert "不限门店或区域" in notes
+    assert "<strong>8.0%</strong>" in html and "<strong>13.0%</strong>" in html
+    counts.update(received=0, verified=0, linked_verified=0)
+    assert "<strong>—</strong>" in posters.area_html(report, path, "负责人甲", {})
+
+
 def test_strict_path_and_no_cross_group_name():
     path = config.PATHS["gz"][0]
     counts = dict.fromkeys(
@@ -470,3 +496,19 @@ def test_surge_preview_uses_same_elapsed_minutes_and_formal_message(monkeypatch,
     note, message = business.preview_surge(stamp)
     assert "不会推送" in note and "触发后消息模板（示意）" in message
     assert business.surge(DAY) == []
+
+
+def test_same_day_order_rate_keeps_refunds_without_reinstating_net_volume():
+    stores = SimpleNamespace(resolve=lambda _: None, labels={})
+    orders = {key: dict(create_order_time=10, pay_time=11, receipt_amount=200) for key in ("a", "b", "c")}
+    events = [
+        dict(verify_id=cert, certificate_id=cert, status="2" if cert == "void" else "1",
+             sku={"sku_id": next(iter(PRODUCTS))}, verify_time=12,
+             amount=dict(coupon_pay_amount=200, platform_discount_amount=0))
+        for cert in ("returned", "second", "used", "void")
+    ]
+    links = {"returned": ("a", "301", 14), "second": ("a", "301", 15),
+             "used": ("b", "401", 0), "void": ("c", "301", 16)}
+    result = sales.summarize(orders, events, links, stores, 0, 20)
+    assert (result["same"], result["n"]) == (2, 3)
+    assert (result["verified"], result["coupons"], result["redeemed"]) == (1, 1, 200)

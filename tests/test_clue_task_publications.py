@@ -100,7 +100,7 @@ def test_new_publication_remains_readable_by_frozen_old_resolver_and_sql(db_sess
     # product-type-v2 check, against the freshly published candidate head.
     assert old_clue.resolve_publication(db_session, "clue-overview").id == clue_id
     header = db_session.scalar(select(runs.c.stats_json).where(runs.c.id == clue_id))
-    assert header["contract_version"] == "product-type-v2" and header["task_metrics_contract"] == "clue-task-v4"
+    assert header["contract_version"] == "product-type-v2" and header["task_metrics_contract"] == "clue-task-v5"
     old_view = old_clue.read(db_session, clue_id, {})
     assert old_view["total_clues"] == 7 and old_view["verified_count"] == 1
     assert old_view["follow_rate"] == 0.1429
@@ -139,7 +139,7 @@ def board_client(db_session, monkeypatch):
 
 
 @pytest.mark.parametrize("scope,follow_den,any_num,fast_num,verify_den,verify_num,volume", [
-    ("all", 6, 2, 1, 7, 3, 6), ("jingcheng", 5, 1, 0, 6, 2, 5), ("byd", 1, 1, 1, 1, 1, 1),
+    ("all", 6, 2, 1, 7, 4, 6), ("jingcheng", 5, 1, 0, 6, 3, 5), ("byd", 1, 1, 1, 1, 1, 1),
 ])
 def test_normal_api_boards_share_task_counts_for_all_three_scopes(
     board_client, scope, follow_den, any_num, fast_num, verify_den, verify_num, volume,
@@ -295,7 +295,7 @@ def test_default_export_preserves_follow_headers_and_shared_denominator_order(bo
         "periodStart": "2026-11-17", "periodEnd": "2026-11-26", "levels": "store"})
     assert response.status_code == 200, response.text[:200]
     workbook = load_workbook(BytesIO(response.content))
-    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索核销率排行（考核）", "订单核销率排行（非考核）"]
+    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索自店核销率排行（考核）", "线索核销率排行（参考）", "订单核销率排行（非考核）"]
     sheet = workbook.worksheets[1]
     rows = list(sheet.values)
     header_at = next(index for index, row in enumerate(rows) if row[0] == "排名")

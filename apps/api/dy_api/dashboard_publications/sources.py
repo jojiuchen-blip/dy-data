@@ -96,7 +96,7 @@ MODULE_CONTRACT_VERSIONS = {
     "clue-overview": "product-type-v2",
     "settlement": "commission-product-type-v5-monthly-ranking",
 }
-TASK_METRICS_CONTRACT_VERSIONS = {"clue-overview": "clue-task-v4", "douyin-ranking": "clue-task-v2"}
+TASK_METRICS_CONTRACT_VERSIONS = {"clue-overview": "clue-task-v5", "douyin-ranking": "clue-task-v3"}
 
 
 def effective_organization_version(session: Session, cutoff: datetime) -> tuple[str, str | None]:
@@ -167,6 +167,7 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
         # Calculation change only: keep archived publications and their wire contract readable.
         from ..clue_task_metrics import TASK_METRIC_VERSION
         payload["task_metric_calculation"] = TASK_METRIC_VERSION
+        payload["management_verification"] = "in-scope-since-receipt-v1"
         if module == "clue-overview":
             payload["wecom_sales_population"] = "national-v2"
             payload["wecom_distribution"] = "assigned-orders-v1"

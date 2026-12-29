@@ -30,7 +30,7 @@ from apps.api.dy_api.ranking_snapshots import DEFINITIONS
 
 RANKING_LEVELS = {"group", "service_center", "district", "area", "store"}
 RANKING_SORT_FIELDS = {"order_count", "order_average", "follow_24h_rate", "follow_any_rate",
-                       "verification_rate", "self_store_verification_count"}
+                       "verification_rate", "linked_verification_rate", "self_store_verification_count"}
 
 
 @dataclass
@@ -51,6 +51,7 @@ class _StoreFacts:
     follow_numerator: int = 0
     follow_denominator: int = 0
     verification_numerator: int = 0
+    linked_verification_numerator: int = 0
     verification_denominator: int = 0
     self_store_verification_count: int = 0
 
@@ -274,10 +275,14 @@ def _load_clue_metrics(
                 target.follow_any_numerator += task.follow_any_numerator
                 target.follow_any_denominator += task.follow_denominator
                 target.verification_numerator += credit.verification_numerator
+                target.linked_verification_numerator += task.linked_verification_numerator
                 target.verification_denominator += task.verification_denominator
-                coverage[None].include(task, credit)
+                coverage[None].include(task, credit, in_scope=facts_by_store.__contains__)
                 if level != "store":
-                    coverage[_store_group_key(target, level)[0]].include(task, credit)
+                    key = _store_group_key(target, level)[0]
+                    coverage[key].include(task, credit, in_scope=lambda sid: (
+                        sid in facts_by_store and _store_group_key(facts_by_store[sid], level)[0] == key
+                    ))
             target.follow_action_numerator += legacy[row.assignment_round_id].follow_action_numerator
             target.follow_action_denominator += legacy[row.assignment_round_id].follow_action_denominator
     # Candidate orders are bounded by actual verification time, while the
@@ -364,6 +369,7 @@ def build_douyin_ranking_report(
                 "follow_numerator": 0,
                 "follow_denominator": 0,
                 "verification_numerator": 0,
+                "linked_verification_numerator": 0,
                 "verification_denominator": 0,
                 "self_store_verification_count": 0,
                 "store_ids": [],
@@ -378,6 +384,7 @@ def build_douyin_ranking_report(
         item["follow_numerator"] += row.follow_numerator
         item["follow_denominator"] += row.follow_denominator
         item["verification_numerator"] += row.verification_numerator
+        item["linked_verification_numerator"] += row.linked_verification_numerator
         item["verification_denominator"] += row.verification_denominator
         item["self_store_verification_count"] += row.self_store_verification_count
         item["store_ids"].append(row.store_id)
@@ -392,6 +399,7 @@ def build_douyin_ranking_report(
         item["follow_action_rate"] = _rate(item["follow_action_numerator"], item["follow_action_denominator"])
         item["follow_24h_rate"] = _rate(item["follow_numerator"], item["follow_denominator"])
         item["verification_rate"] = _rate(item["verification_numerator"], item["verification_denominator"])
+        item["linked_verification_rate"] = _rate(item["linked_verification_numerator"], item["verification_denominator"])
         item.pop("store_ids", None)
         rows.append(item)
     reverse = sort_order.strip().upper() != "ASC"
@@ -410,6 +418,7 @@ def build_douyin_ranking_report(
         "follow_numerator": sum(item["follow_numerator"] for item in rows),
         "follow_denominator": sum(item["follow_denominator"] for item in rows),
         "verification_numerator": sum(item["verification_numerator"] for item in rows),
+        "linked_verification_numerator": sum(item["linked_verification_numerator"] for item in rows),
         "verification_denominator": sum(item["verification_denominator"] for item in rows),
         "self_store_verification_count": sum(item["self_store_verification_count"] for item in rows),
     }
@@ -420,6 +429,7 @@ def build_douyin_ranking_report(
     totals["follow_action_rate"] = _rate(totals["follow_action_numerator"], totals["follow_action_denominator"])
     totals["follow_24h_rate"] = _rate(totals["follow_numerator"], totals["follow_denominator"])
     totals["verification_rate"] = _rate(totals["verification_numerator"], totals["verification_denominator"])
+    totals["linked_verification_rate"] = _rate(totals["linked_verification_numerator"], totals["verification_denominator"])
     return {
         "period_start": period_start,
         "period_end": period_end,

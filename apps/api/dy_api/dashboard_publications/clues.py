@@ -21,7 +21,7 @@ from ..clue_product_scope import scope_predicate
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 VISIBLE_START = datetime(2026, 9, 1, tzinfo=SHANGHAI)
 TASK_FIELDS = ("follow_24h_numerator", "follow_any_numerator", "follow_denominator",
-               "verification_numerator", "verification_denominator")
+               "verification_numerator", "linked_verification_numerator", "verification_denominator")
 rounds = Table(
     "dashboard_publication_clue_rounds", metadata,
     Column("publication_id", String(64), ForeignKey("dashboard_publication_runs.id", ondelete="CASCADE"), primary_key=True),
@@ -252,15 +252,24 @@ def read(session: Session, publication_id: str, filters: dict[str, Any], *,
             "follow_success_rate": ratio(row["successful_follow_clue"]), "verified_count": row["self_store_verified_clue"],
             "self_store_verify_rate": ratio(row["self_store_verified_clue"]), "pending_reassign_count": row["pending_reassign_clue"],
             **dict.fromkeys((*TASK_FIELDS, "received_task_count", "follow_24h_rate", "follow_any_rate",
-                            "verification_rate", "self_store_verification_count"), None)}
+                            "verification_rate", "linked_verification_rate", "self_store_verification_count"), None)}
     store_view = filters.get("store_view") or filters.get("assigned_store_id") not in (None, "", "all")
-    measures = aggregate_tasks(rounds.c, store=bool(store_view))
+    actual = self_store_verifications.c
+    redeemed = select(1).select_from(self_store_verifications).where(
+        actual.publication_id == publication_id, actual.order_id == rounds.c.order_id,
+        func.coalesce(actual.last_verified_at, actual.verified_at) >= rounds.c.assigned_at,
+    )
+    for key in ("organization_store_ids", "scope_store_ids"):
+        if filters.get(key) is not None:
+            redeemed = redeemed.where(actual.store_id.in_(filters[key]))
+    measures = aggregate_tasks(rounds.c, store=bool(store_view), verified_in_scope=redeemed.exists())
     metrics = dict(session.execute(select(*(value.label(field) for field, value in measures.items()),
         func.count().label("received_task_count")).where(*clauses)).mappings().one())
     metrics = {key: int(value) for key, value in metrics.items()}
     ratio = lambda numerator, denominator: round(numerator / denominator, 6) if denominator else None
     rates = {"follow_24h_rate": ratio(metrics["follow_24h_numerator"], metrics["follow_denominator"]),
         "follow_any_rate": ratio(metrics["follow_any_numerator"], metrics["follow_denominator"]),
+        "linked_verification_rate": ratio(metrics["linked_verification_numerator"], metrics["verification_denominator"]),
         "verification_rate": ratio(metrics["verification_numerator"], metrics["verification_denominator"])}
     return {"total_clues": total, "active_clues": row["active_clue"], "follow_rate": rates["follow_any_rate"] or 0,
             "follow_success_rate": round(row["successful_follow_clue"] / total, 4) if total else 0,

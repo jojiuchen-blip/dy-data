@@ -46,6 +46,7 @@ function mailRows(stores: DailyStore[]) {
     actual: `${store.actions} / ${store.tasks}`,
     cumulative: ratio(store.cumulative, store.denominator),
     verification: ratio(store.verified, store.received),
+    linkedVerification: ratio(store.linked_verified, store.received),
     breakdown: [store.waiting_first, store.waiting_more, store.waiting_contact].join(" / "),
   }));
 }

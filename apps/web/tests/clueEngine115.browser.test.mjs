@@ -109,7 +109,7 @@ for (const width of [1440, 390]) {
     let mode = "current";
     const published = (data) => {
       const result = payload(data, true);
-      result.meta.publication.taskMetricsContract = mode === "warming" ? null : "clue-task-v4";
+      result.meta.publication.taskMetricsContract = mode === "warming" ? null : "clue-task-v5";
       result.meta.publication.status = mode === "warming" ? "refreshing" : "available";
       return result;
     };
@@ -178,8 +178,8 @@ test("old store sees ended task as read-only with per-round verification attribu
   await modal.getByText("本轮已结束，仅可查看跟进历史。", { exact: true }).waitFor();
   const verification = modal.getByRole("region", { name: "第0轮核销明细", exact: true });
   await verification.getByText("2026-11-18 09:30", { exact: true }).waitFor();
-  assert.match(await verification.innerText(), /原承接门店.*核销前有效跟进\s*是.*计入本轮门店线索核销率\s*是.*补计轮次\s*第0轮/s);
-  assert.match(await modal.getByRole("region", { name: "第1轮核销明细", exact: true }).innerText(), /跨店核销、关单后核销.*计入本轮门店线索核销率\s*否/s);
+  assert.match(await verification.innerText(), /原承接门店.*核销前有效跟进\s*是.*计入本轮门店线索自店核销率\s*是.*补计轮次\s*第0轮/s);
+  assert.match(await modal.getByRole("region", { name: "第1轮核销明细", exact: true }).innerText(), /跨店核销、关单后核销.*计入本轮门店线索自店核销率\s*否/s);
   assert.equal(await modal.getByRole("button", { name: "保存本次跟进" }).count(), 0);
   assert.equal(await modal.getByRole("button", { name: "删除跟进历史" }).count(), 0);
   await mkdir(evidenceDir, { recursive: true });
@@ -206,7 +206,7 @@ for (const width of [1440, 921, 390]) {
         : url.pathname.endsWith("/clues/overview") ? overview : null;
       if (!data) return false;
       const result = payload(data, true);
-      result.meta.publication.taskMetricsContract = "clue-task-v4";
+      result.meta.publication.taskMetricsContract = "clue-task-v5";
       await route.fulfill({ json: result });
       return true;
     });

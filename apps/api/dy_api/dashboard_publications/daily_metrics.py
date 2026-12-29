@@ -2,9 +2,11 @@
 from collections import Counter, defaultdict
 from datetime import timedelta
 
+from .metric_scope import verified_stores
+
 DAY = timedelta(days=1)
 MEASURES = ("numerator", "denominator", "cumulative", "month_numerator", "month_denominator",
-            "month_cumulative", "received", "verified")
+            "month_cumulative", "received", "verified", "linked_verified")
 
 
 class DailyCoverage:
@@ -22,7 +24,10 @@ class DailyCoverage:
 
         if snapshot and end - 30 * DAY <= at:
             add("received", fact.verification_denominator)
-            add("verified", flags.verification_numerator)
+            add("linked_verified", fact.linked_verification_numerator)
+            if fact.verification_denominator:
+                for actual in verified_stores(fact):
+                    self._orders[fact.order_id]["routes"].add((fact.store_id, actual))
         if at >= end - DAY or not fact.follow_denominator:
             return
         if end - 2 * DAY <= at:
@@ -34,20 +39,38 @@ class DailyCoverage:
             add("month_numerator", flags.management_follow_24h)
             add("month_cumulative", fact.follow_any_numerator)
 
-    def buckets(self):
+    def buckets(self, roster):
         counts = defaultdict(Counter)
+        routes = Counter()
         for measures in self._orders.values():
             for key, stores in measures.items():
-                counts[tuple(sorted(stores))][key] += 1
-        return [[list(stores), dict(row)] for stores, row in sorted(counts.items())]
+                if key == "routes":
+                    # Preserve paired endpoints across transfers. Independent sets
+                    # would wrongly credit a shop that received only AFTER redemption.
+                    routes[tuple(sorted(stores))] += 1
+                else:
+                    counts[tuple(sorted(stores))][key] += 1
+        result = [[list(stores), dict(row)] for stores, row in sorted(counts.items())]
+        for pairs, count in sorted(routes.items()):
+            paths = [[source, dest, roster.get(dest, ("", ""))[1]] for source, dest in pairs]
+            result.append([sorted({src for src, _ in pairs}), {"verified": count}, paths])
+        return result
 
 
-def scoped_counts(rows, coverage):
+def scoped_counts(rows, coverage, *, path=None, allowed=None):
     if coverage is None:
         return {}
     visible = {row["store_id"] for row in rows}
     counts = Counter(dict.fromkeys(MEASURES, 0))
-    for stores, measures in coverage:
-        if not visible.isdisjoint(stores):
-            counts.update(measures)
+    for stores, measures, *route in coverage:
+        if visible.isdisjoint(stores):
+            continue
+        # Older editions only have two fields and retain their original credit.
+        if route and not any(
+            source in visible and (allowed is None or dest in allowed)
+            and (path is None or bool(path) and (region == path or region.startswith(path + " / ")))
+            for source, dest, region in route[0]
+        ):
+            continue
+        counts.update(measures)
     return dict(counts)

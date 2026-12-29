@@ -93,7 +93,7 @@ def test_management_boundary_cross_area_and_single_sale_credit(db_session):
     assert rows["Area A"]["follow_numerator"] == 0
     assert rows["Area B"]["follow_numerator"] == 1
     assert rows["Area A"]["verification_numerator"] == 1
-    assert rows["Area B"]["verification_numerator"] == 0
+    assert rows["Area B"]["verification_numerator"] == 1
     assert area["totals"]["follow_denominator"] == area["totals"]["follow_numerator"] == 1
     assert area["totals"]["verification_numerator"] == 1
     assert area["totals"]["self_store_verification_count"] == 2
@@ -145,3 +145,82 @@ def test_daily_dedup_recomputes_local_credit_and_keeps_original_clock(db_session
     assert both["total"] == both["centers"]["M"] == {"leads": 1, "followed": 1}
     assert both["districts"]["M / X"] == {"leads": 1, "followed": 0}
     assert both["districts"]["M / Y"] == {"leads": 1, "followed": 1}
+
+
+def test_jurisdiction_credit_uses_both_endpoints_time_and_effective_events(db_session):
+    from sqlalchemy import update
+    from apps.api.dy_api.models import RawDouyinOrderCoupon
+    from apps.api.dy_api.ranking_schema_v1 import org_history
+
+    s = db_session
+    seed_dimensions(s)
+    s.execute(update(org_history).where(org_history.c.store_id == "B").values(
+        district_key="district-A", district_name="District A"))
+    for oid in ("other-area", "other-district", "pre", "reversal", "same-store-later"):
+        _order(s, oid)
+        _task(s, "t-"+oid, order_id=oid, hour=8)
+    _verify(s, "cross", order_id="other-area", store="B", hour=9)
+    _verify(s, "second", order_id="other-area", store="B", hour=10)
+    _verify(s, "far", order_id="other-district", store="C", hour=10)
+    _verify(s, "earlier", order_id="pre", store="B", hour=7)
+    _verify(s, "void", order_id="reversal", store="B", hour=11, cancel_hour=12)
+    _verify(s, "pre-first", order_id="same-store-later", store="B", hour=6)
+    _verify(s, "post-last", order_id="same-store-later", store="B", hour=9)
+    s.flush()
+    # A completed refund alone never reverses a real verification.
+    s.execute(update(RawDouyinOrderCoupon).where(RawDouyinOrderCoupon.order_id == "other-area")
+              .values(coupon_status_normalized="refunded", coupon_refund_time=AT+timedelta(hours=15)))
+    s.commit()
+    pubs = freeze_both(s)
+
+    def report(level, **kwargs):
+        return ranking.read_report(s, pubs["douyin-ranking"].id, period_start=AT,
+                                   period_end=AT+timedelta(hours=9), level=level, **kwargs)
+
+    for level, name, expected in (("store", "Store A", 0), ("area", "Area A", 0),
+                                  ("district", "District A", 2), ("service_center", "Center", 3)):
+        data = report(level)
+        row = next(r for r in data["rows"] if r["name"] == name)
+        assert (row["verification_numerator"],row["verification_denominator"]) == (expected,5)
+        assert row["linked_verification_numerator"] == 4
+        assert row["linked_verification_rate"] == .8
+        assert data["totals"]["linked_verification_numerator"] == 4
+        assert data["totals"]["verification_numerator"] == 3
+        assert data["totals"]["verification_denominator"] == 5
+    assert report("area", district_name="District A")["totals"]["verification_numerator"] == 2
+    assert report("district", scope_store_ids=("A",))["totals"]["verification_numerator"] == 0
+    for visible, expected in [(("A",),0), (("A","B"),2), (("A","B","C"),3)]:
+        summary = clues.read(s, pubs["clue-overview"].id, {"organization_store_ids":visible})
+        assert summary["linked_verification_rate"] == .8
+        assert (summary["verification_numerator"],summary["verification_denominator"]) == (expected,5)
+
+
+def test_daily_management_includes_a_different_store_but_never_leaks_outside_scope(db_session):
+    from apps.api.dy_api.clue_daily import scoped_content, mail_summary
+    from apps.api.dy_api.models import DimStorePoiMapping, DimStoreOrgAssignment
+    from sqlalchemy import update
+    from test_clue_daily_operations import _ready, _publish
+    from test_clue_daily import MIDNIGHT
+
+    s = db_session
+    _ready(s)
+    s.add_all(DimStorePoiMapping(store_id=x, poi_id="poi-"+x) for x in "ABC")
+    s.execute(update(DimStoreOrgAssignment).where(DimStoreOrgAssignment.service_store_code=="C")
+              .values(area_name="二区", district_name="另一个大区"))
+    h = int((MIDNIGHT - AT).total_seconds() / 3600)
+    for key, shop, when in (("near", "B", h-1), ("far", "C", h-2), ("early", "B", h-26)):
+        _order(s, key)
+        _task(s, "t-"+key, order_id=key, store="A", hour=h-24)
+        _verify(s, "v-"+key, order_id=key, store=shop, hour=when)
+    data = _publish(s).content
+    assert data["total"]["verified"] == data["centers"][0]["verified"] == 2
+    for tier in ("stores", "regions", "districts", "centers"):
+        assert next(r for r in data[tier] if r["received"])["linked_verified"] == 3
+    assert scoped_content(data, ["A"])["total"]["linked_verified"] == 3
+    assert next(r for r in data["regions"] if r["received"])["verified"] == 1
+    assert next(r for r in data["districts"] if r["received"])["verified"] == 1
+    assert next(r for r in data["stores"] if r["store_id"] == "A")["verified"] == 0
+    assert mail_summary(data["stores"], data["metric_store_counts"])["total"]["verified"] == 2
+    assert scoped_content(data, ["A"])["total"]["verified"] == 0
+    assert scoped_content(data, ["A","B"])["total"]["verified"] == 1
+    assert scoped_content(data, ["B","C"])["total"]["verified"] == 0

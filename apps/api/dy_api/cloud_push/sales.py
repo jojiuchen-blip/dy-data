@@ -75,6 +75,7 @@ def summarize(orders, records, links, stores, start, end, payment_end=None):
             raise DataError("未知核销状态")
         active[str(v["verify_id"])] = v
     verified = set()
+    redeemed_orders = set()
     valid = {}
     missing = 0
     for vid, v in active.items():
@@ -86,6 +87,8 @@ def summarize(orders, records, links, stores, start, end, payment_end=None):
         link = links.get(cert)
         if link:
             oid, status = link[:2]
+            # A post-redemption refund affects net volume, never the cohort conversion.
+            redeemed_orders.add(oid)
             if status == "301":
                 if len(link) < 3 or link[2] < end:
                     continue
@@ -123,7 +126,7 @@ def summarize(orders, records, links, stores, start, end, payment_end=None):
         coupons=len(valid),
         redeemed=sum(valid.values()),
         unmatched=missing,
-        same=len(verified & deals.keys()),
+        same=len(redeemed_orders & deals.keys()),
     )
 
 

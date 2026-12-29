@@ -16,7 +16,7 @@ from apps.api.dy_api.ranking_snapshots import (
 
 FIELDS = ("order_count", "order_verification_numerator", "follow_numerator", "follow_denominator", "follow_any_numerator",
     "follow_any_denominator", "follow_action_numerator", "follow_action_denominator",
-    "verification_numerator", "verification_denominator", "self_store_verification_count")
+    "verification_numerator", "linked_verification_numerator", "verification_denominator", "self_store_verification_count")
 
 
 def _finish(item):
@@ -32,6 +32,7 @@ def _finish(item):
         ("follow_any_rate", "follow_any_numerator", "follow_any_denominator"),
         ("follow_action_rate", "follow_action_numerator", "follow_action_denominator"),
         ("follow_24h_rate", "follow_numerator", "follow_denominator"),
+        ("linked_verification_rate", "linked_verification_numerator", "verification_denominator"),
         ("verification_rate", "verification_numerator", "verification_denominator")):
         item[result] = round(item[numerator] / item[denominator], 6) if item[denominator] else None
     return item
@@ -52,7 +53,7 @@ def read_report(
     facts to organization groups before any rows are materialized in Python.
     """
     if level not in LEVEL_FIELDS or sort_by not in {"order_count", "order_average", "order_verification_rate", "follow_24h_rate",
-            "follow_any_rate", "verification_rate", "self_store_verification_count"}:
+            "follow_any_rate", "verification_rate", "linked_verification_rate", "self_store_verification_count"}:
         raise ValueError("invalid level or sort")
     if page < 1 or (page_size is not None and page_size < 1):
         raise ValueError("invalid pagination")
@@ -137,9 +138,9 @@ def read_report(
         # Task facts are additive. Their reader needs neither a responsibility
         # window sort nor legacy columns in its materialized cohort.
         round_query = select(*(rounds.c[field] for field in (
-            "order_id", "store_id", "mapping_version", "lead_key", "first_assignment_changed", "follow_any",
+            "order_id", "store_id", "mapping_version", "assigned_at", "lead_key", "first_assignment_changed", "follow_any",
             "management_follow_24h", "task_follow_24h_numerator", "task_follow_any_numerator", "task_verification_numerator",
-            "follow_denominator", "verification_denominator", "task_under_observation")))
+            "follow_denominator", "verification_denominator", "linked_verification_numerator", "task_under_observation")))
     selected_rounds = round_query.where(rounds.c.publication_id == publication_id,
         rounds.c.assigned_at >= start, rounds.c.assigned_at < end,
         scope_predicate(product_scope, rounds.c.is_jingcheng)).cte("selected_rounds")
@@ -162,8 +163,23 @@ def read_report(
             selected_rounds.c.min_version == selected_rounds.c.max_version)
         task_fragments = (follow_fragment, self_fragment)
     else:
-        def scoped_counts(store):
-            values = aggregate_tasks(selected_rounds.c, store=store, ranking=True)
+        def scoped_counts(store, *, total=False):
+            # Bind both shops to the same historical roster. EXISTS never
+            # multiplies the assignment or follow denominators on multi-coupon orders.
+            actual_org = organizations.alias("redeeming_org")
+            actual = self_store_verifications.c
+            probe = select(1).select_from(self_store_verifications.join(actual_org, and_(
+                actual_org.c.publication_id == actual.publication_id,
+                actual_org.c.store_id == actual.store_id,
+            ))).where(
+                actual.publication_id == publication_id, actual.order_id == selected_rounds.c.order_id,
+                actual_org.c.mapping_version == selected_rounds.c.mapping_version,
+                func.coalesce(actual.last_verified_at, actual.verified_at) >= selected_rounds.c.assigned_at,
+            )
+            if not total:
+                probe = probe.where(actual_org.c[key_field] == responsibility_org.c[key_field])
+            verified = filtered(probe, actual_org).correlate(selected_rounds, responsibility_org).exists()
+            values = aggregate_tasks(selected_rounds.c, store=store, ranking=True, verified_in_scope=verified)
             values["follow_numerator"] = values.pop("follow_24h_numerator")
             values["follow_any_denominator"] = values["follow_denominator"]
             return values
@@ -196,7 +212,7 @@ def read_report(
     if not legacy_contract:
         # An order may cross multiple areas. Count once across the *filtered*
         # union, not once per child or per visible page.
-        statements.append(filtered(quality_statement("scope", responsibility_source, scoped_counts(False)),
+        statements.append(filtered(quality_statement("scope", responsibility_source, scoped_counts(False, total=True)),
                                    responsibility_org))
 
     national = not legacy_contract and national_sales_scope(
@@ -281,7 +297,7 @@ def read_report(
                 "order_verification_denominator", "follow_24h_rate", "follow_any_rate", "verification_rate",
                 "self_store_verification_count", "follow_numerator", "follow_denominator",
                 "follow_any_numerator", "follow_any_denominator", "verification_numerator",
-                "verification_denominator"), None))
+                "verification_denominator", "linked_verification_rate", "linked_verification_numerator"), None))
         rows = sort_ranking_rows(rows, sort_by, sort_order)
     return dict(period_start=period_start, period_end=period_end - timedelta(days=1), level=level,
         total=len(rows), page=page, page_size=page_size,

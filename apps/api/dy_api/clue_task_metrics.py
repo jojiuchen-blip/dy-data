@@ -110,6 +110,7 @@ class ClueTaskMetric:
     first_valid_follow_at: datetime | None = None
     reporting_due: datetime | None = None
     reporting_protection: datetime | None = None
+    linked_verification_numerator: int = 0
 
     @property
     def product_scope(self) -> str:
@@ -159,6 +160,7 @@ class SelfStoreVerification:
     business_date: date
     product_type: str | None = None
     is_jingcheng: bool = False
+    last_verified_at: datetime | None = None
 
     @property
     def product_scope(self) -> str:
@@ -428,6 +430,7 @@ def _evaluate_order(
             follow_24h_numerator=int(bool(denominator and credited_24h)),
             follow_any_numerator=int(bool(denominator and credited)), follow_denominator=denominator,
             verification_numerator=int(any(item.counts_for_store_verification_rate for item in detail)),
+            linked_verification_numerator=int(bool(events)),
             verification_denominator=1, verification_facts=detail, reason_code=reason,
             deadline=deadline, terminal_kind=terminal_kind, terminal_at=terminal_at,
             under_observation=under_observation,
@@ -509,12 +512,17 @@ def load_self_store_verifications(
     result = []
     for order_id in requested:
         product = products[order_id]
-        for event in _first_per_store(events.get(order_id, ())):
+        # Sorted effective events. The latest proves whether ANY coupon was redeemed
+        # after a given receipt. The first remains the only store-volume event.
+        actual = events.get(order_id, ())
+        last = {e.store_id: e.verified_at for e in actual}
+        for event in _first_per_store(actual):
             if not event.store_id:
                 continue
             result.append(SelfStoreVerification(
                 store_id=event.store_id, order_id=order_id, verify_id=event.verify_id,
                 verified_at=event.verified_at, business_date=event.verified_at.astimezone(SHANGHAI).date(),
+                last_verified_at=last[event.store_id],
                 product_type=product.product_type, is_jingcheng=product.is_jingcheng,
             ))
     return tuple(sorted(result, key=lambda item: (item.verified_at, item.store_id, item.order_id)))

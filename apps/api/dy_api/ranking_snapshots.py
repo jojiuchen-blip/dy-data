@@ -27,11 +27,11 @@ from apps.api.dy_api.clue_product_scope import PRODUCT_SCOPE_LABELS, scope_predi
 from apps.api.dy_api.clue_task_metrics import load_clue_task_facts, load_self_store_verifications
 from apps.api.dy_api.ranking_legacy_followup import LEGACY_DEFINITIONS, bulk_evaluate_legacy_ranking_followup
 
-from .dashboard_publications.metric_scope import SCOPE_DEFINITIONS, Coverage, report_flags
+from .dashboard_publications.metric_scope import SCOPE_DEFINITIONS, Coverage, report_flags, verified_stores
 from .clue_task_metrics_sources import load_effective_verifications
 
 
-METRIC_VERSION = "douyin-ranking-clue-task-v2-scope-v1"
+METRIC_VERSION = "douyin-ranking-clue-task-v3-scope-v2"
 
 
 
@@ -335,7 +335,9 @@ def calculate_snapshot(
             quality["follow_rounds_under_observation"] += 1
         add("self_verification", row.assignment_round_id, row.assigned_store_id, version, at,
             flags[row.assignment_round_id].verification_numerator, metric.verification_denominator,
-            {"order_id": row.order_id, "round_ids": [row.assignment_round_id]})
+            {"order_id": row.order_id, "round_ids": [row.assignment_round_id],
+             "linked": metric.linked_verification_numerator,
+             "redeeming_stores": sorted(verified_stores(metric))})
     conflicts = sum(len(versions) > 1 for versions in responsibility_versions.values())
     if conflicts:
         quality["conflicting_responsibility_versions"] += conflicts
@@ -407,7 +409,7 @@ def read_snapshot_report(
 ) -> dict[str, Any]:
     """Aggregate only authorized frozen store fragments, then rank and paginate."""
     if level not in LEVEL_FIELDS or sort_by not in {"order_count", "order_average", "follow_24h_rate",
-            "follow_any_rate", "verification_rate", "order_verification_rate", "self_store_verification_count"}:
+            "follow_any_rate", "verification_rate", "linked_verification_rate", "order_verification_rate", "self_store_verification_count"}:
         raise ValueError("invalid level or sort")
     query = select(runs).where(runs.c.metric_version == metric_version(product_scope), runs.c.status == "success", runs.c.period_start == utc(period_start),
                                runs.c.period_end == utc(period_end))
@@ -428,10 +430,12 @@ def read_snapshot_report(
     lead_metrics = ("follow_any", "follow_24h", "self_verification")
     keys = ("mapping_version", "store_id", "metric_key", "numerator", "denominator")
     facts = union_all(
-        select(*(snapshots.c[k] for k in keys), literal(None).label("order_id"), literal(0).label("timely"))
+        select(*(snapshots.c[k] for k in keys), literal(None).label("order_id"), literal(0).label("timely"),
+               literal(None).label("redeeming_stores"), literal(0).label("linked"))
         .where(snapshots.c.run_id == run["run_id"], snapshots.c.metric_key.not_in(lead_metrics)),
         select(*(samples.c[k] for k in keys), samples.c.evidence_json["order_id"].as_string(),
-               samples.c.evidence_json["management_follow_24h"].as_integer())
+               samples.c.evidence_json["management_follow_24h"].as_integer(),
+               samples.c.evidence_json["redeeming_stores"].as_string(), samples.c.evidence_json["linked"].as_integer())
         .select_from(samples.join(snapshots, and_(
             samples.c.run_id == snapshots.c.run_id, samples.c.mapping_version == snapshots.c.mapping_version,
             samples.c.store_id == snapshots.c.store_id, samples.c.metric_key == snapshots.c.metric_key)))
@@ -440,21 +444,29 @@ def read_snapshot_report(
     ).subquery()
     query = select(facts, roster).join(roster,
         (facts.c.mapping_version == roster.c.mapping_version) & (facts.c.store_id == roster.c.store_id))
+    key_field, name_field = LEVEL_FIELDS[level]
+    # The frozen redeeming store need not have received a lead or made a sale.
+    versions = select(snapshots.c.mapping_version).where(snapshots.c.run_id == run["run_id"]).distinct()
+    members = select(roster.c.mapping_version, roster.c.store_id, roster.c[key_field].label("scope_key")).where(
+        roster.c.mapping_version.in_(versions))
     if scope_store_ids is not None:
         query = query.where(facts.c.store_id.in_(scope_store_ids))
+        members = members.where(roster.c.store_id.in_(scope_store_ids))
     for column, value in [(roster.c.group_name, group_name), (roster.c.service_center_name, service_center_name),
                           (roster.c.district_name, district_name), (roster.c.area_name, area_name),
                           (roster.c.store_id, store_id)]:
         if value:
             query = query.where(column == value)
+            members = members.where(column == value)
+    scope_keys = {(r.mapping_version, r.store_id): r.scope_key
+                  for r in _limited_rows(session, members, MAX_ORG_HISTORY_ROWS)}
     grouped = {}
-    fields = ("order_count", "order_verification_numerator", "follow_numerator", "follow_denominator", "follow_any_numerator", "follow_any_denominator", "follow_action_numerator", "follow_action_denominator", "verification_numerator", "verification_denominator", "self_store_verification_count")
+    fields = ("order_count", "order_verification_numerator", "follow_numerator", "follow_denominator", "follow_any_numerator", "follow_any_denominator", "follow_action_numerator", "follow_action_denominator", "verification_numerator", "linked_verification_numerator", "verification_denominator", "self_store_verification_count")
 
     def empty(key: str, name: str) -> dict:
         return {"key": key, "name": name, "_stores": set(), "_coverage": Coverage(), "_has_follow_any": False, **dict.fromkeys(fields, 0)}
 
     totals = empty("all", "合计")
-    key_field, name_field = LEVEL_FIELDS[level]
     for row in _limited_rows(session, query, MAX_REPORT_ROWS, mappings=True):
         key = row[key_field] or "unmapped:" + level
         item = grouped.setdefault(key, empty(key, row[name_field] or "未映射组织"))
@@ -468,8 +480,14 @@ def read_snapshot_report(
                 if metric == "self_verification":
                     if row["denominator"]:
                         coverage.received.add(order_id)
-                    if row["numerator"]:
-                        coverage.verified.add(order_id)
+                        if row["linked"]:
+                            coverage.linked.add(order_id)
+                    stores = json.loads(row["redeeming_stores"] or "[]")
+                    for actual_id in stores:
+                        identity = (row["mapping_version"], actual_id)
+                        if identity in scope_keys and (target is totals or scope_keys[identity] == key):
+                            coverage.verified.add(order_id)
+                            break
                 elif metric == "follow_24h":
                     if row["denominator"]:
                         coverage.eligible.add(order_id)
@@ -494,6 +512,7 @@ def read_snapshot_report(
                 target["follow_action_numerator"] += row["numerator"]
                 target["follow_action_denominator"] += row["denominator"]
             elif metric == "self_verification":
+                target["linked_verification_numerator"] += int(row["linked"] or 0)
                 target["verification_numerator"] += row["numerator"]
                 target["verification_denominator"] += row["denominator"]
             elif metric == "self_store_verification_count":
@@ -513,6 +532,7 @@ def read_snapshot_report(
                                  ("follow_any_rate", "follow_any_numerator", "follow_any_denominator"),
                                  ("follow_action_rate", "follow_action_numerator", "follow_action_denominator"),
                                  ("follow_24h_rate", "follow_numerator", "follow_denominator"),
+                                 ("linked_verification_rate", "linked_verification_numerator", "verification_denominator"),
                                  ("verification_rate", "verification_numerator", "verification_denominator")]:
             item[result] = round(item[num] / item[den], 6) if item[den] else None
         return item

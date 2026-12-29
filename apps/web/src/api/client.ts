@@ -1440,7 +1440,7 @@ export function fetchDouyinRanking({
   storeId?: string;
   page: number;
   pageSize: number;
-  sortBy?: "order_count" | "order_average" | "follow_24h_rate" | "verification_rate" | "order_verification_rate";
+  sortBy?: "order_count" | "order_average" | "follow_24h_rate" | "verification_rate" | "linked_verification_rate" | "order_verification_rate";
   sortOrder?: "ASC" | "DESC";
 }): Promise<ApiLoadResult<DouyinRankingData>> {
   const emptyResponse = (): ApiResponse<DouyinRankingData> => ({
@@ -1462,6 +1462,8 @@ export function fetchDouyinRanking({
         verificationNumerator: 0,
         verificationDenominator: 0,
         verificationRate: null,
+        linkedVerificationNumerator: null,
+        linkedVerificationRate: null,
       },
       latestObservedAt: null,
       metricDefinitions: {},

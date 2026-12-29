@@ -1,6 +1,6 @@
 """Branded offline posters. Only approved aggregate fields enter the HTML."""
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from html import escape
 
 from .. import clue_daily
@@ -34,7 +34,19 @@ def layout(section, title, note, body):
     .mean{{border-top:2px dashed #ee5a0c;width:100%;position:absolute}}
     table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:16px}}
     th{{background:#f3f4f6;color:#5f636b;font-size:15px}}td,th{{padding:12px 2px;border-bottom:1px solid #eee;text-align:center;overflow-wrap:anywhere}}
-    td:first-child,th:first-child{{text-align:left;width:26%;padding-left:6px}}
+    td:first-child,th[rowspan]{{text-align:left;padding-left:6px}}
+    .area-board thead tr:first-child th{{background:#e9ecf0;color:#424854;font-size:14px;padding:8px 2px}}
+    .area-board thead tr:first-child th+th{{border-left:2px solid white}}
+    .area-board thead tr:last-child th{{padding:7px 0;line-height:1.35}}
+    .area-board tbody tr:first-child td{{font-weight:700;background:#fff5ef}}
+    .area-board th[rowspan]{{padding-left:8px!important}}
+    .area-board th span{{font-size:14px;color:#b53f08}}
+    .area-notes{{margin-top:18px;border-top:1px solid #e9ecf0;padding-top:12px}}
+    .area-notes p{{margin:7px 0 0;line-height:1.6;color:#474f5c}}
+    .area-notes p b{{display:inline-block;min-width:11em;color:#20232a;font-weight:700}}
+    .area-notes .scope{{font-size:14px;color:#656974;margin-top:12px}}
+    .line .tilebox:nth-last-child(-n+2){{flex:1.62}}.line .tilebox small{{font-size:14px}}
+    td:nth-last-child(-n+4){{white-space:nowrap;font-size:15px}}
     .row{{padding:13px 0;border-top:1px solid #eee;display:flex;justify-content:space-between;align-items:center}}
     footer{{margin-top:22px;font-size:14px}}</style></head><body>
     <header><img width="158" src="{assets["logo"]}"><span>{escape(section)}</span></header>
@@ -91,6 +103,7 @@ def area_html(report, path, owner, ranked):
             rate(r["numerator"], r["denominator"]),
             rate(r["cumulative"], r["denominator"]),
             rate(r["verified"], r["received"]),
+            rate(r["linked_verified"], r["received"]) if "linked_verified" in r else "—",
         )
 
     def tr(r, label):
@@ -100,21 +113,41 @@ def area_html(report, path, owner, ranked):
         ("昨日下发", total["assigned"]),
         ("有效待办", total["todo"]),
         ("24小时内到期", total["due_soon"]),
-        ("近30天线索核销率", metrics(total)[-1]),
+        ("线索自店核销率（考核）", metrics(total)[-2]),
+        ("线索核销率", metrics(total)[-1]),
     ]
     body = (
         '<article class="line">'
         + "".join(f'<div class="tilebox"><small>{k}</small><strong>{v}</strong></div>' for k, v in tiles)
         + "</article>"
     )
-    body += "<article><h2>线索下发与跟进</h2><table><thead><tr><th>门店</th><th>昨日<br>下发</th><th>已跟</th><th>待跟</th><th>有效<br>待办</th><th>即将<br>到期</th><th>24h<br>跟进率</th><th>累计<br>跟进率</th><th>线索<br>核销率</th></tr></thead><tbody>"
+    activity = date.fromisoformat(report["activity_date"])
+    cohort = date.fromisoformat(report["ranking_date"])
+    report_day = activity + timedelta(days=1)
+    body += (
+        '<article><h2>线索下发与跟进</h2><table class="area-board">'
+        '<colgroup><col style="width:24%"><col span="5" style="width:7%">'
+        '<col style="width:10%"><col style="width:9%"><col style="width:12%"><col style="width:10%"></colgroup>'
+        '<thead><tr><th rowspan="2">门店</th>'
+        f'<th colspan="3">{activity.month}月{activity.day}日下发</th><th colspan="2">当前待办</th>'
+        f'<th colspan="2">{cohort.month}月{cohort.day}日下发</th><th colspan="2">近 30 天接收</th></tr>'
+        '<tr><th>下发</th><th>已跟</th><th>待跟</th><th>有效<br>待办</th><th>即将<br>到期</th>'
+        '<th>24小时<br>跟进率<br><span>（考核）</span></th><th>累计<br>跟进率</th>'
+        '<th>线索自店<br>核销率<br><span>（考核）</span></th><th>线索<br>核销率</th></tr></thead><tbody>'
+    )
     body += tr(total, "全区合计") + "".join(tr(r, r["name"]) for r in rows) + "</tbody></table>"
     if not rows:
         body += "<p>昨日无符合邮件榜单条件的门店。</p>"
-    body += f"<p>门店沿用邮件榜单，列昨日有新分配且邮箱核对通过的门店，按轮次统计。区域合计含全部门店，跟进率和核销率按区域内订单去重。</p><p>两列跟进率均取 {report['ranking_date']} 下发批次。待办含此前分配，即将到期指 24 小时内。线索核销率为近 30 天考核指标。无样本显示短横线。</p></article>"
+    body += (
+        '<div class="area-notes">'
+        '<p><b>线索自店核销率（考核）</b>门店只计本店核销，区域只计接收后在本区核销。</p>'
+        '<p><b>线索核销率</b>关联订单已核销就计入，不限门店或区域。</p>'
+        '<p class="scope">明细仅列昨日有新分配且邮箱核对通过的门店，全区合计含所有门店。<br>'
+        '待办含往日分配，“即将到期”指未来 24 小时内到期。“—”表示无样本。</p></div></article>'
+    )
     stamp = datetime.fromisoformat(report["snapshot_at"]).astimezone(TZ)
     return layout(
-        path.split(" / ")[1] + "　/　" + report["activity_date"],
+        f'{path.split(" / ")[1]}　/　{report_day.isoformat()} 日报',
         path.split(" / ")[-1] + " · 门店线索日报",
         f"区域负责人　{owner}　　　数据截至 {stamp:%m月%d日 %H:%M}",
         body,
@@ -128,7 +161,8 @@ def regional(factory, day, target):
         if delivery.report_blocked(session, day, edition):
             raise DataError("等待最新日报")
         report = edition.content
-        if not report.get("snapshot_at") or "metric_store_counts" not in report:
+        if (not report.get("snapshot_at") or "metric_store_counts" not in report
+                or "linked_verified" not in report["total"]):
             raise DataError("等待新版指标")
         stores = report["stores"]
         owners = directory.organization_owners(stores, rows)

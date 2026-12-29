@@ -182,7 +182,7 @@ def workbook(response):
 def test_export_four_metric_sheets_with_two_level_sections(preview_client):
     login(preview_client)
     book = workbook(preview_client.get(EXPORT, params={**PARAMS, "levels": "district,area"}))
-    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索核销率排行（考核）", "订单核销率排行（非考核）"]
+    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索自店核销率排行（考核）", "线索核销率排行（参考）", "订单核销率排行（非考核）"]
     for sheet in book:
         values = [cell.value for row in sheet for cell in row]
         assert "大区排行" in values and "区域排行" in values
@@ -196,7 +196,7 @@ def test_export_four_metric_sheets_with_two_level_sections(preview_client):
 def test_export_rankings_match_board_and_include_all_rows(preview_client):
     login(preview_client)
     book = workbook(preview_client.get(EXPORT, params={**PARAMS, "levels": "store", "pageSize": 1}))
-    for sheet, metric in zip(book, ["order_average", "follow_24h_rate", "verification_rate", "order_verification_rate"], strict=True):
+    for sheet, metric in zip(book, ["order_average", "follow_24h_rate", "verification_rate", "linked_verification_rate", "order_verification_rate"], strict=True):
         board = preview_client.get("/api/v1/dashboard/douyin-ranking", params={**PARAMS, "sortBy": metric}).json()["data"]
         export_rows = [row for row in sheet.iter_rows(values_only=True) if isinstance(row[0], int) or row[0] == "—"]
         assert len(export_rows) == board["total"]

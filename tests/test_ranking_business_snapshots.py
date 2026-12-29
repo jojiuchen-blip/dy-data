@@ -258,5 +258,5 @@ def test_business_snapshot_rebuilds_previous_follow_metric_version(business_db):
     business_db.commit()
     refreshed = ensure(business_db)
     assert refreshed != first
-    assert "douyin-ranking-clue-task-v2-scope-v1" == business_db.scalar(
+    assert "douyin-ranking-clue-task-v3-scope-v2" == business_db.scalar(
         select(runs.c.metric_version).where(runs.c.run_id == refreshed))

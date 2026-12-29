@@ -127,7 +127,7 @@ def resolve_publication(
     actual_task_contract = (row["stats_json"] or {}).get("task_metrics_contract")
     if expected_task_contract and actual_task_contract != expected_task_contract:
         if allow_previous_deployment and actual_task_contract in (
-                None, {"clue-overview": "clue-task-v3", "douyin-ranking": "clue-task-v1"}.get(module)):
+                None, {"clue-overview": "clue-task-v4", "douyin-ranking": "clue-task-v2"}.get(module)):
             # Prior complete views retain their physical/classification
             # contract. Only HTTP may display them with new metrics absent;
             # the worker's strict readiness still requires new task facts.

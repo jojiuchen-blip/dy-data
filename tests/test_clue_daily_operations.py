@@ -111,7 +111,7 @@ def test_same_batch_live_status_and_cross_day_inventory(db_session):
     parts = delivery.messages(edition, "test", False)
     assert all(len(part.encode()) <= 2048 for part in parts)
     group_text = "".join(parts)
-    assert "有效待办 6" in group_text and "近 30 天线索核销率" in group_text and "区域 第1名" in group_text
+    assert "有效待办 6" in group_text and "近 30 天线索自店核销率" in group_text and "线索核销率（参考）" in group_text and "区域 第1名" in group_text
     assert "模拟A" not in group_text and "private" not in group_text and "before-sept" not in str(data)
     assert _publish(s, "same", NOW + timedelta(minutes=5)).revision == 1
     shifted = _publish(s, "shift", NOW + timedelta(hours=1))
@@ -157,8 +157,9 @@ def test_strict_verification_honors_deadline_even_if_closure_worker_is_late(db_s
     s.flush()
     facts = load_clue_task_facts(s, ["expired", "protected", "direct"], observed_through=NOW)
     assert sum(f.verification_numerator for f in facts.values()) == 3
-    data = _publish(s).content["total"]
-    assert (data["verified"], data["received"]) == (2, 3)
+    data = _publish(s).content
+    assert (data["total"]["verified"], data["total"]["received"]) == (3, 3)
+    assert sum(row["verified"] for row in data["stores"]) == 2
 
 
 def test_inactive_store_with_no_activity_still_counts_without_blocking_region_delivery(db_session):

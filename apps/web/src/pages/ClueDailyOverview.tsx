@@ -114,8 +114,10 @@ export function ClueDailyOverview(props: Props) {
       render: row => rateCell(cohort(row, period)[0], cohort(row, period)[2]) },
     { key: "cumulative", title: "累计跟进率", align: "right", numeric: true, width: 120,
       render: row => rateCell(cohort(row, period)[1], cohort(row, period)[2]) },
-    { key: "verified", title: "近30天线索核销率（考核）", align: "right", numeric: true, width: 158,
+    { key: "verified", title: "近30天线索自店核销率（考核）", align: "right", numeric: true, width: 158,
       render: row => rateCell(row.verified, row.received) },
+    { key: "linked_verified", title: "近30天线索核销率（参考）", align: "right", numeric: true, width: 158,
+      render: row => row.linked_verified == null ? "—" : rateCell(row.linked_verified, row.received) },
     { key: "working", title: "待首跟 / 续跟 / 未联系上", align: "right", numeric: true, width: 200,
       render: row => [row.waiting_first, row.waiting_more, row.waiting_contact].map(count).join(" / ") },
     { key: "appointments", title: "另有预约", align: "right", numeric: true, width: 108, render: row => count(row.open_appointments) },
@@ -149,14 +151,17 @@ export function ClueDailyOverview(props: Props) {
         meta={total.eligible ? `已激活 ${fraction(total.activated, total.eligible)} 家` : "无有效门店"}
         description="范围内全部有效门店。同店至少有一个已初始化门店账号即算激活，与昨日下发和邮箱状态无关。" interactiveTooltip />
     </MetricStrip>
-    <MetricStrip columns={3} ariaLabel="跟进与核销">
+    <MetricStrip columns={4} ariaLabel="跟进与核销">
       <MetricCard label="24 小时跟进率" value={percent(timely, denominator)}
         meta={range + " · " + fraction(timely, denominator)} description="门店从本轮分配起算，管理层从首次正式分配起算，转派不重置。" interactiveTooltip />
       <MetricCard label="累计跟进率" value={percent(cumulative, denominator)}
         meta={range + " · " + fraction(cumulative, denominator)} description="同批次截至快照有效跟进的比例，含超时跟进。门店按轮次，管理层按辖区内订单去重。" interactiveTooltip />
-      <MetricCard label="近30天线索核销率（考核）" value={percent(total.verified, total.received)}
+      <MetricCard label="近30天线索自店核销率（考核）" value={percent(total.verified, total.received)}
         meta={"截至昨日 · " + fraction(total.verified, total.received)}
-        description="门店按轮次，管理层按辖区内订单去重。计有效轮次内自店核销，整条线索关闭后回原承接店可补计，一单最多一次。" interactiveTooltip />
+        description="门店按承接轮次考核自店核销，保留原店回补。管理层按正式接收的订单去重，接收后在辖区内任一门店有效核销即计一次。" interactiveTooltip />
+      <MetricCard label="近30天线索核销率（参考）" value={total.linked_verified == null ? "—" : percent(total.linked_verified, total.received)}
+        meta={total.linked_verified == null ? "历史版本无此项" : "截至昨日 · " + fraction(total.linked_verified, total.received)}
+        description="与考核列共用分母，按关联订单的有效核销状态统计，不限核销门店或辖区。" interactiveTooltip />
     </MetricStrip>
     <SectionCard title={storeMode ? "门店明细" : labels[depth] + "表现"} ariaLabel="组织明细"
       description={storeMode ? "筛选只影响下方明细，上方保留当前组织的汇总。" : "选择名称逐级查看，选择未激活数量可直接查看门店。"}
