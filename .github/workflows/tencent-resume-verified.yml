@@ -71,7 +71,7 @@ jobs:
               s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
               s.execute(text("SET LOCAL statement_timeout='45s'"))
               x=clues.rounds.c
-              ed=s.get(ClueDailyEdition,(day,17))
+              ed=s.get(ClueDailyEdition,(day,19))
               if not ed or not s.scalar(select(x.order_id).where(x.publication_id==ed.publication_id).limit(1)):
                   ed=clue_daily.latest(s,day)
               data=ed.content
@@ -137,6 +137,32 @@ jobs:
               mailtotal['linked_verified']=sum(bool(events[o]) for o in subset)
               result['report']=report
               result['mail']=dict(owners=owners,ranking=[dict(store_id=numbers[s],rank=rank) for s,rank in ranks.items()],total=mailtotal)
+              from apps.api.dy_api.models import RawDouyinOrderCoupon as Coupon
+              from sqlalchemy import or_
+              redeemed={o for o in ass['total'] if events[o]}
+              refunded=set(s.scalars(select(Coupon.order_id).where(Coupon.order_id.in_(list(ass["total"])),Coupon.coupon_status_normalized=='refunded',or_(Coupon.source_observed_at.is_(None),Coupon.source_observed_at<=cutoff))))-redeemed
+              can=defaultdict(set)
+              acted=defaultdict(set)
+              localmail=set()
+              for oid,sid,at,ok,action in s.execute(select(x.order_id,x.assigned_store_id,x.assigned_at,x.follow_denominator,x.follow_any_numerator).where(x.publication_id==ed.publication_id,x.is_jingcheng.is_(True),x.assigned_at>=start,x.assigned_at<end)):
+                  if sid in ranks and any(e.verified_at>=at for e in events[oid]):localmail.add(oid)
+                  for scope in ('total',key(sid,1),key(sid,2)):
+                      if ok:can[scope].add(oid)
+                      if ok and action:acted[scope].add(oid)
+              mailtotal['verified']=len(localmail)
+              def outcome(scope):
+                  a=set(ass[scope])
+                  return dict(total=len(a),verified=len(a&redeemed),refunded=len(a&refunded),open=len(a-redeemed-refunded))
+              def actions(scope):return dict(leads=len(can[scope]),followed=len(acted[scope]))
+              linked={"total":outcome("total")}
+              clean={k:data['wecom_v33'][k] for k in ['window_start','window_end','orders_30d','total']}
+              clean.update(metric_scope=3,linked_orders_30d=linked)
+              assert actions("total")==clean["total"]
+              for level in ("centers","districts"):
+                  levelrows=[r for r in report[level] if r['region']]
+                  clean[level]={r["region"]:actions(r["region"]) for r in levelrows}
+                  linked[level]={r["region"]:outcome(r["region"]) for r in levelrows}
+              result['wecom']=clean
               seal(result)
           ''')
           print(json.dumps({'scope':stats}))
