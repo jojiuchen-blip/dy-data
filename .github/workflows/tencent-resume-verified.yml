@@ -5,7 +5,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: flow156-check
+  group: tencent-lighthouse-refs/heads/main
   cancel-in-progress: false
 jobs:
   cloud-push:
@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Read only deployment health and verified backup status
+      - name: Measure read-only snapshot queries and report only timings and plan types
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -52,21 +52,87 @@ jobs:
           repo=base/'repo'
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
+          services=['api','web','worker','publication-worker']
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
           
-          release=base/'releases'/('metrics-v3-'+rev[:16])
-          manifest=json.loads((release/'prepared.json').read_text())
-          report("checkpoint",*[k for k in ('before','backup','active','rollback') if (release/(k+'.json')).is_file()])
-          report('schema',query_revision(),round(shutil.disk_usage(base).free/2**30,2))
-          for s in services:
-              st=settings(s)
-              report('service',s,st['Image']==manifest["created"][s],st['State']['Running'],st['State'].get('Health',{}).get('Status','none'))
-          jobs=call('docker','ps','--format','{{.Names}}').splitlines()
-          report("warming",[s for s in ['douyin-ranking','clue-overview'] if any(x.startswith("metrics-156-") and x.endswith(s) for x in jobs)])
           def sql(q):
               return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
           
-          report("backup_in_progress",sql("select count(*) from pg_stat_activity where application_name='pg_dump'"))
-          report('delivery_jobs',sql("select count(*) from clue_daily_deliveries where status in ('sending','queued','running')"))
+          prev={'api':'e1814975c3fb','web':'92aab8379287','worker':'2cb52319e26f','publication-worker':'c2cb5e16544c','proxy':'65645c7bb6a0'}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('6049168a9c611803') and query_revision()=='20261229_0157','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
+          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
+          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+          
+          check(backups,'backup missing')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("api")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+          check(layers("worker")==layers("api")[:-1] and layers("web")==layers("api") and fp(layers("api"))=="7080367bf002",'unverified compose lineage')
+          def ensure_environment(override):
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'compose validation')
+              cfg=json.loads(r.stdout)
+              for s in prev:
+                  spec=cfg["services"][s]
+                  actual=envmap(old[s])
+                  diff=[k for k,v in spec.get("environment",{}).items() if str(v).replace('$$','$')!=actual.get(k)]
+                  if diff:report('config_difference',s,len(diff))
+                  check(not diff and not spec.get("privileged"),"environment drift")
+                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),"mount drift")
+                  if s in ('web','api'):
+                      check(old[s]["HostConfig"]["RestartPolicy"]["Name"]==spec.get('restart','no'),'restart drift')
+          def warmcheck(override):
+              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(r.returncode==0,'dashboard readiness')
+          import re,tarfile,zipfile,collections
+          def capacity():
+              # deploy/tencent/deploy.sh: separate minimum available percentage and byte reserve.
+              for path in {base,backups[0].parent}:
+                  capacity=shutil.disk_usage(path)
+                  reserve=10737418240+backups[0].stat().st_size*150//100
+                  percent=capacity.free*100//capacity.total
+                  report('capacity',capacity.free,'bytes',percent,'percent',reserve,'bytes required','latest',backups[0].stat().st_size)
+                  check(capacity.free>=reserve and percent>=15,'capacity for next backup')
+          capacity()
+          
+          release=base/'releases'/('metrics-v3-'+rev[:16])
+          check(json.loads((release/'backup.json').read_text())['verified'],'backup')
+          candidate=release/'candidate.json'
+          ensure_environment(candidate)
+          script="from apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api import clue_daily, clue_daily_poster\nfrom apps.api.dy_api.dashboard_publications import ranking, clues\nfrom apps.api.dy_api.dashboard_publications.schema import heads, runs\nfrom datetime import datetime, timedelta, time\nfrom sqlalchemy import select,text\nwith get_session_factory()() as s:\n    s.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    s.execute(text(\"SET LOCAL statement_timeout='45s'\"))\n    assert s.scalar(text('show transaction_read_only'))=='on'\n    assert s.scalar(text(\"select version_num from alembic_version\"))==\"20261229_0157\"\n    info={row.module:row for row in s.execute(select(runs).join(heads,heads.c.publication_id==runs.c.id))}\n    c,r=info['clue-overview'],info['douyin-ranking']\n    print(\"HEADS\", int(c.stats_json.get(\"task_metrics_contract\")==\"clue-task-v5\"),int(r.stats_json.get(\"task_metrics_contract\")==\"clue-task-v3\"),flush=True)\n    from sqlalchemy import event\n    from time import monotonic\n    import json\n    @event.listens_for(s.connection(), \"before_cursor_execute\")\n    def explain(conn,cursor,stmt,params,context,many):\n        if not stmt.lower().lstrip().startswith((\"select\",\"with\")):return\n        if 'dashboard_publication_self_store_verifications' in stmt:\n            cursor.execute(\"EXPLAIN (FORMAT JSON) \"+stmt,params)\n            root=cursor.fetchone()[0][0][\"Plan\"]\n            def walk(n):\n                if n.get(\"Relation Name\")==\"dashboard_publication_self_store_verifications\":print(\"PLAN\",n['Node Type'].replace(' ','_'),n[\"Plan Rows\"],flush=True)\n                for x in n.get(\"Plans\",[]):walk(x)\n            walk(root)\n    start_time=monotonic()\n    try:\n        now=c.cutoff.astimezone(clue_daily.SHANGHAI)\n        end=datetime.combine(now.date(),time.min,clue_daily.SHANGHAI)\n        start=end-timedelta(days=30)\n        cohort=clues.read(s,c.id,{\"product_scope\":\"jingcheng\",\"assigned_date_start\":start.isoformat(),\"assigned_date_end\":end.isoformat()})\n        print(\"CLUE_MS\",round(1000*(monotonic()-start_time)),flush=True)\n        start_time=monotonic()\n        board=ranking.read_report(s,r.id,period_start=start,period_end=end,level=\"service_center\",page_size=5)\n        print(\"RANK_MS\",round(1000*(monotonic()-start_time)),flush=True)\n    except Exception as e:\n        print(\"ISSUE\",type(e).__name__,getattr(getattr(e,'orig',None),'sqlstate',None),round(1000*(monotonic()-start_time)),flush=True)\n"
+          r=compose(candidate,'run','--rm','--no-deps','-T','api','python','-B','-',feed=script.encode(),limit=135)
+          for l in r.stdout.decode().splitlines():
+              if re.fullmatch(r'(?:PLAN|HEADS|ISSUE|CLUE_MS|RANK_MS) [a-zA-Z0-9_ ]+',l):report(l)
+          if r.returncode:report("read_error",re.findall(rb'([A-Za-z]+Error)',r.stderr)[-2:],re.findall(rb'File "<stdin>", line ([0-9]+)',r.stderr)[-3:])
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
