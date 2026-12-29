@@ -12,10 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - name: Verify offline promotion evidence against the live register and invoice numbers
+      - name: Check overlap by amount, issuer and fee periods without exposing invoice data
         shell: bash
         env:
-          PART0: ${{ secrets.TMP_DY141_PROMO_583CE667 }}
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
           TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
           TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
@@ -63,57 +62,27 @@ jobs:
               return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
 
           work=base/'releases/promo-invoice-141-1229'
-          work.mkdir(mode=0o700,exist_ok=True)
-          check(work.resolve()==work and work.stat().st_uid==0 and work.stat().st_mode & 0o077==0,"staging access")
           archive=work/'evidence.json'
-          import base64
-          def receive(payload):
-              raw=base64.b64decode(payload,validate=True)
-              check(hashlib.sha256(raw).hexdigest()=="d99a5f12e8ae7e7b6e0620359382fe6ddad1605e94658eac4d9fb28b73109093","integrity")
-              res=subprocess.run(['openssl','cms','-decrypt','-binary','-inform','DER','-inkey',str(work/'recipient.key'),'-recip',str(work/'recipient.pem')],input=raw,capture_output=True)
-              check(res.returncode==0 and hashlib.sha256(res.stdout).hexdigest()=='d6c1503a1288fe5c69bff97ab13f5405cab39c5a555d9c8dcadc5f16120eb31e','input validation')
-              check(not archive.exists() or archive.read_bytes()==res.stdout,'immutable')
-              if not archive.exists():
-                  with archive.open('xb') as f:f.write(res.stdout)
-              report('received_checked')
+          check(archive.resolve()==archive and hashlib.sha256(archive.read_bytes()).hexdigest()=="d6c1503a1288fe5c69bff97ab13f5405cab39c5a555d9c8dcadc5f16120eb31e","archive")
+          f=Path(next(x['Source'] for x in settings('api')['Mounts'] if x['Destination']=='/run/private/registered.json' and not x['RW']))
+          period=json.loads(f.read_bytes())['2026-08']
+          by_row={n:s for s,k in period['stores'].items() for n in k['summary_rows']}
+          seen={row["invoice_number"]:row for row in json.loads(archive.read_bytes())["invoices"]}
+          q="select p.invoice_number,p.invoice_date,p.invoice_amount_cent,a.store_id,a.statement_month,a.allocated_amount_cent,p.invoice_status from promotion_invoice_allocation a join promotion_invoice p using(invoice_id) where p.is_current and a.is_current"
+          linked=set()
+          for line in sql(q).splitlines():
+              number,date,amount,store,month,allocation,status=line.split('|')
+              if number not in seen:continue
+              linked.add(number)
+              row=seen[number]
+              report('online_match',month,'same_store',by_row[row["source_row"]]==store,'same_amount',int(amount)==row["invoice_amount_cent"],'same_date',date==row["invoice_date"],'allocation_equals_face',int(allocation)==row["invoice_amount_cent"],'status',int(status))
+          report('overlapping_numbers',len(linked))
+          for rel in ['routes/dashboard.py','finance_archive.py','financial_history.py']:
+              report('runtime',rel,docker("api","sha256sum","apps/api/dy_api/"+rel).split()[0][:16])
+          report('entry',docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16],query_revision())
+          for p in [work/"recipient.key",work/"recipient.pem"]:
+              if p.is_file() and not p.is_symlink() and p.resolve()==p and work.resolve()==work and p.stat().st_uid==0:p.unlink()
+          report('one_time_recipient_retired')
           PYREMOTE
-          python3 - <<'WRAP'
-          import os,pathlib
-          parts=''.join(os.environ['PART'+str(i)] for i in range(1))
-          assert len(parts)==18820
-          p=pathlib.Path(os.environ["RUNNER_TEMP"])/"prepare151.py"
-          with p.open("a",encoding="utf-8") as file:
-              file.write("receive("+repr(parts)+")\n")
-          WRAP
-          unset PART0
-          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
-          cat <<'VALIDATE' >> "$RUNNER_TEMP/prepare151.py"
-          import datetime
-          obj=settings('api')
-          f=Path(next(x['Source'] for x in obj['Mounts'] if x['Destination']=='/run/private/registered.json' and not x['RW']))
-          check(f.resolve()==f and f.is_relative_to(base),'registry')
-          data=json.loads(f.read_bytes())
-          proof=json.loads(archive.read_bytes())
-          month=proof['statement_month']
-          period=data[month]
-          check(month=="2026-08" and proof['fee_direction']=="PROMOTION" and proof['source_sha256']==period['source_sha256'],'month or origin')
-          by_row={n:(s,k) for s,k in period['stores'].items() for n in k['summary_rows']}
-          seen=set()
-          matches=[]
-          for item in proof["invoices"]:
-              s,k=by_row[item['source_row']]
-              matches.append((hashlib.sha256(k["subject"].encode()).hexdigest()==item["subject_sha256"],k['promotion_cent']==item['invoice_amount_cent'],len(k['summary_rows'])==1))
-              seen.add(s)
-              datetime.date.fromisoformat(item["invoice_date"])
-          nums={t['invoice_number'] for t in proof["invoices"]}
-          check(len(nums)==len(proof['invoices'])==68 and sum(t['invoice_amount_cent'] for t in proof['invoices'])==1430920,'count')
-          report('matching',len(seen),[sum(c) for c in zip(*matches)])
-          for table in ['invoice_record','promotion_invoice','promotion_invoice_number_registry']:
-              online=set(sql("select distinct invoice_number from "+table).splitlines())
-              report('overlap',table,len(online),len(nums & online))
-          report("protected",oct(archive.stat().st_mode & 0o777))
-          check(len(seen)==68 and all(a and b for a,b,c in matches),'mismatch')
-          report('validated')
-          VALIDATE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
