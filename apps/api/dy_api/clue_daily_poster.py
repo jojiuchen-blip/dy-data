@@ -152,10 +152,9 @@ def _metrics(
         marker = f'<i class="ref-line" style="left:{_width(national["followed"], national["leads"])}"></i>'
     rates = ""
     if linked and "linked_verified" in activation:
-        # The primary rate and the first segment use the same order population.
+        # The verified segment already shows the unrestricted rate.
         rates = (
             '<div class="lead-rates">'
-            f'<span class="lead-rate">线索核销率 <b>{_percent(orders["verified"], orders["total"])}</b></span>'
             f'<span class="local-rate">线索自店核销率 <b>{_percent(activation["verified"], activation["received"])}</b></span>'
             '</div>'
         )

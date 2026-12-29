@@ -148,12 +148,13 @@ def test_both_layouts_use_frozen_full_path_ranks_and_real_png():
                 page.set_viewport_size({"width": width, "height": 900})
                 assert not page.evaluate(poster._LAYOUT_CHECK)
                 assert page.locator(".lead-rates").count() == 2
+                assert page.locator(".lead-rate").count() == 0
                 assert page.locator(".lead-rates").evaluate_all("""rows => rows.every(row => {
-                    const main = row.querySelector(".lead-rate b"), local = row.querySelector(".local-rate b");
+                    const local = row.querySelector(".local-rate b");
                     const segment = row.parentElement.querySelector(".tile.is-ver span,.sn-ver span");
-                    return main.textContent === segment.textContent &&
-                        parseFloat(getComputedStyle(main).fontSize) > parseFloat(getComputedStyle(local).fontSize) &&
-                        main.getBoundingClientRect().right < local.getBoundingClientRect().left;
+                    return local && segment && row.children.length === 1 &&
+                        Math.abs(row.getBoundingClientRect().right - local.getBoundingClientRect().right) < 1 &&
+                        local.getBoundingClientRect().bottom <= segment.getBoundingClientRect().top;
                 })""")
                 assert page.evaluate("""() => {
                     const box = selector => document.querySelector(selector).getBoundingClientRect();
@@ -261,7 +262,9 @@ def test_linked_table_and_archived_sales_are_distinct(part):
     assert "共 47 单" in doc and "27单" in doc and "全部线索关联订单的去向分布" in doc
     assert "7,002" in doc and "50.0%" in doc
     assert "（考核）" not in doc and "（参考）" not in doc
-    assert doc.index("线索核销率 <b>19.1%") < doc.index("线索自店核销率 <b>6.4%")
+    assert 'class="lead-rate"' not in doc and "线索核销率 <b>" not in doc
+    assert "线索自店核销率 <b>6.4%" in doc
+    assert doc.count("<span>19.1%</span><span>9单</span>") == 1
     assert "绿色已核销部分的占比即线索核销率" in doc
     report["metric_scope"] = 2
     del report["linked_orders_30d"]
