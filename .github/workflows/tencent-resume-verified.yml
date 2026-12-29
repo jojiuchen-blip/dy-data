@@ -75,16 +75,21 @@ jobs:
               report(service,'base_diff',diff,'preview_unused',not contents(service,'apps/api/dy_api/cloud_push/preview.py'))
               report(service,'layers', [fp(t) for t in settings(service)['Config']['Labels']['com.docker.compose.project.config_files'].split(',')][-3:])
           finance=base/'releases/finance-archive-v2-26b25483a6bfb571'
-          report('finance_manifest',(finance/'active.json').is_file(),(finance/'web').is_dir())
+          report('finance_manifest',(finance/'active.json').is_file(),(finance/'finance-web').is_dir())
           entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          for folder in (base/'releases').glob('*/web'):
+          for folder in (base/'releases').glob('*/finance-web'):
               if folder.resolve()!=folder or not (folder/'dist/index.html').is_file():continue
               if hashlib.sha256((folder/'dist/index.html').read_bytes()).hexdigest()!=entry:continue
-              report('matched_front',fp(folder),folder==finance/'web',(folder/'node_modules/.bin/tsc').is_file())
+              report('matched_front',fp(folder),folder==finance/'finance-web',(folder/'node_modules/.bin/tsc').is_file())
               for n in hs:
                   if n.startswith('apps/web/'):
                       d=(folder/n.removeprefix('apps/web/')).read_bytes()
                       report(n.rsplit('/',1)[1],digest(d.strip())==hs[n],digest(d.strip())[:16])
           report('api archive',[(fp(m['Source']),m['RW']) for m in settings('api')['Mounts'] if m['Destination']=='/run/private/registered.json'])
+          report('last_layers',[str(Path(t).name) for t in settings('api')['Config']['Labels']['com.docker.compose.project.config_files'].split(',')[-2:]])
+          for name in ('api','worker'):
+              data=contents(name,'apps/api/dy_api/routes/clue_daily.py').decode()
+              report(name,'router_anchor',data.count('def cloud_configure('),data.count('get_current_global_admin'),"from datetime import date, datetime" in data,"import clue_daily as reports" in data, 'def cloud_preview(' in data)
+          report("layer_dates",fp((finance/'finance-web')),fp(base/'releases/store-history-4b750a48a87d3a9e/registered.json'))
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
