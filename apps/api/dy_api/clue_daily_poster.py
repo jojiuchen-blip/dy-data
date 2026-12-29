@@ -365,15 +365,14 @@ def render_wecom_html(
     else:
         name, color = "中心总览", "peach"
         tag, scope = "近 30 天滚动", f'全国 {len(report["ranks"]["centers"])} 个服务中心'
-    mode = ("【试发】" if target == "test" else "") + ("【更正】" if correction else "")
     assets = _asset_fingerprints() if fingerprint else _assets()
     return f"""<!doctype html>
 <html lang="zh-CN" data-template="report" data-theme-style="breezy"
-      data-report-date="{report_date.isoformat()}" data-revision="{int(revision)}">
+      data-target="{target}" data-correction="{int(correction)}" data-report-date="{report_date.isoformat()}" data-revision="{int(revision)}">
 <head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{mode}精诚养车 · 抖音线索经营日报（{name}）｜ {date_dot}</title><style>{assets["css"]}</style></head>
+<title>精诚养车 · 抖音线索经营日报（{name}）｜ {date_dot}</title><style>{assets["css"]}</style></head>
 <body>{assets["icons"]}<div class="canvas"><div class="sheet">
   <header class="topbar-pill report-fixed-chrome" data-component="report-fixed-chrome" data-report-fixed-top>
     <div class="topbar-left"><span class="topbar-dot"></span>
@@ -386,7 +385,7 @@ def render_wecom_html(
 
   <section class="masthead-card report-masthead" data-component="report-masthead">
     <div class="masthead-left" data-report-subject>
-      <span class="badge badge--{color}">{mode}{name} · {tag}</span>
+      <span class="badge badge--{color}">{name} · {tag}</span>
       <h1 data-slot="title">抖音线索经营日报</h1>
       <div class="masthead-sub"><span>统计周期 {window}</span><span class="sep">·</span>
         <span>{scope}</span><span class="sep">·</span><span>数据截至 {cut}</span></div>

@@ -206,7 +206,10 @@ def test_wecom_image_previews_are_scoped_and_lazy(browser, vite_real_api_base_ur
             page.get_by_role("tab", name=name).click()
             frame = page.locator(f'iframe[title="{name}"]')
             expect(frame).to_have_attribute("sandbox", "")
-            assert "【试发】" in frame.content_frame.locator("title").first.text_content()
+            title = frame.content_frame.locator("title").first.text_content()
+            assert title.startswith(f"精诚养车 · 抖音线索经营日报（{name}）")
+            badge = frame.content_frame.locator(".masthead-left .badge").inner_text()
+            assert badge.startswith(f"{name} · ")
             expect(frame.content_frame.locator("tbody").first).to_be_visible()
             _check_kit_alignment(page, width)
         assert len([r for r in hits if "/poster" in r.url]) == 2

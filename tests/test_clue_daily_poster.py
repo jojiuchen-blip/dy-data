@@ -57,7 +57,7 @@ def _render(content: dict, part: int, *, target="live", correction=False, finger
 
 
 @pytest.mark.parametrize(("part", "count"), [(1, 2), (2, 3)])
-def test_first_day_assets_fingerprint_and_mode_labels(part, count):
+def test_first_day_assets_fingerprint_and_clean_titles(part, count):
     content = _edition()
     full = _render(content, part)
     compact = _render(content, part, fingerprint=True)
@@ -83,9 +83,17 @@ def test_first_day_assets_fingerprint_and_mode_labels(part, count):
         assert "按线索核销率降序" in compact and "按订单核销率降序" not in compact
     assert compact.count('data-icon="minus"') == compact.count('aria-label="暂无昨日对比"') == count
     assert all(text not in compact for text in ("24h", "模拟", "历史", "回算", "试发", "更正", "达标", "低于均线"))
-    assert "【试发】" in _render(content, part, target="test", fingerprint=True)
-    assert "【更正】" in _render(content, part, correction=True, fingerprint=True)
-    assert "【试发】【更正】" in _render(content, part, target="test", correction=True, fingerprint=True)
+    name = "中心总览" if part == 1 else "大区明细"
+    versions = set()
+    for target in ("test", "live"):
+        for correction in (False, True):
+            doc = _render(content, part, target=target, correction=correction, fingerprint=True)
+            assert "试发" not in doc and "更正" not in doc
+            assert f"<title>精诚养车 · 抖音线索经营日报（{name}）" in doc
+            assert f'">{name} · ' in doc
+            assert doc.split("<head>", 1)[1] == compact.split("<head>", 1)[1]
+            versions.add(doc)
+    assert len(versions) == 4
     content["total"]["activated"] += 1
     assert _render(content, part, fingerprint=True) != compact
 
