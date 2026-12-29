@@ -3,33 +3,16 @@ name: Resume verified Tencent deployment
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: tencent-lighthouse-refs/heads/main
+  group: period-readback-141
   cancel-in-progress: false
 jobs:
-  activate-finance-archive:
+  verify-store-history:
     if: github.ref == 'refs/heads/codex/dydata-141-finance-rollout'
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 6
     steps:
-      - name: Require successful isolated verification and preparation on the pinned commits
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json,os,subprocess
-          for run_id,expected in [[52231779108,"307d33ac09aa83106a466fc916205e010d04ebdf"]]:
-              run=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+str(run_id)]))
-              assert run["status"]=="completed" and run["conclusion"]=="success"
-              assert run["event"]=="workflow_dispatch" and run["head_sha"]==expected
-              assert run["head_branch"]=="codex/dydata-141-finance-rollout"
-              assert run["path"]==".github/workflows/tencent-resume-verified.yml"
-              print("source141 gate",run_id,"success")
-          PY
-      - name: Activate verified financial history with rollback on failed checks
+      - name: Read-only check for current runtime after pre-switch release drift
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -45,7 +28,7 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
-          rev="26b25483a6bfb57158aeb91c931d99df70ed4427"
+          rev="4b750a48a87d3a9ea6156f4fe927e1edd233dd63"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
@@ -68,211 +51,58 @@ jobs:
           repo=base/'repo'
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
-          services=['api','web']
-          lock=open('/run/dy-dashboard-release.lock','a')
-          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-          check(os.geteuid()==0 and base.resolve()==base,'host')
+          services=['api','worker','publication-worker','web']
+
+          services+=['proxy']
+          report("rev",query_revision())
+          for s in services:
+              obj=settings(s)
+              report('state',s,obj['Image'][7:19],obj['State']['StartedAt'][:19],obj['State'].get('Health',{}).get('Status','ok'))
+              cfg=obj['Config']['Labels'].get('com.docker.compose.project.config_files','').split(',')
+              valid=all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in cfg)
+              report('compose',s,len(cfg),valid,fp(cfg))
+              if s=='api':
+                  report('archive',any(m["Destination"]=='/run/private/registered.json' and not m["RW"] for m in obj['Mounts']),envmap(obj).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10')
+                  report('code',*[docker('api','sha256sum',f).split()[0][:16] for f in ('apps/api/dy_api/routes/dashboard.py','apps/api/dy_api/financial_history.py','apps/api/dy_api/download_localization.py')])
           usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          report('capacity_ok',usage.free>max(10*2**30,0.15*usage.total))
+          report('latest_backup',len([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if p.is_file() and not p.is_symlink() and p.stat().st_size]))
+          import re,tarfile,zipfile,collections
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
 
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+          report('webroot',live.get("index.html","")[:16],'folders',len(set(candidates)))
+          for folder in sorted(set(candidates),key=lambda f:f.stat().st_mtime,reverse=True)[:8]:
+              f=folder/'dist/index.html'
+              dd=hashlib.sha256(f.read_bytes()).hexdigest()[:16] if f.is_file() else "none"
+              files=listfiles(folder)
+              report("source",fp(folder),dd,fp(sorted(files.items())),(folder/"node_modules/.bin/tsc").is_file(),*(files.get(k,"-")[:10] for k in ['src/pages/FinanceFeePage.tsx','src/pages/StoreSettlementPage.tsx','src/components/Shell.tsx','src/api/client.ts']))
 
-          prev={'api':'f5401c21a926','web':'cbd1f26296a8','worker':'1203c25a9ca8','publication-worker':'6ac794a3df6e','proxy':'65645c7bb6a0'}
-          def collect_live():
-              current={s:settings(s) for s in prev}
-              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
-              return current
-          old=collect_live()
-          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          check(entry.startswith('fb4dcb37766afeaa') and query_revision()=='20261223_0080','unexpected web or schema')
           def layers(s):
-              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
-              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
-              return items
-          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
-          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
-          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
-          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
-          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
-          report('baseline',query_revision(),entry[:16],len(backups),'backups')
-          if backups:
-              with backups[0].open("rb") as f:
-                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
-              report('backup_check',status.returncode==0)
-              check(status.returncode==0,'backup list')
-
-          check(backups,'backup missing')
-          def construct_env():
-              # Match the running service without serializing account configuration.
-              current=envmap(old["api"])
-              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
-              return dict(os.environ,**additional)
-          def args_for(override,*args):
-              base_layers=layers("worker")
-              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
-          def compose(override,*args,limit=135,feed=None):
-              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
-          check(layers("worker")[:7]==layers("api") and layers("api")[:6]==layers("web"),'unverified compose lineage')
-          def ensure_environment(override):
-              r=compose(override,'config','--format','json')
-              check(r.returncode==0,'compose validation')
-              cfg=json.loads(r.stdout)
-              for s in prev:
-                  spec=cfg["services"][s]
-                  actual=envmap(old[s])
-                  diff=[k for k,v in spec.get("environment",{}).items() if str(v).replace('$$','$')!=actual.get(k)]
-                  check(not diff and not spec.get("privileged"),"environment drift")
-                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),"mount drift")
-                  if s in ('web','api'):
-                      check(old[s]["HostConfig"]["RestartPolicy"]["Name"]==spec.get('restart','no'),'restart drift')
-          def warmcheck(override):
-              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(r.returncode==0,'dashboard readiness')
-          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261223_0080'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    from apps.api.dy_api.financial_history import read_history, registered_history, history_choices\n    from dy_api.routes.publications import publication_filters\n    from dy_api.routes._data import DashboardDataStore,camelize\n    from starlette.requests import Request\n    from types import SimpleNamespace\n    from fastapi import HTTPException\n    import json,hashlib\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/dashboard/publications/settlement/filters\",\"headers\":[]})\n    version,periods=registered_history()\n    assert version and len(periods)==4\n    amounts=[]\n    # The normal publication reader holds a PostgreSQL FOR SHARE row lock.\n    # Use its regular transaction mode with a SELECT-only guard, then roll it back.\n    session.rollback()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='20s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='3s'\"))\n    from sqlalchemy import event\n    def select_only(conn,cursor,statement,parameters,context,executemany):\n        assert statement.lstrip().upper().startswith(\"SELECT \") and not executemany\n    event.listen(session.connection(),\"before_cursor_execute\",select_only)\n    test_store=DashboardDataStore(session)\n    admin=SimpleNamespace(has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"B02\",))\n    def options(user):\n        return publication_filters(\"settlement\",req,publication_id=None,include_calculated=False,include_commission_ranking=False,include_store_history=True,current_user=user,store=test_store)\n    choices=options(admin)\n    sidset={x[\"storeId\"] for x in choices['data']['stores']+choices['data']['storeHistory']['additionalStores']}\n    assert len(choices[\"data\"][\"storeHistory\"][\"periods\"])==4\n    pub=choices[\"meta\"][\"publication\"][\"id\"]\n    def read_route(sid,m,user):\n        return route.monthly_settlement(req,sid,m,product_scope=\"all\",product_type=\"all\",publication_id=pub,history_version=version,current_user=user,store=test_store)[\"data\"]\n    valid=set(session.scalars(text(\"select store_id from dim_stores\")))\n    for m,group in sorted(periods.items()):\n        ids=set(group['stores'])\n        assert ids <= sidset and ids <= valid\n        results=[camelize(read_history(sid,m,version))[\"registration\"] for sid in ids]\n        lines=[l for d in results for l in d[\"lines\"]]\n        amounts.append((m,sum(len(x[\"summaryRows\"]) for x in results),len(ids),len({l[\"sourceRow\"] for l in lines}),sum(x[\"promotionCent\"] or 0 for x in results),sum(x[\"managementCent\"] or 0 for x in results)))\n        for d in results:\n            for key in (\"promotionCent\",\"managementCent\"):\n                assert sum(x[key] or 0 for x in d[\"lines\"])==(d[key] or 0)\n        sid=next(x for x in ids if group[\"stores\"][x][\"lines\"])\n        outside=next(iter(ids-{sid}))\n        user=SimpleNamespace(has_global_data_access=False,store_ids=(sid,),role=\"store\",page_keys=(\"B02\",))\n        assert read_route(sid,m,user)==camelize(read_history(sid,m,version))\n        assert read_route(next(iter(valid-ids)),m,admin)[\"registration\"] is None\n        try:read_route(outside,m,user)\n        except HTTPException as e:assert e.status_code==403\n        else:raise AssertionError(\"scope\")\n        opt=options(user)[\"data\"]\n        assert {x[\"storeId\"] for x in opt[\"stores\"]+opt[\"storeHistory\"][\"additionalStores\"]}=={sid}\n    assert hashlib.sha256(json.dumps(amounts).encode()).hexdigest()=='84e8a69b013deb47a67d4545bb7cb14dbd6191198299bb5691d43bcb78702216'\n    print(\"HISTORY_BALANCED\")\n    session.rollback()\nprint('READBACK_OK')\nimport csv,io,decimal\nfrom urllib.parse import urlencode\nadmin=SimpleNamespace(is_admin=True,has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"FIN01\",\"FIN02\"))\nscoped=SimpleNamespace(is_admin=True,has_global_data_access=False,store_ids=(sid,),role=\"admin\",page_keys=(\"FIN01\",))\ndef route_input(m,d,who,q=\"\",scope=\"MONTH\"):\n    params={\"month\":m,\"feeDirection\":d,\"locale\":\"zh-CN\",\"includeStoreHistory\":\"true\",\"metricScope\":scope,\"q\":q}\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/admin/finance/registered-fees\",\"headers\":[],\"query_string\":urlencode(params).encode()})\n    query=route._registered_query(req,month=m,fee_direction=d,metric_scope=scope,q=q,current_user=who)\n    return req,query\ndef page(req,query,num=1):\n    return route.get_registered_fees(req,page=num,page_size=50,query=query)[\"data\"]\ndef download(req,query,version):\n    doc=route.export_registered_fees(req,version=version,query=query)\n    assert doc.status_code==200 and doc.headers[\"x-export-result\"]==\"SUCCESS\"\n    return list(csv.DictReader(io.StringIO(doc.body.decode(\"utf-8-sig\"))))\ndef denied(code,fn):\n    try:fn()\n    except HTTPException as e:assert e.status_code==code\n    else:raise AssertionError(\"access was not rejected\")\nchecks=0\nfor m,group in sorted(periods.items()):\n    for direction,label,col in [(\"PROMOTION\",\"推广费（元）\",\"promotion_cent\"),(\"MANAGEMENT\",\"管理费（元）\",\"management_cent\")]:\n        req,query=route_input(m,direction,admin)\n        first=page(req,query)\n        v=first[\"version\"]\n        expected=group['stores']\n        assert first[\"source\"]==\"STORE_HISTORY\" and first[\"total\"]==len(expected)\n        rows=[]\n        for number in range(1,1+(len(expected)+49)//50):\n            part=page(req,query,number)\n            assert part[\"version\"]==v and first[\"amountCent\"]==part[\"amountCent\"]\n            rows.extend(part[\"list\"])\n        assert len(rows)==len(expected) and {r[\"storeId\"] for r in rows}==set(expected)\n        exported=download(req,query,v)\n        assert len(exported)==len(rows)\n        for line,record in zip(exported,rows):\n            store=expected[record[\"storeId\"]]\n            assert record[\"amountCent\"]==store[col] and record[\"subject\"]==store[\"subject\"] and record[\"storeName\"]==store[\"store_name\"]\n            assert record[\"sourceRows\"]==line[\"原表行号\"]==\"、\".join(map(str,store[\"summary_rows\"]))\n            assert line[label]==(\"\" if store[col] is None else format(decimal.Decimal(store[col])/100,\".2f\"))\n        assert sum(r[\"amountCent\"] or 0 for r in rows)==sum(s[col] or 0 for s in expected.values())==first[\"amountCent\"]\n        assert first[\"amountCent\"]==sum(int(decimal.Decimal(x[label] or \"0\")*100) for x in exported)\n        denied(409,lambda:download(req,query,\"0\"*64))\n        checks+=1\n    print(\"VERIFIED_PERIOD\",m,len(group[\"stores\"]),checks,flush=True)\nreq,query=route_input(\"2026-11\",\"PROMOTION\",scoped)\none=page(req,query)\nassert len(one[\"list\"])==one[\"total\"]==1 and one[\"list\"][0][\"storeId\"]==sid\nassert len(download(req,query,one[\"version\"]))==1\ndenied(403,lambda:route_input(\"2026-11\",\"MANAGEMENT\",scoped))\ndenied(409,lambda:download(req,query,v))\nassert page(*route_input(\"2026-10\",\"PROMOTION\",admin,q=\"____no_matching_store_141_____\"))[\"total\"]==0\nassert page(*route_input(\"2026-11\",\"PROMOTION\",admin,scope=\"CUMULATIVE\"))[\"amountCent\"]==sum(x[-2] for x in amounts)\nassert checks==8\nprint(\"FINANCE_ARCHIVE_OK\",checks)"
-          def probe_history_api(override=None,service="api"):
-              script=readback.encode()
-              if override:
-                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
-              else:
-                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
-              for line in r.stdout.decode(errors="ignore").splitlines():
-                  if re.fullmatch(r"VERIFIED_PERIOD 2026-[0-9]{2} [0-9]+ [0-9]+",line):report(line)
-              success=b"READBACK_OK" in r.stdout and r.returncode==0
-              if not success:
-                  report('readback_failed',service,r.returncode,re.findall(rb"([A-Za-z]{3,40}(?:Exception|Error|Violation))",r.stderr)[-7:],re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
-              check(success,'read-only eligibility guard')
-              check(b"HISTORY_BALANCED" in r.stdout and b"FINANCE_ARCHIVE_OK 8" in r.stdout,'financial history')
-              report('financial_history_all_totals_scoped',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
-          import signal,urllib.request,urllib.error
-          release=base/'releases'/('finance-archive-'+rev[:16])
-          check(release.resolve()==release and release.stat().st_uid==0 and (release.stat().st_mode & 0o077)==0,'release permissions')
-          prepared=json.loads((release/'prepared.json').read_text())
-          check(prepared['rev']==rev and prepared['time']>time.time()-10800,'unverified artifact')
-          check(not (release/'active.json').exists(),'already deployed')
-          candidate=release/'candidate.json'
-          previous=release/'previous.json'
-          def image_id(tag):return call('docker','image','inspect','--format','{{.Id}}',tag)
-          for cfg,kind in [(candidate,'created'),(previous,'original')]:
-              data=json.loads(cfg.read_text())
-              check(set(data)=={'services'} and set(data['services'])==set(services),'manifest services')
-              for service,spec in data['services'].items():
-                  expected={}
-                  check({k:v for k,v in spec.items() if k!='image'}==expected and image_id(spec['image'])==prepared[kind][service],'unexpected image or register')
-              ensure_environment(cfg)
-          for service in prev:
-              check(old[service]['Image']==prepared['original'][service],'concurrent update')
-          def proxy_request(path,expected):
-              addr='http://127.0.0.1:8080'
-              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
-              try:
-                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
-                      check(response.status==expected,'HTTP status')
-                      return response.read()
-              except urllib.error.HTTPError as err:
-                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
-                  check(err.code==expected,'auth boundary')
-                  return b""
-          def smoke(live_files):
-              current=proxy_request('/',200)
-              check(hashlib.sha256(current).hexdigest()==live_files['index.html'],'entry point')
-              for k in ['api/v1/stores/store-placeholder/monthly-settlement?month=2026-11','api/v1/auth/me','api/v1/store-settlements','api/v1/admin/finance/summary','api/v1/promotion-invoices']:
-                  proxy_request('/'+k,401)
-              if live_files["index.html"]==prepared["web"]["index.html"]:
-                  proxy_request("/api/v1/admin/finance/registered-fees?month=2026-10&feeDirection=PROMOTION&includeStoreHistory=true",401)
-                  proxy_request("/api/v1/admin/finance/registered-fees/export?month=2026-10&feeDirection=PROMOTION&includeStoreHistory=true&version="+"0"*64,401)
-              referenced=set(re.findall(r'assets/[a-zA-Z0-9_.-]+',current.decode()))
-              check(referenced and referenced.issubset(live_files.keys()),'missing HTTP entry asset')
-              verified=0
-              for path,h in live_files.items():
-                  if not path.startswith('assets/'):continue
-                  if path not in referenced and prepared['previous_web'].get(path)==prepared['web'].get(path):continue
-                  check(re.fullmatch('assets/[a-zA-Z0-9_.-]+',path),'unsafe asset')
-                  verified+=1
-                  check(hashlib.sha256(proxy_request('/'+path,200)).hexdigest()==h,'asset')
-              report('web_and_auth_verified',verified,'active_deps',len(referenced))
-          def idle():
-              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
-              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
-              check(r.returncode==0,'workload status')
-              return r.stdout.strip()==b'0'
-          def when_idle():
-              for i in range(45):
-                  if idle():return
-                  if i%10==0:report('waiting_for_business_task')
-                  time.sleep(8)
-              raise RuntimeError('active business task')
-          def wait_service(service,want):
-              for _ in range(42):
-                  state=settings(service)
-                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
-                      before=envmap(old[service]);now=envmap(state)
-                      check(all(before.get(k)==now.get(k) for k in before ),'runtime config parity')
-                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
-                      if want!=prepared['original'][service] and service!='web':
-                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
-                      return
-                  time.sleep(2)
-              raise RuntimeError('unhealthy '+service)
-          def reload_web():
-              docker('proxy','nginx','-t')
-              docker('proxy','nginx','-s','reload')
-              time.sleep(2)
-          def switch(override,service):
-              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
-              if r.returncode:
-                  report('switch_error',service,r.returncode)
-                  raise RuntimeError('service start')
-              kind='created' if override==candidate else 'original'
-              wait_service(service,prepared[kind][service])
-              report('started',service,kind,prepared[kind][service][7:19])
-          def record(name,fields):
-              p=release/name
-              tmp=release/(name+'.partial')
-              tmp.write_text(json.dumps(fields,sort_keys=True))
-              tmp.replace(p)
-          smoke(prepared['previous_web'])
-          warmcheck(candidate)
-          probe_history_api(candidate)
-
-          when_idle()
-          check(all(x['Id']==old[k]['Id'] for k,x in collect_live().items()),'deployment changed')
-          check(query_revision()=='20261223_0080','database changed')
-          before={s:old[s]['Image'] for s in prev}
-          record('before.json',{'images':before,'entry':entry,'time':int(time.time()),'schema':query_revision()})
-          changed=[]
-          def abort(*args): raise RuntimeError('interrupted')
-          for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,abort)
-          try:
-              for s in services:
-                  changed.append(s)
-                  switch(candidate,s)
-                  reload_web()
-              smoke(prepared['web'])
-              probe_history_api()
-              check(query_revision()=='20261223_0080','unexpected migration')
-              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in settings("api")["Mounts"]),'read-only mount')
-              report("read_only_history_mount",True)
-              check(all(settings(s)['Id']==old[s]['Id'] for s in ['worker','publication-worker','proxy']),"unrelated restart")
-              for s in services:wait_service(s,prepared['created'][s])
-              record('active.json',{'rev':rev,'time':int(time.time()),'images':prepared['created'],'web':prepared['web']['index.html'],'schema':query_revision()})
-              report('active',rev,prepared['web']['index.html'][:16],query_revision())
-          except BaseException:
-              report('rollback_start')
-              for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
-              errors=[]
-              for s in services:
-                  if s not in changed:continue
-                  try:switch(previous,s)
-                  except Exception:errors.append(s)
-              try:
-                  reload_web()
-                  smoke(prepared['previous_web'])
-              except Exception:errors.append('smoke')
-              report('rollback_finished',not errors,*errors)
-              record('rollback.json',{'time':int(time.time()),'errors':errors,'rev':rev})
-              raise
+              return settings(s)["Config"]["Labels"]["com.docker.compose.project.config_files"].split(',')
+          for a in ("api","web","publication-worker","worker"):
+              report('prefix',a,[b for b in ("api","worker","web","publication-worker") if layers(a)[:len(layers(b))]==layers(b)])
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
