@@ -170,8 +170,8 @@ def test_ranking_live_api_independent_follow_rates_and_empty_filter(
         expect(card).to_contain_text("33.33%（1/3）")
         row = page.locator("tbody tr").first if width == 1440 else page.locator(".data-table-mobile-card").first
         expect(row).to_contain_text("33.33%（1/3）")
-        help_button = row.get_by_role("button", name="累计跟进率（辅助）口径说明", exact=True)
-        expect(help_button).to_have_text("累计跟进率（辅助）")
+        help_button = row.get_by_role("button", name="累计跟进率口径说明", exact=True)
+        expect(help_button).to_have_text("累计跟进率")
         expect(page.locator(".tooltip-trigger").filter(has_text="?")).to_have_count(0)
         if width == 390:
             help_button.tap()

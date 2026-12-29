@@ -116,7 +116,7 @@ export function ClueDailyOverview(props: Props) {
       render: row => rateCell(cohort(row, period)[1], cohort(row, period)[2]) },
     { key: "verified", title: "近30天线索自店核销率（考核）", align: "right", numeric: true, width: 158,
       render: row => rateCell(row.verified, row.received) },
-    { key: "linked_verified", title: "近30天线索核销率（参考）", align: "right", numeric: true, width: 158,
+    { key: "linked_verified", title: "近30天线索核销率", align: "right", numeric: true, width: 158,
       render: row => row.linked_verified == null ? "—" : rateCell(row.linked_verified, row.received) },
     { key: "working", title: "待首跟 / 续跟 / 未联系上", align: "right", numeric: true, width: 200,
       render: row => [row.waiting_first, row.waiting_more, row.waiting_contact].map(count).join(" / ") },
@@ -159,7 +159,7 @@ export function ClueDailyOverview(props: Props) {
       <MetricCard label="近30天线索自店核销率（考核）" value={percent(total.verified, total.received)}
         meta={"截至昨日 · " + fraction(total.verified, total.received)}
         description="门店按承接轮次考核自店核销，保留原店回补。管理层按正式接收的订单去重，接收后在辖区内任一门店有效核销即计一次。" interactiveTooltip />
-      <MetricCard label="近30天线索核销率（参考）" value={total.linked_verified == null ? "—" : percent(total.linked_verified, total.received)}
+      <MetricCard label="近30天线索核销率" value={total.linked_verified == null ? "—" : percent(total.linked_verified, total.received)}
         meta={total.linked_verified == null ? "历史版本无此项" : "截至昨日 · " + fraction(total.linked_verified, total.received)}
         description="与考核列共用分母，按关联订单的有效核销状态统计，不限核销门店或辖区。" interactiveTooltip />
     </MetricStrip>

@@ -62,15 +62,21 @@ for (const width of [1440, 390]) {
       const card = page.locator(".metric-card").filter({ hasText: "24小时跟进率（考核）" });
       await card.getByText("50%（5/10）", { exact: false }).waitFor();
       assert.match(await card.innerText(), /有效 3 \/ 样本 10/);
-      const orders = page.locator(".metric-card").filter({ hasText: "订单核销率（非考核）" });
+      for (const block of [page.locator(".metric-card").first().locator(".."), page.locator("thead")]) {
+        const labels = await block.textContent();
+        assert.match(labels, /24小时跟进率（考核）/);
+        assert.match(labels, /线索自店核销率（考核）/);
+        assert.doesNotMatch(labels, /（参考）|（非考核）|（辅助）/);
+      }
+      const orders = page.locator(".metric-card").filter({ hasText: "订单核销率" });
       assert.match(await orders.innerText(), /40%/);
       assert.match(await page.locator(".metric-card").filter({ hasText: "线索自店核销率（考核）" }).innerText(), /20%/);
-      assert.match(await page.locator(".metric-card").filter({ hasText: "线索核销率（参考）" }).innerText(), /50%/);
-      const selfCard = page.locator(".metric-card").filter({ hasText: "抖音核销量（非考核）" });
+      assert.match(await page.locator(".metric-card").filter({ hasText: "线索核销率" }).innerText(), /50%/);
+      const selfCard = page.locator(".metric-card").filter({ hasText: "抖音核销量" });
       assert.equal(await selfCard.locator(".metric-card__value").innerText(), "7");
       const row = width === 1440 ? page.locator("tbody tr").first() : page.locator(".data-table-mobile-card").first();
       assert.match(await row.innerText(), /30%（3\/10）/);
-      assert.match(await row.innerText(), /累计跟进率（辅助）.*50%（5\/10）/s);
+      assert.match(await row.innerText(), /累计跟进率.*50%（5\/10）/s);
       assert.match(await row.innerText(), /20%（2\/10）/);
       const help = card.getByRole("button", { name: "24小时跟进率（考核）口径说明", exact: true });
       await help.focus();

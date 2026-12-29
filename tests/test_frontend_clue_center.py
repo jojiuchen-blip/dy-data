@@ -488,10 +488,10 @@ def test_clue_dashboard_metrics_use_current_business_labels() -> None:
             'label="线索总数"',
             'label="可跟进线索"',
             'label="24小时跟进率（考核）"',
-            'label="累计跟进率（辅助）"',
+            'label="累计跟进率"',
             'label="线索自店核销率（考核）"',
-            'label="线索核销率（参考）"',
-            'label="抖音核销量（非考核）"',
+            'label="线索核销率"',
+            'label="抖音核销量"',
         ],
     )
     for field in ("follow_24h_rate", "follow_any_rate", "verification_rate", "linked_verification_rate", "self_store_verification_count"):

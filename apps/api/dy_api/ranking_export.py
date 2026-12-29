@@ -12,26 +12,26 @@ from apps.api.dy_api.ranking_snapshots import read_snapshot_report, sort_ranking
 from apps.api.dy_api.clue_product_scope import PRODUCT_SCOPE_LABELS
 
 LEVEL_LABELS = {"group": "集团", "service_center": "中心", "district": "大区", "area": "区域", "store": "门店"}
-METRIC_LABELS = {"order_average": "抖音店均订单量排行", "follow_24h_rate": "24小时有效跟进率排行",
+METRIC_LABELS = {"order_average": "抖音店均订单量排行", "follow_24h_rate": "24小时有效跟进率排行（考核）",
     "verification_rate": "线索自店核销率排行（考核）",
-    "linked_verification_rate": "线索核销率排行（参考）",
-    "order_verification_rate": "订单核销率排行（非考核）", "follow_any_rate": "累计跟进率排行",
+    "linked_verification_rate": "线索核销率排行",
+    "order_verification_rate": "订单核销率排行", "follow_any_rate": "累计跟进率排行",
     "self_store_verification_count": "自店核销量排行"}
 METRIC_COLUMNS = {
-    "order_average": [("order_average", "店均订单量", "0.00"), ("order_count", "抖音订单量（辅助）", "0"), ("store_count", "适用门店数", "0")],
+    "order_average": [("order_average", "店均订单量", "0.00"), ("order_count", "抖音订单量", "0"), ("store_count", "适用门店数", "0")],
     "follow_24h_rate": [
-        ("follow_24h_rate", "24小时有效跟进率", "0.00%"),
+        ("follow_24h_rate", "24小时有效跟进率（考核）", "0.00%"),
         ("follow_numerator", "24小时有效跟进数", "0"), ("follow_denominator", "24小时有效跟进分母", "0"),
         ("follow_any_rate", "跟进率", "0.00%"),
         ("follow_any_numerator", "跟进率分子", "0"), ("follow_any_denominator", "跟进率分母", "0"),
         ],
-    "order_verification_rate": [("order_verification_rate", "订单核销率（非考核）", "0.00%"),
+    "order_verification_rate": [("order_verification_rate", "订单核销率", "0.00%"),
         ("order_verification_numerator", "售出且已核销订单数", "0"), ("order_verification_denominator", "售出订单数", "0")],
-    "linked_verification_rate": [("linked_verification_rate", "线索核销率（参考）", "0.00%"),
+    "linked_verification_rate": [("linked_verification_rate", "线索核销率", "0.00%"),
         ("linked_verification_numerator", "已核销线索数", "0"), ("verification_denominator", "接收样本数", "0")],
     "verification_rate": [("verification_rate", "线索自店核销率（考核）", "0.00%"),
         ("verification_numerator", "归属核销数", "0"), ("verification_denominator", "接收样本数", "0"),
-        ("self_store_verification_count", "抖音核销量（非考核）", "0")],
+        ("self_store_verification_count", "抖音核销量", "0")],
     "follow_any_rate": [("follow_any_rate", "累计跟进率", "0.00%"),
         ("follow_any_numerator", "累计有效跟进数", "0"), ("follow_any_denominator", "跟进样本分母", "0")],
     "self_store_verification_count": [("self_store_verification_count", "自店核销量（订单去重）", "0")],

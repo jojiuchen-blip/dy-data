@@ -182,12 +182,12 @@ def workbook(response):
 def test_export_four_metric_sheets_with_two_level_sections(preview_client):
     login(preview_client)
     book = workbook(preview_client.get(EXPORT, params={**PARAMS, "levels": "district,area"}))
-    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索自店核销率排行（考核）", "线索核销率排行（参考）", "订单核销率排行（非考核）"]
+    assert book.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行（考核）", "线索自店核销率排行（考核）", "线索核销率排行", "订单核销率排行"]
     for sheet in book:
         values = [cell.value for row in sheet for cell in row]
         assert "大区排行" in values and "区域排行" in values
         assert "baseline" in str(values) and "2026-09-01" in str(values)
-    assert "抖音订单量（辅助）" in [c.value for row in book.worksheets[0] for c in row]
+    assert "抖音订单量" in [c.value for row in book.worksheets[0] for c in row]
     follow_headers = [c.value for row in book.worksheets[1] for c in row]
     assert {"跟进率", "跟进率分母"} <= set(follow_headers)
     assert "跟进动作衡量指标" not in follow_headers
@@ -285,4 +285,4 @@ def test_api_and_export_share_business_denominator_keep_action_independent(previ
     exported = dict(zip(headers, next(row for row in rows if isinstance(row[0], int))))
     assert (exported["24小时有效跟进分母"], exported["跟进率分母"]) == (3, 3)
     assert "跟进动作衡量指标" not in headers
-    assert (exported["24小时有效跟进率"], exported["跟进率"]) == (.333333, .666667)
+    assert (exported["24小时有效跟进率（考核）"], exported["跟进率"]) == (.333333, .666667)

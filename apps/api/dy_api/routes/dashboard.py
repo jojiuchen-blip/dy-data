@@ -141,7 +141,7 @@ DOUYIN_RANKING_DEFINITIONS = [
     },
     {
         "key": "follow_24h_rate",
-        "label": "抖音线索24小时有效跟进率",
+        "label": "24小时跟进率（考核）",
         "description": "门店按本轮分配、管理层按首次正式分配起算24小时。管理层在辖区内按订单去重，转派不重置计时。",
     },
     {
@@ -151,17 +151,17 @@ DOUYIN_RANKING_DEFINITIONS = [
     },
     {
         "key": "linked_verification_rate",
-        "label": "线索核销率（参考）",
+        "label": "线索核销率",
         "description": "按接收线索看关联订单的最终有效核销状态，不限核销门店或辖区。与线索自店核销率共用分母，仅供参考。",
     },
     {
         "key": "order_verification_rate",
-        "label": "订单核销率（非考核）",
+        "label": "订单核销率",
         "description": "销售归属订单中已核销的比例，含未进入线索池的订单。",
     },
     {
         "key": "follow_any_rate",
-        "label": "累计跟进率（辅助）",
+        "label": "累计跟进率",
         "description": "与24小时跟进率共用分母，计入超过24小时的有效提交。",
     },
     {

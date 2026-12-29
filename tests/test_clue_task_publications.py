@@ -283,7 +283,7 @@ def test_get_and_export_are_pinned_read_only_and_export_new_metrics(board_client
         workbook = load_workbook(BytesIO(exported.content))
         assert len(workbook.worksheets) == 3
         assert all(ids["douyin-ranking"] in sheet["A3"].value for sheet in workbook)
-        assert any("抖音核销量（非考核）" in str(cell.value) for row in workbook.worksheets[0] for cell in row)
+        assert any("抖音核销量" in str(cell.value) for row in workbook.worksheets[0] for cell in row)
     finally:
         event.remove(db_session.bind, "before_cursor_execute", guard)
     assert statements
@@ -295,13 +295,13 @@ def test_default_export_preserves_follow_headers_and_shared_denominator_order(bo
         "periodStart": "2026-11-17", "periodEnd": "2026-11-26", "levels": "store"})
     assert response.status_code == 200, response.text[:200]
     workbook = load_workbook(BytesIO(response.content))
-    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行", "线索自店核销率排行（考核）", "线索核销率排行（参考）", "订单核销率排行（非考核）"]
+    assert workbook.sheetnames == ["抖音店均订单量排行", "24小时有效跟进率排行（考核）", "线索自店核销率排行（考核）", "线索核销率排行", "订单核销率排行"]
     sheet = workbook.worksheets[1]
     rows = list(sheet.values)
     header_at = next(index for index, row in enumerate(rows) if row[0] == "排名")
     headers = list(rows[header_at])
     assert len(headers) == len(set(headers))
-    assert headers[3:] == ["24小时有效跟进率", "24小时有效跟进数", "24小时有效跟进分母",
+    assert headers[3:] == ["24小时有效跟进率（考核）", "24小时有效跟进数", "24小时有效跟进分母",
                            "跟进率", "跟进率分子", "跟进率分母"]
     at_24h, at_any = headers.index("24小时有效跟进分母"), headers.index("跟进率分母")
     by_name = {row[1]: row for row in rows[header_at + 1:] if row[1]}
