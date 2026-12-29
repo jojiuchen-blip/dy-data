@@ -11,35 +11,9 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-156-159-release-20261229'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 14
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: cac6d25c4211e3e91b01f98dd5bf5b6923fe86ee
-          fetch-depth: 8
-          persist-credentials: false
-      - name: Prepare strictly scoped source delta
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          python3 - <<'PY' > "$RUNNER_TEMP/check.py"
-          import base64,hashlib,json,subprocess
-          def git(*args):return subprocess.check_output(["git",*args])
-          base="d3a46a504578a9b07e763ced6a2b22f53b6c5ced"
-          rev="cac6d25c4211e3e91b01f98dd5bf5b6923fe86ee"
-          assert git("rev-parse","HEAD").decode().strip()==rev and git("rev-parse","HEAD^").decode().strip()==base
-          paths=git("diff","--name-only",base,rev,"--","apps","alembic").decode().splitlines()
-          assert set(paths)=={"apps/api/dy_api/clue_daily_poster.py"}
-          git("diff","--check",base,rev)
-          def raw(c,path):return git("show",c+":"+path).replace(b"\r\n",b"\n")
-          print("rev=",repr(rev))
-          print("manifest=",repr({p:[hashlib.sha256(raw(c,p)).hexdigest() for c in [base,rev]] for p in paths}))
-          print("import base64")
-          print("assets={}")
-          for p in paths:print("assets["+repr(p)+"]=base64.b64decode("+repr(base64.b64encode(raw(rev,p)))+")")
-          PY
-      - name: Verify and activate only the clean WeCom poster template without sending
+      - name: Read-only encrypted export of the two requested report images, no sending
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -55,284 +29,74 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
+          import subprocess,base64,re,sys,json
+          common=r'''
+          import datetime,json,os,zlib,base64
+          from cryptography.hazmat.primitives.asymmetric import padding
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from apps.api.dy_api.db import get_session_factory
+          from sqlalchemy import text
+          from apps.api.dy_api import clue_daily
+          day=datetime.datetime.now(clue_daily.SHANGHAI).date()
+          assert day.isoformat()=='2026-12-29'
+          def seal(d):
+              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqXWzeOpekcdmpp5oJI4iaUx7ebcaLhww0z358C0QnIFPYfiq3g4YTZxCax+qG1+apREJp9rXhxTrSe/qSWATxiYXhugtyKweAKA2PTY+77ZEMmql+9umnIi3BIr8ihzht+OYzoFmM/SlMwxdORQSxq+0AOQDo+8IQtOGbgPVQvq6L9eHcOEStBu+E8QDr+CBs1PTLJDjpYcSpU6t2y6dEBV0mr8QBl0QgBsuQ5RfyUViU368OQ4/lfhesYloFQk0a3K3aq9tC3hYsELf/fhO7kYwQ0gjoiJ+/Xwf9CT/dOk/yzfGEHT3QZcOotGKfr4irbcyoZN/NQt50/xP8sYVndoq1XyVh/OIbR2yrJj83vPGyBt4d7YV78bhL75BbZJQPaeg6QFMU9CLF6Bq5YEOazrcz5+jj2yo9wskgasgFOJzWMwr6qyRv7ahX9MXecsvDZ2oyxJMEpAAM/IVw/7lyBMr3gQrao5FRuzso+t+/jvQjINpgXEBdRSiBsAoA0g1AgMBAAE='))
+              secret=AESGCM.generate_key(256)
+              nonce=os.urandom(12)
+              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
+              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
+          '''
+          def collect(service,code):
+              res=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=(common+code).encode(),capture_output=True,timeout=300)
+              lines=[s[6:] for s in res.stdout.splitlines() if re.fullmatch(rb'SEALED[a-zA-Z0-9+/=]{520,14000000}',s)]
+              if res.returncode or len(lines)!=1:
+                  print('metrics156 image verification failed',file=sys.stderr)
+                  raise RuntimeError('preview gate')
+              return lines[0].decode()
+          stats=collect("worker",r'''
+          from apps.api.dy_api import clue_daily_delivery as delivery, clue_daily_poster as renderer
+          from apps.api.dy_api.models import ClueDailyEdition
           from pathlib import Path
-          os.umask(0o077)
-          def report(*message): print("metrics156",*message,flush=True)
-          def call(*args,limit=60):
-              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
-              if r.returncode:raise RuntimeError("command failed")
-              return r.stdout.decode().strip()
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def settings(s):
-              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
-          def check(ok,error):
-              if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','worker']
-          lock=open('/run/dy-dashboard-release.lock','a')
-          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-          check(os.geteuid()==0 and base.resolve()==base,'host')
-          usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
-          
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
-          
-          prev={'api':'78cbf4ee4ac9','worker':'b5d6b0edc262','publication-worker':'66ad102490ca','web':'03f953521623','proxy':'65645c7bb6a0'}
-          def collect_live():
-              current={s:settings(s) for s in prev}
-              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
-              return current
-          old=collect_live()
-          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
-          check(entry.startswith('8c6f0ef9926fec8d') and query_revision()=='20261229_0157','unexpected web or schema')
-          def layers(s):
-              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
-              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
-              return items
-          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
-          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
-          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
-          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
-          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
-          report('baseline',query_revision(),entry[:16],len(backups),'backups')
-          if backups:
-              with backups[0].open("rb") as f:
-                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
-              report('backup_check',status.returncode==0)
-              check(status.returncode==0,'backup list')
-          
-          check(backups,'backup missing')
-          def construct_env():
-              # Match the running service without serializing account configuration.
-              current=envmap(old["api"])
-              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
-              return dict(os.environ,**additional)
-          def args_for(override,*args):
-              base_layers=layers("api")
-              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
-          def compose(override,*args,limit=135,feed=None):
-              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
-          check(layers("worker")==layers("api")[:-1] and layers("web")==layers("api") and layers("publication-worker")==layers("api")[:-3] and fp(layers("api"))=="9c84af3dafb4" and fp(layers("worker"))=="7ab71819dd87" and fp(layers("publication-worker"))=="4444f1d34b9f",'unverified compose lineage')
-          def ensure_environment(override):
-              r=compose(override,'config','--format','json')
-              check(r.returncode==0,'compose validation')
-              cfg=json.loads(r.stdout)
-              for s in prev:
-                  spec=cfg["services"][s]
-                  actual=envmap(old[s])
-                  diff=[k for k,v in spec.get("environment",{}).items() if str(v).replace('$$','$')!=actual.get(k)]
-                  if diff:report('config_difference',s,len(diff))
-                  check(not diff and not spec.get("privileged"),"environment drift")
-                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),"mount drift")
-                  if s in ('web','api'):
-                      check(old[s]["HostConfig"]["RestartPolicy"]["Name"]==spec.get('restart','no'),'restart drift')
-          def warmcheck(override):
-              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(r.returncode==0,'dashboard readiness')
-          import re,tarfile,zipfile,collections
-          def capacity():
-              # deploy/tencent/deploy.sh: separate minimum available percentage and byte reserve.
-              for path in {base,backups[0].parent}:
-                  capacity=shutil.disk_usage(path)
-                  reserve=10737418240+backups[0].stat().st_size*150//100
-                  percent=capacity.free*100//capacity.total
-                  report('capacity',capacity.free,'bytes',percent,'percent',reserve,'bytes required','latest',backups[0].stat().st_size)
-                  check(capacity.free>=reserve and percent>=15,'capacity for next backup')
-          capacity()
-          
-          import signal, base64, urllib.request, urllib.error
-          check(any(m["Destination"]=="/run/private/promotion-history.json" and not m["RW"] for m in old["api"]["Mounts"]),'finance archive')
-          release=base/'releases'/('lead-poster-'+rev[:16])
-          check(release.resolve()==release,"release path")
-          release.mkdir(mode=0o700,exist_ok=True)
-          check(release.stat().st_uid==0 and not release.stat().st_mode & 0o077,'release permissions')
-          check(not (release/'active.json').exists(),'already deployed')
-          candidate=release/'candidate.json'
-          previous=release/'previous.json'
-          def verified_container(service,tag):
-              return call("docker","image","inspect","--format","{{.Id}}",tag)
-          def image_name(service,kind):return "dy-lead-poster-"+service+":"+kind+"-"+rev[:16]
-          def build_image(root,service,files):
-              oldname=image_name(service,'previous')
-              newname=image_name(service,'candidate')
-              call('docker','tag',old[service]['Image'],oldname)
-              check(verified_container(service,oldname)==old[service]['Image'],'rollback identity')
-              data=['FROM '+oldname,'LABEL org.opencontainers.image.revision="'+rev+'"']
-              if service=='web':
-                  data.append("COPY dist/ /usr/share/nginx/html/")
-              else:
-                  data.extend("COPY "+k+" /app/"+k for k in files)
-              (root/'Dockerfile').write_text('\n'.join(data)+'\n')
-              r=subprocess.run(['docker','build','--pull=false','--network=none','-t',newname,str(root)],capture_output=True,timeout=185)
-              if r.returncode:
-                  report("derived_image_failed",service,r.returncode)
-                  raise RuntimeError("image build")
-              fingerprint=verified_container(service,newname)
-              report('image',service,fingerprint[7:19])
-              return fingerprint
-          def proxy_request(path,expected):
-              addr='http://127.0.0.1:8080'
-              req=urllib.request.Request(addr+path,headers={"Cache-Control":"no-cache"})
-              try:
-                  with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=8) as response:
-                      check(response.status==expected,'HTTP status')
-                      return response.read()
-              except urllib.error.HTTPError as err:
-                  if err.code!=expected:report('http_mismatch',path if path.startswith('/api/') else 'asset',err.code,expected)
-                  check(err.code==expected,'auth boundary')
-                  return b""
-          def idle():
-              sql="SELECT count(*) FROM job_runs WHERE status='running' AND finished_at IS NULL AND (lease_expires_at>now() OR (lease_expires_at IS NULL AND COALESCE(state_updated_at,started_at)>now()-interval '90 minutes'))"
-              r=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','sh','-ec','psql -X -v ON_ERROR_STOP=1 -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],input=(sql+";\n").encode(),capture_output=True,timeout=20)
-              check(r.returncode==0,'workload status')
-              return r.stdout.strip()==b'0'
-          def when_idle():
-              for i in range(45):
-                  if idle():return
-                  if i%10==0:report('waiting_for_business_task')
-                  time.sleep(8)
-              raise RuntimeError('active business task')
-          def wait_service(service,want):
-              for _ in range(42):
-                  state=settings(service)
-                  if state['Image']==want and state['State']['Running'] and state['State'].get('Health',{}).get('Status','healthy')=='healthy':
-                      before=envmap(old[service]);now=envmap(state)
-                      check(all(before.get(k)==now.get(k) for k in before ),'runtime config parity')
-                      check(state['HostConfig']['RestartPolicy']['Name']==old[service]['HostConfig']['RestartPolicy']['Name'],'restart policy')
-                      if want!=prepared['original'][service] and service=='api':
-                          check(now.get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline period')
-                      return
-                  time.sleep(2)
-              raise RuntimeError('unhealthy '+service)
-          def reload_web():
-              docker('proxy','nginx','-t')
-              docker('proxy','nginx','-s','reload')
-              time.sleep(2)
-          def switch(override,service):
-              r=compose(override,'up','-d','--no-build','--pull','never','--no-deps','--force-recreate','--timeout','60',service,limit=155)
-              if r.returncode:
-                  report('switch_error',service,r.returncode)
-                  raise RuntimeError('service start')
-              kind='created' if override==candidate else 'original'
-              wait_service(service,prepared[kind][service])
-              report('started',service,kind,prepared[kind][service][7:19])
-          def record(name,fields):
-              p=release/name
-              tmp=release/(name+'.partial')
-              tmp.write_text(json.dumps(fields,sort_keys=True))
-              tmp.replace(p)
-          
-          probe_code="from datetime import datetime\nfrom apps.api.dy_api import clue_daily as cd,clue_daily_delivery as d,clue_daily_poster as render\nfrom apps.api.dy_api.db import get_session_factory\nfrom sqlalchemy import text\nimport re, hashlib\nday=datetime.now(cd.SHANGHAI).date()\nwith get_session_factory()() as s:\n    s.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    ed=cd.latest(s,day)\n    assert day.isoformat()==\"2026-12-29\" and ed and ed.revision>=38\n    assert ed.content['wecom_v33']['metric_scope']==3\n    assert not d.blocked_reason(s,day,ed) and not d.poster_blocked(s,day,ed)\n    assert d.preview(ed,'test',d.receipts(s,day,'test'))[\"mode\"]==\"image\"\n    for part in (1,2):\n        html=d.poster_html(ed,'test',True,part)\n        occurrences=html.count('class=\"lead-rate\"')\n        locals_=html.count('class=\"local-rate\"')\n        assert locals_>0 and occurrences==0\n        assert html.count('class=\"lead-rates\"')==locals_\n        assert '全部线索关联订单的去向分布' in html and '线索自店核销率' in html\n        assert ('class=\"tile is-ver\"' if part==1 else 'class=\"seg-stat sn-ver\"') in html\n        name='中心总览' if part==1 else '大区明细'\n        if old:\n            assert html.count(\"【试发】【更正】\")==2\n            stable=html.replace(\"【试发】【更正】\",\"\")\n        else:\n            assert '试发' not in html and '更正' not in html\n            stable=html.replace('data-target=\"test\" data-correction=\"1\" ','')\n            for tgt in ['live','test']:\n                for corr in [False,True]:\n                    variant=d.poster_html(ed,tgt,corr,part)\n                    assert variant.replace(f'data-target=\"{tgt}\" data-correction=\"{int(corr)}\" ','')==stable\n        assert f'<title>精诚养车 · 抖音线索经营日报（{name}）' in stable\n        assert f'\">{name} · ' in stable\n        if render_png:\n            png=render.render_poster_png(html)\n            assert png.startswith(b\"\\x89PNG\") and 10000<len(png)<=render.WECOM_IMAGE_MAX_BYTES\n        print('PAIR',ed.revision,part,locals_,occurrences,hashlib.sha256(stable.encode()).hexdigest(),flush=True)\n"
-          
-          def require_quiet():
-              when_idle()
-              for i in range(50):
-                  busy=sql("""select (select count(*) from clue_daily_deliveries where status in ('queued','running','sending') or (status='unknown' and updated_at>now()-interval '90 seconds'))+
-                      (select count(*) from pg_locks where locktype='advisory' and classid=0 and objid in (159000,159001,159002) and granted)""")
-                  if busy=="0" and idle():return
-                  time.sleep(3)
-              raise RuntimeError('business service busy')
-          def validate_http():
-              check(hashlib.sha256(proxy_request('/',200)).hexdigest()==entry,'web changed')
-              proxy_request('/api/v1/admin/clue-daily/cloud',401)
-              proxy_request('/api/v1/dashboard/douyin-ranking',401)
-              proxy_request('/api/v1/auth/me',401)
-              proxy_request('/admin/clue-daily',200)
-              check(settings("proxy")["Id"]==old["proxy"]["Id"] and settings("web")["Id"]==old["web"]["Id"],'unrelated services')
-          def probe(service,original=False,staging=False,render_png=False):
-              source=("old="+str(original)+"\nrender_png="+str(render_png)+"\n"+probe_code).encode()
-              if staging:
-                  result=compose(candidate,'run','--rm','--no-deps','-T',service,'python','-B','-',feed=source,limit=220)
-              else:
-                  result=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=source,capture_output=True,timeout=180)
-              if result.returncode:
-                  report("probe_problem",service,re.findall(rb'([A-Za-z_]*(?:Error|Refused))',result.stderr)[-4:],re.findall(rb'File "<stdin>", line ([0-9]+)',result.stderr)[-2:])
-              lines=re.findall(rb'(?m)^PAIR (\d+) ([12]) (\d+) (\d+) ([0-9a-f]{64})$',result.stdout)
-              check(len(lines)==2 and not result.returncode,"image validation")
-              report('poster',service,'old' if original else ('staged' if staging else 'running'),"revision",int(lines[0][0]),"self",*[int(x[2]) for x in lines],"green",*[int(x[3]) for x in lines],"png",render_png)
-              return [(r,n,count,h) for r,n,count,green,h in lines]
-          def same_outputs():
-              baseline=probe("api",original=True)
-              for s in services:
-                  after=probe(s,staging=True,render_png=(s=='worker'))
-                  check(after==baseline,'unrelated poster change or newer snapshot')
-              report("all_non_label_html_equal")
-          def check_changed_files(service,orig):
-              for path,hashes in manifest.items():
-                  got=docker(service,'sha256sum',path).split()[0]
-                  check(got==hashes[int(not orig)],'asset drift')
-          validate_http()
-          for service in services:check_changed_files(service,True)
-          check(all(settings(s)['Id']==old[s]['Id'] for s in prev),'input drift')
-          with tempfile.TemporaryDirectory(dir=release) as tmp:
-              root=Path(tmp)
-              for k,v in assets.items():
-                  check(k in manifest and digest(v)==manifest[k][1],'content digest')
-                  dest=root/k
-                  check(dest.resolve().is_relative_to(root),'file scope')
-                  dest.parent.mkdir(parents=True,exist_ok=True)
-                  dest.write_bytes(v)
-                  dest.chmod(0o644)
-                  if k.endswith('.py'):compile(v,k,'exec')
-              created={s:build_image(root,s,list(assets)) for s in services}
-          prepared={'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':created,'web':{'index.html':entry},'time':int(time.time())}
-          for kind in ('candidate','previous'):
-              record(kind+'.json',{'services':{s:{'image':image_name(s,kind)} for s in services}})
-              ensure_environment(release/(kind+'.json'))
-          record('prepared.json',prepared)
-          capacity()
-          warmcheck(previous)
-          same_outputs()
-          require_quiet()
-          check(all(settings(s)['Id']==old[s]['Id'] for s in prev) and query_revision()=='20261229_0157','concurrent change')
-          record('before.json',{'rev':rev,'time':int(time.time()),'entry':entry,'images':prepared['original']})
-          changed=[]
-          def abort(*args):raise RuntimeError('interrupted')
-          for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,abort)
-          try:
-              for s in services:
-                  require_quiet()
-                  changed.append(s)
-                  switch(candidate,s)
-                  if s=='api':reload_web()
-                  check_changed_files(s,False)
-                  mounts=lambda data:sorted((m['Source'],m['Destination'],m['RW']) for m in data['Mounts'])
-                  check(mounts(settings(s))==mounts(old[s]),'mounts changed')
-              for i in range(20):
-                  logs=subprocess.run(['docker','logs','--tail','300',settings('worker')['Id']],capture_output=True,timeout=8)
-                  if b'cloud_push_started lanes=3' in logs.stdout+logs.stderr:break
-                  time.sleep(2)
-              else:raise RuntimeError('scheduling not ready')
-              check(settings('publication-worker')['Id']==old['publication-worker']['Id'],'publisher changed')
-              validate_http()
-              docker('publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
-              check(query_revision()=='20261229_0157','schema changed')
-              check(probe('api')==probe('worker'),'live render mismatch')
-              capacity()
-              record('active.json',{'rev':rev,'time':int(time.time()),'images':created,'web':entry,'schema':query_revision()})
-              report('active',rev,query_revision(),'no_configuration_or_database_change')
-          except BaseException:
-              for sig in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT):signal.signal(sig,signal.SIG_IGN)
-              errors=[]
-              for service in changed:
-                  try:switch(previous,service)
-                  except Exception:errors.append(service)
-              try:
-                  reload_web()
-                  validate_http()
-              except Exception:errors.append('http')
-              record('rollback.json',{'time':int(time.time()),'errors':errors,'rev':rev})
-              report('rollback_complete',not errors,*errors)
-              raise
+          import hashlib,re
+          assert hashlib.sha256(Path(renderer.__file__).read_bytes()).hexdigest()=="e8a0c04823f45ba245d86f806a0bd7a365115ff3ff1aff845d4f154c5ca71b33"
+          docs={}
+          with get_session_factory()() as session:
+              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+              current=clue_daily.latest(session,day)
+              assert current and current.revision>=38
+              assert not delivery.blocked_reason(session,day,current) and not delivery.poster_blocked(session,day,current)
+              original=session.get(ClueDailyEdition,(day,37))
+              for ed in [original,current]:
+                  if not ed:continue
+                  snap=datetime.datetime.fromisoformat(ed.content['snapshot_at']).astimezone(clue_daily.SHANGHAI)
+                  assert ed.content["wecom_v33"]["metric_scope"]==3
+                  pages=[delivery.poster_html(ed,"live",False,part) for part in (1,2)]
+                  for part,page in enumerate(pages,1):
+                      assert "试发" not in page and "更正" not in page
+                      assert (("中心总览" if part==1 else "大区明细")+" · ") in page
+                      assert "全部线索关联订单的去向分布" in page and 'class="lead-rate"' not in page
+                  docs[ed.revision]=(snap.strftime("%H:%M"),pages)
+              formal=session.execute(text("select count(*) from clue_daily_robots where target='live'")).scalar()
+              sent=session.execute(text("select count(*) from clue_daily_deliveries where report_date=:day and target='live'"),{"day":day}).scalar()
+          payload={"formal":formal,"deliveries":sent,"reports":[]}
+          for rev,(cut,pages) in docs.items():
+              pair=[]
+              for page in pages:
+                  html=re.sub(r'\b[0-9]{2}:[0-9]{2}\b','SNAPSHOT',page.split("<body",1)[1])
+                  png=renderer.render_poster_png(page)
+                  assert png.startswith(b"\x89PNG") and 10000<len(png)<=renderer.WECOM_IMAGE_MAX_BYTES
+                  pair.append({"hash":hashlib.sha256(html.encode()).hexdigest(),"png":base64.b64encode(png).decode()})
+              payload["reports"].append({"day":day.isoformat(),"revision":rev,"snapshot":cut,"pair":pair})
+          seal(payload)
+          ''')
+          print(json.dumps({'posters':stats}))
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lead-poster-clean
+          path: ${{ runner.temp }}/review.sealed
+          retention-days: 1
+          if-no-files-found: error
