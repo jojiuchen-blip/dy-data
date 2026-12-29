@@ -11,9 +11,9 @@ jobs:
   cloud-push:
     if: github.ref == 'refs/heads/ops/dydata-156-159-release-20261229'
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 90
     steps:
-      - name: Read-only encrypted export of the two requested report images, no sending
+      - name: Read-only check of today’s two images and prepare one-use public key for live setup
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,74 +29,22 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          import subprocess,base64,re,sys,json
-          common=r'''
-          import datetime,json,os,zlib,base64
-          from cryptography.hazmat.primitives.asymmetric import padding
-          from cryptography.hazmat.primitives import hashes,serialization
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          from apps.api.dy_api.db import get_session_factory
-          from sqlalchemy import text
-          from apps.api.dy_api import clue_daily
-          day=datetime.datetime.now(clue_daily.SHANGHAI).date()
-          assert day.isoformat()=='2026-12-29'
-          def seal(d):
-              public=serialization.load_der_public_key(base64.b64decode('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqXWzeOpekcdmpp5oJI4iaUx7ebcaLhww0z358C0QnIFPYfiq3g4YTZxCax+qG1+apREJp9rXhxTrSe/qSWATxiYXhugtyKweAKA2PTY+77ZEMmql+9umnIi3BIr8ihzht+OYzoFmM/SlMwxdORQSxq+0AOQDo+8IQtOGbgPVQvq6L9eHcOEStBu+E8QDr+CBs1PTLJDjpYcSpU6t2y6dEBV0mr8QBl0QgBsuQ5RfyUViU368OQ4/lfhesYloFQk0a3K3aq9tC3hYsELf/fhO7kYwQ0gjoiJ+/Xwf9CT/dOk/yzfGEHT3QZcOotGKfr4irbcyoZN/NQt50/xP8sYVndoq1XyVh/OIbR2yrJj83vPGyBt4d7YV78bhL75BbZJQPaeg6QFMU9CLF6Bq5YEOazrcz5+jj2yo9wskgasgFOJzWMwr6qyRv7ahX9MXecsvDZ2oyxJMEpAAM/IVw/7lyBMr3gQrao5FRuzso+t+/jvQjINpgXEBdRSiBsAoA0g1AgMBAAE='))
-              secret=AESGCM.generate_key(256)
-              nonce=os.urandom(12)
-              key=public.encrypt(secret,padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
-              blob=zlib.compress(json.dumps(d,ensure_ascii=False).encode(),9)
-              print('SEALED'+base64.b64encode(key+nonce+AESGCM(secret).encrypt(nonce,blob,None)).decode())
-          '''
-          def collect(service,code):
-              res=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=(common+code).encode(),capture_output=True,timeout=300)
-              lines=[s[6:] for s in res.stdout.splitlines() if re.fullmatch(rb'SEALED[a-zA-Z0-9+/=]{520,14000000}',s)]
-              if res.returncode or len(lines)!=1:
-                  print('metrics156 image verification failed',file=sys.stderr)
-                  raise RuntimeError('preview gate')
-              return lines[0].decode()
-          stats=collect("worker",r'''
-          from apps.api.dy_api import clue_daily_delivery as delivery, clue_daily_poster as renderer
-          from apps.api.dy_api.models import ClueDailyEdition
+          import subprocess,sys,os,time,base64,re,hashlib
           from pathlib import Path
-          import hashlib,re
-          assert hashlib.sha256(Path(renderer.__file__).read_bytes()).hexdigest()=="e8a0c04823f45ba245d86f806a0bd7a365115ff3ff1aff845d4f154c5ca71b33"
-          docs={}
-          with get_session_factory()() as session:
-              session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-              current=clue_daily.latest(session,day)
-              assert current and current.revision>=38
-              assert not delivery.blocked_reason(session,day,current) and not delivery.poster_blocked(session,day,current)
-              original=session.get(ClueDailyEdition,(day,37))
-              for ed in [original,current]:
-                  if not ed:continue
-                  snap=datetime.datetime.fromisoformat(ed.content['snapshot_at']).astimezone(clue_daily.SHANGHAI)
-                  assert ed.content["wecom_v33"]["metric_scope"]==3
-                  pages=[delivery.poster_html(ed,"live",False,part) for part in (1,2)]
-                  for part,page in enumerate(pages,1):
-                      assert "试发" not in page and "更正" not in page
-                      assert (("中心总览" if part==1 else "大区明细")+" · ") in page
-                      assert "全部线索关联订单的去向分布" in page and 'class="lead-rate"' not in page
-                  docs[ed.revision]=(snap.strftime("%H:%M"),pages)
-              formal=session.execute(text("select count(*) from clue_daily_robots where target='live'")).scalar()
-              sent=session.execute(text("select count(*) from clue_daily_deliveries where report_date=:day and target='live'"),{"day":day}).scalar()
-          payload={"formal":formal,"deliveries":sent,"reports":[]}
-          for rev,(cut,pages) in docs.items():
-              pair=[]
-              for page in pages:
-                  html=re.sub(r'\b[0-9]{2}:[0-9]{2}\b','SNAPSHOT',page.split("<body",1)[1])
-                  png=renderer.render_poster_png(page)
-                  assert png.startswith(b"\x89PNG") and 10000<len(png)<=renderer.WECOM_IMAGE_MAX_BYTES
-                  pair.append({"hash":hashlib.sha256(html.encode()).hexdigest(),"png":base64.b64encode(png).decode()})
-              payload["reports"].append({"day":day.isoformat(),"revision":rev,"snapshot":cut,"pair":pair})
-          seal(payload)
-          ''')
-          print(json.dumps({'posters':stats}))
+          def invoke(src,extra=b'',service="api",timeout=100):
+              result=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-B','-'],input=extra+src.encode(),capture_output=True,timeout=timeout)
+              for item in result.stdout.decode(errors="replace").splitlines():
+                  if item.startswith("REPORT "): print("metrics156",item[7:],flush=True)
+              if result.returncode:
+                  print("metrics156 halted",result.returncode,re.findall(rb'File "<stdin>", line ([0-9]+)',result.stderr)[-2:],re.findall(rb'(\w+Error|Refused):',result.stderr)[-2:])
+                  raise SystemExit(1)
+          invoke("from datetime import datetime\nimport time,hashlib,re\nfrom pathlib import Path\nfrom apps.api.dy_api import clue_daily as cd,clue_daily_delivery as d\nfrom apps.api.dy_api.db import get_session_factory\nfrom sqlalchemy import text,select\nfactory=get_session_factory()\nday=datetime.now(cd.SHANGHAI).date()\ndef out(*a): print(\"REPORT\",*a,flush=True)\ndef require(ok,flag):\n    if not ok:\n        out(\"STOP\",flag)\n        raise SystemExit(2)\nrequire(day.isoformat()==\"2026-12-29\",\"day\")\nrequire(hashlib.sha256(Path(d.poster.__file__).read_bytes()).hexdigest()==\"e8a0c04823f45ba245d86f806a0bd7a365115ff3ff1aff845d4f154c5ca71b33\",\"template\")\nrequire(d.configured(),\"secret_unavailable\")\ndef snapshot(ed):\n    return datetime.fromisoformat(ed.content[\"snapshot_at\"]).astimezone(cd.SHANGHAI).strftime(\"%H:%M\")\ndef page(ed,p):\n    html=d.poster_html(ed,\"live\",False,p)\n    require((\"中心总览\" if p==1 else \"大区明细\") in html and all(k in html for k in (\"抖音线索经营日报\",\"全部线索关联订单的去向分布\",\"线索自店核销率\")) and all(k not in html for k in (\"试发\",\"更正\",'class=\"lead-rate\"')),\"poster\")\n    return re.sub(r'\\b[0-9]{2}:[0-9]{2}\\b','SNAPSHOT',html.split(\"<body\",1)[1])\ndef review(s,ed):\n    require(ed and not d.blocked_reason(s,day,ed) and not d.poster_blocked(s,day,ed),\"not_ready\")\n    info=ed.content.get(\"wecom_v33\",{})\n    require(info.get(\"metric_scope\")==3 and info.get(\"window_end\")==\"2026-12-28\",\"wrong_window\")\n    data=d.preview(ed,\"live\",[])\n    require(data.get(\"mode\")==\"image\" and data[\"parts\"]==[\"中心总览\",\"大区明细\"] and not data[\"correction\"],\"mode\")\n    for part in (1,2):page(ed,part)\n    return data\nwith factory() as s:\n    s.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\n    previous=s.get(cd.ClueDailyEdition,(day,37))\n    published=s.get(cd.ClueDailyEdition,(day,39))\n    current=cd.latest(s,day)\n    review(s,current)\n    live=s.get(d.Robot,\"live\")\n    out(\"status\",live is not None,live.enabled if live else False,live.send_at if live else None,len(d.receipts(s,day,\"live\")))\n    out(\"latest\",current.revision,snapshot(current))\n    for known in (previous,published):\n        if not known:continue\n        out(\"prior\",known.revision,snapshot(known),\"unchanged\",*[page(known,p)==page(current,p) for p in (1,2)],\"orders_identical\",known.content[\"wecom_v33\"][\"orders_30d\"]==current.content[\"wecom_v33\"][\"orders_30d\"],\"linked_identical\",known.content[\"wecom_v33\"][\"linked_orders_30d\"]==current.content[\"wecom_v33\"][\"linked_orders_30d\"],\"followed_identical\",known.content[\"total\"][\"followed\"]==current.content[\"total\"][\"followed\"],\"old_eligible\",not (d.blocked_reason(s,day,known) or d.poster_blocked(s,day,known)))\n    last=d.receipts(s,day,\"test\")\n    out(\"last_test\",[(r.revision,r.part,r.status) for r in last[:2]])\n    require(not live and not d.receipts(s,day,\"live\"),\"already_configured\")\n    require(not s.scalar(select(d.Receipt).where(d.Receipt.target==\"live\",d.Receipt.status==\"queued\").limit(1)),\"queued\")\n")
+          os.umask(0o077)
+          assert os.geteuid()==0
+          slot=Path('/run/dy-lead-live-20261229-001.pem')
+          with slot.open('xb') as dst:
+              subprocess.run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:3072'],stdout=dst,stderr=subprocess.DEVNULL,check=True)
+          pub=subprocess.check_output(['openssl','pkey','-in',str(slot),'-pubout','-outform','DER'])
+          print('ONETIMEPUBLIC',base64.b64encode(pub).decode())
           PY
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lead-poster-clean
-          path: ${{ runner.temp }}/review.sealed
-          retention-days: 1
-          if-no-files-found: error
+          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
