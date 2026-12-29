@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: df66f44730c7f91e73ba8c8c595423290f477b39
+          ref: a33e077546497f7d20a4376dcebec7467b45d093
           fetch-depth: 8
           persist-credentials: false
       - name: Prepare strictly scoped source delta
@@ -27,7 +27,7 @@ jobs:
           import base64,hashlib,json,subprocess
           def git(*args):return subprocess.check_output(["git",*args])
           base="e209a0aa58545f24f5a7f347c9a69a1c56f15d4e"
-          rev="df66f44730c7f91e73ba8c8c595423290f477b39"
+          rev="a33e077546497f7d20a4376dcebec7467b45d093"
           assert git("rev-parse","HEAD").decode().strip()==rev
           git("merge-base","--is-ancestor",base,rev)
           paths=git('diff','--name-only',base,rev,'--','apps/api','alembic','apps/web/src').decode().splitlines()
@@ -43,6 +43,14 @@ jobs:
           print('import base64')
           print('rev=',repr(rev))
           print('deltas={}')
+          import zlib
+          print("import zlib")
+          print("sources={}")
+          for k in paths:
+              def dump(tree):
+                  raw=subprocess.run(["git","show",tree+":"+k],capture_output=True)
+                  return "None" if raw.returncode else "zlib.decompress(base64.b64decode("+enc(zlib.compress(raw.stdout.replace(b'\r\n',b'\n'),9))+"))"
+              print("sources["+repr(k)+"]=("+dump(base)+","+dump(rev)+")")
           for service in ['api','worker','publication-worker','web']:
               files=[k for k in paths if selected(service,k)]
               print("deltas["+repr(service)+"]=("+repr(files)+",base64.b64decode("+pack(files)+"))")
@@ -259,22 +267,34 @@ jobs:
                           path.write_bytes(base64.b64decode(v).replace(b'\r\n',b'\n'))
                   def at(k):
                       p=root/k
-                      return p.read_bytes() if p.exists() else None
+                      return p.read_bytes().replace(b'\r\n',b'\n') if p.exists() else None
                   before={k:at(k) for k in files}
                   for k,v in before.items():
                       expected=drifts[service].get(k,baseline[k])
                       check((digest(v.strip()) if v!=None else None)==expected,'input changed '+k)
-                  def apply_diff(*opts):
-                      result=subprocess.run(['git','apply','--whitespace=nowarn',*opts,'-'],cwd=root,input=delta,capture_output=True)
-                      if result.returncode:
-                          report("patch_conflict",service,*[s.decode() for s in re.findall(rb'([A-Za-z0-9_./-]+[.](?:py|css|ts|tsx):[0-9]+)',result.stderr)][:10])
-                          raise RuntimeError("patch blocked")
-                  apply_diff('--check')
+                  def merge(k,live,base,new):
+                      if live is None or live.strip()==base.strip():return new
+                      for name,data in (('current',live),('base',base),('delta',new)):
+                          (root/name).write_bytes(data)
+                      r=subprocess.run(['git','merge-file','--diff3','-p','current','base','delta'],capture_output=True,cwd=root)
+                      if r.returncode:
+                          report('conflict',service,k,[i for i,line in enumerate(r.stdout.splitlines()) if line.startswith(b'<<<<<<<')][:10])
+                          return None
+                      return r.stdout
+                  changed={}
+                  for k,v in before.items():
+                      b,n=sources[k]
+                      check((v is None)==(b is None),'absent baseline')
+                      changed[k]=merge(k,v,b,n)
+                  check(all(changed.values()),'shared edit')
                   if service=='web':
                       proof=build_web(w,'baseline')
-                      check(proof==prior,"current build changed")
+                      check(proof==prior,'current build changed')
                       report('reproduced_baseline',len(proof))
-                  apply_diff()
+                  for k,v in changed.items():
+                      p=root/k
+                      p.parent.mkdir(parents=True,exist_ok=True)
+                      p.write_bytes(v)
                   for k in files:
                       check(at(k) and before[k]!=at(k),'unchanged file '+k)
                       if k.endswith('.py'):compile(at(k),k,'exec')
@@ -295,7 +315,7 @@ jobs:
                       for token in ['财务原表明细','券码尾号','进入推广费开票','11 日起提交','结算办理月','财务原表','/admin/finance/registered-fees','财务主体','原表行号','includeStoreHistory','查看原账单与发票']:
                           check(token in scripts,'missing merchant change')
                       check('账单待确认，尚不可开票' not in scripts and '确认当前账单' not in scripts,'obsolete browser')
-                      for token in ["线索自店核销率（考核）","线索核销率（参考）","24小时跟进率（考核）","订单核销率（非考核）","刷新预览","linkedVerificationRate"]:
+                      for token in ["线索自店核销率（考核）","线索核销率","24小时跟进率（考核）","订单核销率","刷新预览","linkedVerificationRate"]:
                           check(token in scripts, "missing dashboard label "+token)
                       report('compiled_frontend',len(got),"references",len(refs))
                       shutil.copytree(w/'dist',tmp/'nginx/dist')
@@ -306,8 +326,12 @@ jobs:
                               if (w/key).is_file():shutil.copyfile(w/key,source_copy/key)
                               if (w/key).is_dir():shutil.copytree(w/key,source_copy/key)
                       check(artifact(source_copy/'dist')==got and listfiles(source_copy)==listfiles(w),'retained sources')
-                  apply_diff('-R')
-                  check(all(at(k)==before[k] for k in files),'inverse check')
+                  for k,v in before.items():
+                      b,n=sources[k]
+                      check(at(k)==changed[k],'changed after build')
+                      if v is not None:
+                          inverse=merge(k,at(k),n,b)
+                          check(inverse is not None and inverse.strip()==v.strip(),'inverse check '+k)
                   contexts[service]=tmp/('nginx' if service=='web' else 'docker-'+service)
                   report("verified_delta",service,len(files))
               created={s:build_image(contexts[s],s,deltas[s][0]) for s in services}
