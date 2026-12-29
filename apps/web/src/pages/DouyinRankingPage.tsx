@@ -155,7 +155,7 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
       key: "name",
       title: LEVEL_OPTIONS.find((item) => item.value === level)?.label ?? "组织",
       align: "left",
-      minWidth: 180,
+      minWidth: level === "store" ? 180 : 100,
       render: (row) => {
         const href = drilldownHref(row, level, periodStart, periodEnd, groupName, serviceCenterName, districtName, areaName, sortBy, productScope);
         return href ? <a href={href}>{row.name}</a> : row.name;
@@ -164,7 +164,7 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
     { key: "storeCount", title: metricTitle("适用门店数", averageDescription), align: "right", numeric: true, render: (row) => formatInteger(row.storeCount) },
     { key: "orderCount", title: metricTitle("抖音订单量", orderDescription), align: "right", numeric: true, render: (row) => formatInteger(row.orderCount) },
     { key: "orderAverage", title: metricTitle("店均订单量", averageDescription), align: "right", numeric: true, render: (row) => displayAverage(row.orderAverage) },
-    { key: "follow24hRate", title: metricTitle("24小时跟进率", FOLLOW_24H_DESCRIPTION), align: "right", numeric: true, render: (row) => <><span className="ranking-follow-main">{displayRate(metricsWarming ? undefined : row.follow24hRate)}（{displayCount(metricsWarming ? undefined : row.followNumerator)}/{displayCount(metricsWarming ? undefined : row.followDenominator)}）</span><AuxiliaryFollowRates metrics={metricsWarming ? undefined : row} /></> },
+    { key: "follow24hRate", title: metricTitle("24小时跟进率（考核）", FOLLOW_24H_DESCRIPTION), align: "right", numeric: true, render: (row) => <><span className="ranking-follow-main">{displayRate(metricsWarming ? undefined : row.follow24hRate)}（{displayCount(metricsWarming ? undefined : row.followNumerator)}/{displayCount(metricsWarming ? undefined : row.followDenominator)}）</span><AuxiliaryFollowRates metrics={metricsWarming ? undefined : row} /></> },
     { key: "verificationRate", title: metricTitle("线索自店核销率（考核）", VERIFICATION_RATE_DESCRIPTION), align: "right", numeric: true, render: (row) => `${displayRate(metricsWarming ? undefined : row.verificationRate)}（${displayCount(metricsWarming ? undefined : row.verificationNumerator)}/${displayCount(metricsWarming ? undefined : row.verificationDenominator)}）` },
     { key: "linkedVerificationRate", title: metricTitle("线索核销率（参考）", LINKED_VERIFICATION_DESCRIPTION), align: "right", numeric: true, render: (row) => `${displayRate(metricsWarming ? undefined : row.linkedVerificationRate)}（${displayCount(metricsWarming ? undefined : row.linkedVerificationNumerator)}/${displayCount(metricsWarming ? undefined : row.verificationDenominator)}）` },
     { key: "orderVerificationRate", title: metricTitle("订单核销率（非考核）", ORDER_VERIFICATION_DESCRIPTION), align: "right", numeric: true, render: (row) => `${displayRate(metricsWarming ? undefined : row.orderVerificationRate)}（${displayCount(metricsWarming ? undefined : row.orderVerificationNumerator)}/${displayCount(metricsWarming ? undefined : row.orderVerificationDenominator)}）` },
@@ -204,8 +204,8 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
       {!ranking && rankingResource.loading ? <ResourcePanel>正在加载打榜指标…</ResourcePanel> : !ranking ? <ResourcePanel tone="error">打榜看板暂不可用。</ResourcePanel> : (
         <>
           <MetricStrip columns={6}>
-            <MetricCard interactiveTooltip hideTooltipIcon label="抖音订单量" value={formatInteger(totals?.orderCount ?? 0)} meta={<><TooltipLabel label="店均订单量" description={averageDescription} interactive hideIcon /> {displayAverage(totals?.orderAverage)} · {sourceLabel}</>} description={orderDescription} />
-            <MetricCard interactiveTooltip hideTooltipIcon label="24小时跟进率" value={displayRate(metricsWarming ? undefined : totals?.follow24hRate)} meta={<><div>有效 {displayCount(metricsWarming ? undefined : totals?.followNumerator)} / 样本 {displayCount(metricsWarming ? undefined : totals?.followDenominator)}</div><AuxiliaryFollowRates metrics={metricsWarming ? undefined : totals} /></>} description={`${productLabel}对应的正式分配任务。${FOLLOW_24H_DESCRIPTION}`} />
+            <MetricCard interactiveTooltip hideTooltipIcon label="抖音订单量" value={formatInteger(totals?.orderCount ?? 0)} meta={<><TooltipLabel label="店均订单量" description={averageDescription} interactive hideIcon /> {displayAverage(totals?.orderAverage)}</>} description={orderDescription} />
+            <MetricCard interactiveTooltip hideTooltipIcon label="24小时跟进率（考核）" value={displayRate(metricsWarming ? undefined : totals?.follow24hRate)} meta={<><div>有效 {displayCount(metricsWarming ? undefined : totals?.followNumerator)} / 样本 {displayCount(metricsWarming ? undefined : totals?.followDenominator)}</div><AuxiliaryFollowRates metrics={metricsWarming ? undefined : totals} /></>} description={`${productLabel}对应的正式分配任务。${FOLLOW_24H_DESCRIPTION}`} />
             <MetricCard interactiveTooltip hideTooltipIcon label="线索自店核销率（考核）" value={displayRate(metricsWarming ? undefined : totals?.verificationRate)} meta={`核销 ${displayCount(metricsWarming ? undefined : totals?.verificationNumerator)} / 接收线索 ${displayCount(metricsWarming ? undefined : totals?.verificationDenominator)}`} description={VERIFICATION_RATE_DESCRIPTION} />
             <MetricCard interactiveTooltip hideTooltipIcon label="线索核销率（参考）" value={displayRate(metricsWarming ? undefined : totals?.linkedVerificationRate)} meta={`核销 ${displayCount(metricsWarming ? undefined : totals?.linkedVerificationNumerator)} / 接收线索 ${displayCount(metricsWarming ? undefined : totals?.verificationDenominator)}`} description={LINKED_VERIFICATION_DESCRIPTION} />
             <MetricCard interactiveTooltip hideTooltipIcon label="订单核销率（非考核）" value={displayRate(metricsWarming ? undefined : totals?.orderVerificationRate)} meta={`核销 ${displayCount(metricsWarming ? undefined : totals?.orderVerificationNumerator)} / 售出 ${displayCount(metricsWarming ? undefined : totals?.orderVerificationDenominator)}`} description={ORDER_VERIFICATION_DESCRIPTION} />
@@ -216,7 +216,7 @@ export function DouyinRankingPage({ searchParams }: DouyinRankingPageProps) {
             description={`共 ${ranking.total} 个结果 · 统计 ${ranking.periodStart.slice(0, 10)} 至 ${ranking.periodEnd.slice(0, 10)} · 数据源：${sourceLabel}`}
             title={`${LEVEL_OPTIONS.find((item) => item.value === level)?.label ?? "组织"}排名 · ${RANKING_METRIC_OPTIONS.find((item) => item.value === sortBy)?.label}`}
           >
-            {rows.length ? <DataTable columns={columns} rows={rows} /> : <ResourcePanel>当前统计范围没有可展示数据，请检查筛选范围及快照更新状态。</ResourcePanel>}
+            {rows.length ? <DataTable tableClassName="douyin-metric-table" columns={columns} rows={rows} /> : <ResourcePanel>当前统计范围没有可展示数据，请检查筛选范围及快照更新状态。</ResourcePanel>}
             <TablePagination page={page} pageSize={PAGE_SIZE} total={ranking.total}
               totalPages={Math.max(1, Math.ceil(ranking.total / PAGE_SIZE))}
               rowsOnPage={rows.length} loading={rankingResource.loading || rankingResource.refreshing}

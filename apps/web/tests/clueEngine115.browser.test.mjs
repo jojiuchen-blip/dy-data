@@ -126,7 +126,7 @@ for (const width of [1440, 390]) {
     const cards = page.locator(".clue-metric-grid");
     await cards.getByText("抖音核销量（非考核）", { exact: true }).waitFor();
     const metric = (label) => cards.locator(".metric-card").filter({ has: page.locator(".metric-card__label").getByText(label, { exact: true }) }).locator(".metric-card__value");
-    assert.equal(await metric("24小时跟进率").innerText(), "30%");
+    assert.equal(await metric("24小时跟进率（考核）").innerText(), "30%");
     assert.equal(await metric("累计跟进率（辅助）").innerText(), "60%");
     assert.equal(await metric("抖音核销量（非考核）").innerText(), "7");
     if (width === 390) await page.getByRole("button", { name: /^筛选/ }).click();
@@ -147,11 +147,11 @@ for (const width of [1440, 390]) {
     await page.reload();
     await cards.getByText("暂不可用", { exact: true }).first().waitFor();
     assert.equal(await metric("抖音核销量（非考核）").innerText(), "暂不可用");
-    assert.equal(await metric("24小时跟进率").innerText(), "暂不可用");
+    assert.equal(await metric("24小时跟进率（考核）").innerText(), "暂不可用");
     mode = "warming";
     await page.reload();
     await cards.getByText("暂不可用", { exact: true }).first().waitFor();
-    assert.equal(await metric("24小时跟进率").innerText(), "暂不可用");
+    assert.equal(await metric("24小时跟进率（考核）").innerText(), "暂不可用");
     assert.equal(await metric("抖音核销量（非考核）").innerText(), "暂不可用");
     assert.doesNotMatch(await cards.innerText(), /0 \/ 0/);
   }));

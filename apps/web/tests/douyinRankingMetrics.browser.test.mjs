@@ -59,7 +59,7 @@ for (const width of [1440, 390]) {
       await page.getByRole("heading", { name: "抖音经营打榜看板", exact: true }).waitFor();
       assert.match(page.url(), /metrics\/douyin-ranking/);
       assert.ok(await page.title());
-      const card = page.locator(".metric-card").filter({ hasText: "24小时跟进率" });
+      const card = page.locator(".metric-card").filter({ hasText: "24小时跟进率（考核）" });
       await card.getByText("50%（5/10）", { exact: false }).waitFor();
       assert.match(await card.innerText(), /有效 3 \/ 样本 10/);
       const orders = page.locator(".metric-card").filter({ hasText: "订单核销率（非考核）" });
@@ -72,7 +72,7 @@ for (const width of [1440, 390]) {
       assert.match(await row.innerText(), /30%（3\/10）/);
       assert.match(await row.innerText(), /累计跟进率（辅助）.*50%（5\/10）/s);
       assert.match(await row.innerText(), /20%（2\/10）/);
-      const help = card.getByRole("button", { name: "24小时跟进率口径说明", exact: true });
+      const help = card.getByRole("button", { name: "24小时跟进率（考核）口径说明", exact: true });
       await help.focus();
       const tooltip = page.locator('[role="tooltip"]:popover-open');
       await tooltip.waitFor();

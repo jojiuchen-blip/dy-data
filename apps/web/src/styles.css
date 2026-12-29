@@ -8313,6 +8313,20 @@ a.metric-card:hover,
   text-align: left;
 }
 
+.data-table.douyin-metric-table {
+  table-layout: auto;
+  width: 100%;
+  min-width: max-content;
+}
+
+.data-table.douyin-metric-table :is(th, td) {
+  padding-inline: 8px;
+}
+
+.douyin-metric-table .ranking-follow-auxiliary {
+  color: var(--muted);
+}
+
 .ranking-follow-auxiliary {
   display: grid;
   gap: 6px;

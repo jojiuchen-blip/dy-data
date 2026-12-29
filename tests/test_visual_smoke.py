@@ -2925,8 +2925,8 @@ def test_douyin_board_dates_levels_and_auxiliary_follow(browser, vite_real_api_b
         expect(page.get_by_role("button", name="上一页", exact=True)).to_be_disabled()
         assert requested[-1]["page"] == ["1"]
         page.get_by_label("排名依据", exact=True).click()
-        page.get_by_role("option", name="24小时跟进率", exact=True).click()
-        expect(page.get_by_role("heading", name="门店排名 · 24小时跟进率", exact=True)).to_be_visible()
+        page.get_by_role("option", name="24小时跟进率（考核）", exact=True).click()
+        expect(page.get_by_role("heading", name="门店排名 · 24小时跟进率（考核）", exact=True)).to_be_visible()
         assert requested[-1]["sortBy"] == ["follow_24h_rate"]
         assert requested[-1]["page"] == ["1"]
         page.get_by_role("button", name="导出排行", exact=True).click()

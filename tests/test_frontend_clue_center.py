@@ -487,7 +487,7 @@ def test_clue_dashboard_metrics_use_current_business_labels() -> None:
         [
             'label="线索总数"',
             'label="可跟进线索"',
-            'label="24小时跟进率"',
+            'label="24小时跟进率（考核）"',
             'label="累计跟进率（辅助）"',
             'label="线索自店核销率（考核）"',
             'label="线索核销率（参考）"',

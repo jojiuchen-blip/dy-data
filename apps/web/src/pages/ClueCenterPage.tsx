@@ -1580,7 +1580,7 @@ export function ClueCenterPage({
             value={formatInteger(overview.active_clues)}
           />
           <MetricCard
-            label="24小时跟进率"
+            label="24小时跟进率（考核）"
             meta={metricsWarming ? "统一指标暂不可用" : metricSample(overview.follow_24h_numerator, overview.follow_denominator)}
             value={overviewRate(metricsWarming ? undefined : overview.follow_24h_rate)}
             description={FOLLOW_24H_DESCRIPTION}

@@ -110,7 +110,7 @@ export function ClueDailyOverview(props: Props) {
     { key: "follow", title: "已跟 / 待首跟", align: "right", numeric: true, width: 136,
       render: row => `${count(row.asof_followed)} / ${count(row.asof_pending)}` },
     { key: "ended", title: "结束未跟", align: "right", numeric: true, width: 104, render: row => count(row.asof_ended) },
-    { key: "timely", title: "24 小时跟进率", align: "right", numeric: true, width: 140,
+    { key: "timely", title: "24 小时跟进率（考核）", align: "right", numeric: true, width: 140,
       render: row => rateCell(cohort(row, period)[0], cohort(row, period)[2]) },
     { key: "cumulative", title: "累计跟进率", align: "right", numeric: true, width: 120,
       render: row => rateCell(cohort(row, period)[1], cohort(row, period)[2]) },
@@ -152,7 +152,7 @@ export function ClueDailyOverview(props: Props) {
         description="范围内全部有效门店。同店至少有一个已初始化门店账号即算激活，与昨日下发和邮箱状态无关。" interactiveTooltip />
     </MetricStrip>
     <MetricStrip columns={4} ariaLabel="跟进与核销">
-      <MetricCard label="24 小时跟进率" value={percent(timely, denominator)}
+      <MetricCard label="24 小时跟进率（考核）" value={percent(timely, denominator)}
         meta={range + " · " + fraction(timely, denominator)} description="门店从本轮分配起算，管理层从首次正式分配起算，转派不重置。" interactiveTooltip />
       <MetricCard label="累计跟进率" value={percent(cumulative, denominator)}
         meta={range + " · " + fraction(cumulative, denominator)} description="同批次截至快照有效跟进的比例，含超时跟进。门店按轮次，管理层按辖区内订单去重。" interactiveTooltip />
