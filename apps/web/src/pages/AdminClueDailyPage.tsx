@@ -265,7 +265,7 @@ export function AdminClueDailyPage({ account, canManage }: { account: string; ca
 
   return <div className="page-stack">
     <PageHeader eyebrow="管理后台" title="线索日报"
-      description={cloud ? "在云服务器上定时执行，群机器人链接仅可替换。" : tab === "region" && active?.preview?.mode === "image" ? "精诚养车 · 近 30 天线索跟进与订单去向，按订单核销率排名" : report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
+      description={cloud ? "在云服务器上定时执行，群机器人链接仅可替换。" : tab === "region" && active?.preview?.mode === "image" ? "精诚养车 · 近 30 天线索跟进与关联订单去向" : report ? `精诚养车 · ${report.ranking_date.slice(5)} 分配的 24 小时跟进率排名 · ${report.activity_date.slice(5)} 分配与跟进` : "按北京时间选择发报日，查看精诚养车线索及门店账号激活情况。"}
       actions={!cloud && <><DateField label="发报日" value={date} min="2026-09-03" disabled={busy}
         onChange={event => { if (date !== event.target.value) { setDate(event.target.value); setView(null); setMessage(""); } }} />
         <Button icon="sync" disabled={busy} onClick={() => reload()}>刷新</Button></>}

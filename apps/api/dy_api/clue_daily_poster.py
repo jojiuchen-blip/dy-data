@@ -167,6 +167,10 @@ def _metrics(
 def _table(content: dict, *, district: bool) -> str:
     report = content["wecom_v33"]
     level = "districts" if district else "centers"
+    # Archived sales-based editions keep their data, caption and comparison baseline.
+    linked = report["linked_orders_30d"] if report.get("metric_scope") == 3 else None
+    outcomes = linked[level] if linked is not None else report[f"orders_30d_{level}"]
+    heading = "全部线索关联订单的去向分布" if linked is not None else "全部订单去向分布"
     ranks = report["ranks"][level]
     previous = report.get("previous_ranks", {}).get(level, {})
     by_region = {row["region"]: row for row in content[level] if row.get("region")}
@@ -175,7 +179,7 @@ def _table(content: dict, *, district: bool) -> str:
     for region, rank in sorted(ranks.items(), key=lambda item: item[1]):
         if type(rank) is not int or rank < 1:
             raise ValueError("当前名次必须是正整数")
-        orders = report[f"orders_30d_{level}"].get(region, _EMPTY_ORDERS)
+        orders = outcomes.get(region, _EMPTY_ORDERS)
         clues = report[level].get(region, _EMPTY_CLUES)
         cells = _metrics(by_region.get(region, {}), clues, orders, report["total"], district=district)
         rows.append(f"""<tr>
@@ -189,7 +193,7 @@ def _table(content: dict, *, district: bool) -> str:
 
     footer = ""
     if not district:
-        orders = report["orders_30d"]
+        orders = linked["total"] if linked is not None else report["orders_30d"]
         clues = report["total"]
         cells = _metrics(content["total"], clues, orders, clues, district=False, total=True)
         footer = f"""<tfoot><tr>
@@ -217,7 +221,7 @@ def _table(content: dict, *, district: bool) -> str:
         <th scope="col" class="ta-left">{"大区 · 中心" if district else "服务中心"}</th>
         <th scope="col" class="th-act-col">账号激活率</th>
         <th scope="col" class="th-follow">近30天线索跟进率</th>
-        <th scope="col" class="th-seg"><div class="th-seg-flex"><span>全部订单去向分布</span>
+        <th scope="col" class="th-seg"><div class="th-seg-flex"><span>{heading}</span>
           <span class="th-seg-legend">{_legend("bar" if district else "tile")}</span></div></th>
       </tr></thead>
       <tbody data-slot="rows">{"".join(rows)}</tbody>{footer}
@@ -284,6 +288,15 @@ def _summary(content: dict, cut: str, *, district: bool) -> str:
 
 def _notes(content: dict, snapshot: datetime, window: str, *, district: bool) -> str:
     report = content["wecom_v33"]
+    if report.get("metric_scope") == 3:
+        scope = "大区" if district else "中心"
+        end = date.fromisoformat(report["window_end"])
+        return (
+            f'<div><b>口径说明</b>　按近 30 天正式分到各{scope}的线索关联订单统计去向，'
+            f'同一{scope}内按订单去重，按已核销占比降序。跨店核销计入已核销。</div>'
+            f'<div><b>数据范围</b>　分配截至 {end.month}月{end.day}日，订单状态、跟进与激活截至 '
+            f'{snapshot.month}月{snapshot.day}日 {snapshot:%H:%M}。跟进率低于全国时标红，激活率低于 20% 时标红。</div>'
+        )
     if district:
         count = len(report["ranks"]["districts"])
         clues = report["total"]

@@ -83,6 +83,39 @@ def test_rolling_orders_and_leads_have_independent_denominators(db_session):
     assert summary["orders_30d_centers"]["丙"]["open"] == 1
     assert set(summary["ranks"]["districts"]) == {"甲 / 同名", "乙 / 同名", "丙 / 北"}
     assert "multi" not in json.dumps(summary)
+    linked = summary["linked_orders_30d"]
+    assert linked["total"] == dict(total=2, verified=0, refunded=0, open=2)
+    assert {k: v["open"] for k, v in linked["centers"].items()} == {"甲": 1, "乙": 1, "丙": 1}
+    assert linked["districts"]["甲 / 同名"]["open"] == linked["districts"]["乙 / 同名"]["open"] == 1
+
+
+def test_distribution_uses_all_formal_assignments_not_sales_or_follow_eligibility(db_session):
+    s = db_session
+    _ready(s)
+    window = rolling.RollingReport(END)
+    roster = dict(ROSTER, D=("丁店", "甲 / 同名 / 四"), E=("戊店", "甲 / 其他 / 五"))
+    _paid(s, "prior", "available", "refunded", days=45)
+    _verify(s, "cross", order_id="prior", coupon_id="prior-0", store="C", hour=36*24 + 1)
+    for store in ("A", "D", "E", "B", "B"):
+        _observe(window, "prior", store, 48)
+    _paid(s, "refund", "refunded")
+    window.observe(SimpleNamespace(order_id="refund", store_id="B", assigned_at=MIDNIGHT - timedelta(hours=3),
+                                   follow_denominator=0))
+    _paid(s, "sale", "available")
+    _observe(window, "sale", "B", 12)
+    _paid(s, "nolead", "available")
+    summary = window.build(s, NOW, roster, {"centers": [], "districts": []}, "ready")
+    linked = summary["linked_orders_30d"]
+    assert linked["total"] == dict(total=3, verified=1, refunded=1, open=1)
+    assert linked["centers"]["乙"] == linked["total"]
+    assert linked["centers"]["甲"] == dict(total=1, verified=1, refunded=0, open=0)
+    assert set(linked["districts"]) == {"甲 / 同名", "甲 / 其他", "乙 / 同名"}
+    assert linked["districts"]["甲 / 同名"] == linked["districts"]["甲 / 其他"] == linked["centers"]["甲"]
+    assert summary["total"]["leads"] == 2
+    assert summary["orders_30d"] == dict(total=3, verified=0, refunded=1, open=2)
+    assert summary["ranks"]["centers"] == {"甲": 1, "乙": 2}
+    assert "prior" not in json.dumps(summary)
+
 
 
 def test_national_includes_unassigned_and_child_sales_follow_period_start_roster(db_session, monkeypatch):
@@ -148,7 +181,7 @@ def _img_edition(s, revision=1):
     edition = _edition(s, revision=revision)
     example = sample()
     data = example["wecom_v33"]
-    data.update(metric_scope=2, window_start="2026-11-23", window_end="2026-12-22", source="ready", unmapped_leads=0)
+    data.update(metric_scope=3, window_start="2026-11-23", window_end="2026-12-22", source="ready", unmapped_leads=0)
     edition.content = edition.content | {
         "wecom_v33": data, "snapshot_at": END.replace(hour=8, minute=51).isoformat(),
         "centers": example["centers"], "districts": example["districts"],

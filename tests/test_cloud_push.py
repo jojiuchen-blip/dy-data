@@ -41,6 +41,8 @@ def test_denied(client, db_session, username):
         db_session.commit()
     _login(client, username)
     assert client.get(URL).status_code == 403
+    assert client.post(URL + "/preview/sales").status_code == 403
+    assert client.get(URL + "/preview/gz/sample").status_code == 403
     assert client.put(URL + "/sms", json=FORM).status_code == 403
 
 
@@ -224,7 +226,14 @@ def test_cloud_admin_smoke(browser, vite_real_api_base_url, width, db_session):
         _stub(page, state={"images": True, "configured": True, "snapshot": True})
 
         def handle(route):
-            if route.request.method == "PUT":
+            if "/preview/" in route.request.url:
+                if route.request.method == "POST":
+                    result = {"account": "sample", "ticket": "ticket"}
+                else:
+                    result = dict(account="sample", status="ready", at="2026-12-29 10:35", note="仅供预览",
+                                  parts=[dict(title=x, text=x+"正文", image=None) for x in ("广州三区", "广州二区")])
+                route.fulfill(content_type="application/json", body=api_payload(result))
+            elif route.request.method == "PUT":
                 config.save(
                     db_session,
                     "sales",
@@ -247,6 +256,14 @@ def test_cloud_admin_smoke(browser, vite_real_api_base_url, width, db_session):
         page.get_by_role("tab", name="企微日报").click()
         expect(page.get_by_text("15:00　爆单监测")).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
+        for label in ("预览经营日报", "预览爆单提醒", "预览广州大区日报"):
+            page.get_by_role("button", name=label, exact=True).click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog.get_by_text("广州三区正文")).to_be_visible()
+            dialog.get_by_role("tab", name="广州二区").click()
+            expect(dialog.get_by_text("广州二区正文")).to_be_visible()
+            assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 2")
+            dialog.get_by_role("button", name="完成").click()
         page.get_by_placeholder("填写企微群名称").first.fill("模拟开发群")
         page.locator("input[type=password]").first.fill(HOOK + KEY)
         page.get_by_role("button", name="保存配置").first.click()
@@ -388,3 +405,68 @@ def test_post_redemption_refund_requires_same_order_voucher_and_completed_period
     actions = business.successful_refunds([sale, *others], cutoff)
     assert business.after_redemption(actions, row) == paid
     assert business.after_redemption(actions, dict(row, verify_time=cutoff)) is None
+
+
+def test_admin_preview_only_uses_templates_and_never_needs_webhook(client, db_session, monkeypatch):
+    from apps.api.dy_api.cloud_push import preview
+
+    _login(client, "system-admin", "test-password")
+    factory = sessionmaker(db_session.get_bind())
+    monkeypatch.setattr(business, "daily", lambda factory, day: ["昨日文字", b"PNG"])
+    for bad in ("day7", "notice", "sms", "live", "unknown"):
+        assert client.post(URL + "/preview/" + bad).status_code == 409
+    endpoint = URL + "/preview/sales"
+    ticket = client.post(endpoint).json()["data"]["ticket"]
+    assert client.post(endpoint).json()["data"]["ticket"] == ticket
+    path = endpoint + "/" + ticket
+    assert client.get(path).json()["data"]["status"] == "pending"
+    preview.process_one(factory)
+    response = client.get(path)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["data"]["parts"][0] == dict(title="昨日经营图文", text="昨日文字", image="UE5H")
+    assert not db_session.query(config.Robot).count() and not db_session.query(config.Receipt).count()
+    assert not config.setting(db_session, "next.sales")
+    assert "昨日文字" not in config.setting(db_session, "preview.sales.body")
+    assert client.get(URL + "/preview/gz/" + ticket).status_code == 409
+    with pytest.raises(preview.delivery.Refused):
+        preview.read_preview(db_session, "sales", ticket, datetime.now(TZ) + timedelta(minutes=12))
+    assert client.post(endpoint).json()["data"]["ticket"] != ticket
+    assert client.get(path).status_code == 409
+
+
+@pytest.mark.parametrize("job", list(config.REGIONS))
+def test_region_preview_uses_only_its_own_ordered_parts(db_session, monkeypatch, job):
+    from apps.api.dy_api.cloud_push import preview
+    factory = sessionmaker(db_session.get_bind())
+    ed = SimpleNamespace(revision=4, content={"snapshot_at": NOW.isoformat()})
+    monkeypatch.setattr(preview.clue_daily, "latest", lambda *args: ed)
+    parts = [v for path in config.PATHS[job] for v in (path, b"PNG")]
+    monkeypatch.setattr(posters, "regional", lambda factory, day, target: (4, parts))
+    data = preview.generate(factory, job, NOW)
+    assert [p["text"] for p in data["parts"]] == config.PATHS[job]
+    assert [p["title"] for p in data["parts"]] == [p.split(" / ")[-1] for p in config.PATHS[job]]
+    ed.revision += 1
+    with pytest.raises(DataError):
+        preview.generate(factory, job, NOW)
+
+
+@pytest.mark.parametrize("hh,mm,seconds", [(9, 7, 32820), (15, 0, 54000), (18, 37, 54000)])
+def test_surge_preview_uses_same_elapsed_minutes_and_formal_message(monkeypatch, hh, mm, seconds):
+    calls = []
+    current = dict(n=15, amount=1500, channels={"直播": 15}, products={"品": 15})
+    prior = dict(n=10, amount=1000, channels={"直播": 10}, products={"品": 10})
+    def compare(day, span):
+        calls.append(span)
+        return current, prior
+    monkeypatch.setattr(business, "_comparison", compare)
+    stamp = NOW.replace(hour=hh, minute=mm)
+    note, message = business.preview_surge(stamp)
+    assert calls == [seconds]
+    if hh < 15:
+        assert "试算" in note and "00:00–09:07" in message
+    else:
+        assert message == business.surge(DAY)[0]
+    current["amount"] = 1499
+    note, message = business.preview_surge(stamp)
+    assert "不会推送" in note and "触发后消息模板（示意）" in message
+    assert business.surge(DAY) == []

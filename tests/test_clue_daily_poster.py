@@ -34,6 +34,9 @@ def _edition() -> dict:
         "wecom_v33": {
             "window_start": "2030-12-05", "window_end": "2031-01-03",
             "orders_30d": dict(total=20001, verified=10000, open=7002, refunded=2999),
+            "metric_scope": 3,
+            "linked_orders_30d": dict(total=dict(total=18000, verified=8000, open=7000, refunded=3000),
+                centers={_EAST: first, _WEST: second}, districts={_FIRST: first, _SECOND: second}),
             "orders_30d_unmapped": dict(total=1, verified=0, open=1, refunded=0),
             "orders_30d_centers": {_EAST: first, _WEST: second},
             "orders_30d_districts": {_FIRST: first, _SECOND: second},
@@ -71,11 +74,11 @@ def test_first_day_assets_fingerprint_and_mode_labels(part, count):
     assert 'data-report-date="2031-01-04"' in compact
     assert f"图 {part} / 2" in compact and "Powered by SPACE AI Native" in compact
     assert "数据快照 2031.01.04 08:43" in compact and "统计周期 12.05–01.03" in compact
-    assert "全部订单去向分布" in compact
+    assert "全部线索关联订单的去向分布" in compact
     assert "未生成线索" not in compact and "未入池订单" not in compact
     if part == 1:
         assert "近 30 天全部已支付订单去向" in compact
-        assert "跨店、跨期核销均计入销售方" in compact
+        assert "共 18,000 单" in compact and "共 20,001 单" in compact
     assert compact.count('data-icon="minus"') == compact.count('aria-label="暂无昨日对比"') == count
     assert all(text not in compact for text in ("24h", "模拟", "历史", "回算", "试发", "更正", "达标", "低于均线"))
     assert "【试发】" in _render(content, part, target="test", fingerprint=True)
@@ -123,7 +126,7 @@ def test_both_layouts_use_frozen_full_path_ranks_and_real_png():
                 assert page.locator(".kpi-val").all_text_contents() == ["50.0%", "7,002单", "50.0%"]
                 assert page.locator(".sub-pill-val").all_text_contents() == ["12.2%", "255"]
                 assert "截至 08:43 已跟 110 条" in page.inner_text("body")
-                assert "1 单近 30 天订单、1 家门店归属待核" in page.inner_text("body")
+                assert "正式分到各中心" in page.inner_text("body")
                 assert "全国 2 个服务中心" in page.inner_text("body")
                 assert page.locator(".rank-change").all_text_contents() == ["1", "1"]
             else:
@@ -230,3 +233,17 @@ def test_local_scale_fallback_and_cleanup(marker, monkeypatch, too_large):
         context.close.assert_called_once_with()
     browser.close.assert_called_once_with()
     assert not marker.exists()
+
+@pytest.mark.parametrize("part", [1, 2])
+def test_linked_table_and_archived_sales_are_distinct(part):
+    content = _edition()
+    report = content["wecom_v33"]
+    for level, path in (("centers", _EAST), ("districts", _FIRST)):
+        report["linked_orders_30d"][level][path] = dict(total=47, verified=9, open=27, refunded=11)
+    doc = _render(content, part, fingerprint=True)
+    assert "共 47 单" in doc and "27单" in doc and "全部线索关联订单的去向分布" in doc
+    assert "7,002" in doc and "50.0%" in doc
+    report["metric_scope"] = 2
+    del report["linked_orders_30d"]
+    doc = _render(content, part, fingerprint=True)
+    assert "共 47 单" not in doc and "全部订单去向分布" in doc

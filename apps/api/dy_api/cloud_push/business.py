@@ -250,13 +250,52 @@ def daily(factory, day):
     return [sales.render(snap), render_poster_png(trend_html(snap["day"], snap["analysis"]))]
 
 
-def surge(day):
+def _comparison(day, seconds):
     api = Api()
 
     def read(d):
         start = int(datetime.combine(d, time(), TZ).timestamp())
-        end = start + 15 * 3600
+        end = start + seconds
         return sales.aggregate(api.orders(start, end), start, end)
 
-    msg = sales.render_alert(day, read(day), read(day - timedelta(days=1)))
+    return read(day), read(day - timedelta(days=1))
+
+
+def surge(day):
+    msg = sales.render_alert(day, *_comparison(day, 15 * 3600))
     return [msg] if msg else []
+
+
+def preview_surge(now):
+    stop = min(now.hour * 60 + now.minute, 15 * 60)
+    if not stop:
+        raise DataError("今日刚开始，暂无完整分钟可对比。")
+    day = now.date()
+    current, prior = _comparison(day, stop * 60)
+    cut = f"{stop // 60:02d}:{stop % 60:02d}"
+    partial = stop < 15 * 60
+    valid = prior["n"] > 0 and prior["amount"] > 0
+    hit = valid and sales.qualifies(current, prior)
+    note = ("尚未到 15:00，按当前完整分钟试算，最终以 15:00 为准。" if partial else "已按 15:00 截止时间计算。")
+    if hit:
+        message = sales.render_alert(day, current, prior).replace("00:00–15:00", f"00:00–{cut}", 1)
+        return note + "两项增幅均达到 50%。", message
+    reason = "未达到双增长条件" if valid else "昨日同期基数为零，无法判断增幅"
+    lines = [
+        "精诚养车｜抖音销量对比",
+        f"{day:%m月%d日} 00:00–{cut}，较{day-timedelta(days=1):%m月%d日}同时段",
+        "",
+        f"销量  {current['n']:,} 单 · 昨日同期 {prior['n']:,} 单",
+        f"销售额  {sales.money(current['amount'])} · 昨日同期 {sales.money(prior['amount'])}",
+    ]
+    if valid:
+        lines.extend(["", f"销量{sales.change(current['n'], prior['n'])}，销售额{sales.change(current['amount'], prior['amount'])}"])
+    lines.extend([
+        "", "触发后消息模板（示意）", "🔴 精诚养车｜抖音爆单提醒",
+        f"{day:%m月%d日} 00:00–15:00，较{day-timedelta(days=1):%m月%d日}同时段",
+        "", "销量  [今日销量] 单，增长[增幅]", "昨日同期 [昨日销量] 单，增加 [增量] 单",
+        "", "销售额  [今日金额]，增长[增幅]", "昨日同期 [昨日金额]，增加 [增量]",
+        "", "成交增量主要来自（括号内为增加的单量）", "渠道  [前两项]", "商品  [前两项]",
+        "", "请运营关注主要成交渠道，提醒门店安排直播承接和到店预约。",
+    ])
+    return note + reason + "，当前不会推送。", "\n".join(lines)

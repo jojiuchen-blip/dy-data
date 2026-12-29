@@ -169,6 +169,7 @@ def source_fingerprint(session: Session, module: str | None = None, *, now: date
         payload["task_metric_calculation"] = TASK_METRIC_VERSION
         if module == "clue-overview":
             payload["wecom_sales_population"] = "national-v2"
+            payload["wecom_distribution"] = "assigned-orders-v1"
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 

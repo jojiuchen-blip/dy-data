@@ -8,7 +8,7 @@ from hashlib import sha256
 
 from sqlalchemy import func, or_, select
 
-from .clue_task_metrics_sources import load_effective_verifications, utc
+from .clue_task_metrics_sources import batches, load_effective_verifications, utc
 from .models import (
     ClueDailyDelivery as Receipt, ClueDailyEdition as Edition, DimSkuProductRule as Rule,
     RawDouyinOrder as Order, RawDouyinOrderCoupon as Coupon,
@@ -24,7 +24,7 @@ def window_revision(generations):
     if len(generations) != WINDOW - 1:
         return None
     revision = "|".join(generations[day] for day in sorted(generations))
-    return sha256(("sales-national-v2|" + revision).encode()).hexdigest()
+    return sha256(("lead-distribution-v3|" + revision).encode()).hexdigest()
 
 
 def previous_revision(session, day):
@@ -41,7 +41,7 @@ def _previous(session, day):
     if revision:
         prior = session.get(Edition, (day - DAY, revision))
         summary = prior and prior.content.get("wecom_v33")
-        if summary and summary.get("metric_scope") == 2 and summary.get("window_end") == (day - 2 * DAY).isoformat():
+        if summary and summary.get("metric_scope") == 3 and summary.get("window_end") == (day - 2 * DAY).isoformat():
             return summary["ranks"]
     return {level: {} for level in LEVELS}
 
@@ -95,19 +95,22 @@ class RollingReport:
     def __init__(self, end):
         self.end = end
         self.start = end - WINDOW * DAY
+        self.assigned: dict[str, set[str]] = defaultdict(set)
         self.leads: dict[str, dict[str, bool]] = defaultdict(dict)
 
     def observe(self, fact):
         # Called with the dashboard's formal Jingcheng facts, in arbitrary partition order.
         if not self.start <= fact.assigned_at < self.end:
             return
+        # Even a formal assignment excluded from follow-up assessment has an outcome.
+        self.assigned[fact.order_id].add(fact.store_id)
         if fact.follow_denominator:
             stores = self.leads[fact.order_id]
             stores[fact.store_id] = stores.get(fact.store_id, False) or bool(fact.follow_any_numerator)
 
     def build(self, session, cutoff, roster, content, source):
         data = {
-            "metric_scope": 2, "window_start": self.start.date().isoformat(), "window_end": (self.end - DAY).date().isoformat(),
+            "metric_scope": 3, "window_start": self.start.date().isoformat(), "window_end": (self.end - DAY).date().isoformat(),
             "source": source, "total": _lead_counts(), "unmapped_leads": 0,
             "orders_30d": _order_counts(), "orders_30d_unmapped": _order_counts(),
             "ranks": {}, "previous_ranks": _previous(session, self.end.date()),
@@ -119,19 +122,34 @@ class RollingReport:
             data["total"]["leads"] += 1
             data["total"]["followed"] += int(any(stores.values()))
             coverage = defaultdict(bool)
-            missing = False
             for store_id, followed in stores.items():
                 paths = _paths(roster, store_id)
                 if not all(paths):
-                    missing = True
                     continue
                 for level, path in zip(LEVELS, paths):
                     coverage[level, path] |= followed
-            data["unmapped_leads"] += int(missing)
             for (level, path), followed in coverage.items():
                 row = data[level][path]
                 row["leads"] += 1
                 row["followed"] += int(followed)
+
+        # A reassignment contributes once per receiving jurisdiction, once nationwide.
+        linked = {"total": _order_counts(), **{level: defaultdict(_order_counts) for level in LEVELS}}
+        data["linked_orders_30d"] = linked
+        for ids in batches(self.assigned):
+            for oid, status in _outcomes(session, ids, cutoff).items():
+                recipients = set()
+                missing = False
+                for sid in self.assigned[oid]:
+                    parts = _paths(roster, sid)
+                    if all(parts):
+                        recipients.update(zip(LEVELS, parts))
+                    else:
+                        missing = True
+                data["unmapped_leads"] += int(missing)
+                _count(linked["total"], status)
+                for level, path in recipients:
+                    _count(linked[level][path], status)
 
         sales_paths = _sales_paths(session, self.start, roster)
         for store_id, status in self._orders(session, cutoff):
@@ -143,11 +161,10 @@ class RollingReport:
             else:
                 rows.append(data["orders_30d_unmapped"])
             for row in rows:
-                row["total"] += 1
-                row[status] += 1
+                _count(row, status)
 
         for level in LEVELS:
-            orders = data["orders_30d_" + level]
+            orders = linked[level]
             paths = {r["region"] for r in content[level] if r["region"]} | set(orders) | set(data[level])
             data["ranks"][level] = _ranks(paths, orders)
         return data
@@ -163,12 +180,21 @@ class RollingReport:
         )
         for batch in session.scalars(query.execution_options(yield_per=500)).partitions(500):
             ids = [r.order_id for r in batch]
-            refunded = set(session.scalars(select(Coupon.order_id).where(
-                Coupon.order_id.in_(ids), Coupon.coupon_status_normalized == "refunded",
-                or_(Coupon.source_observed_at.is_(None), Coupon.source_observed_at <= cutoff),
-            )))
-            events = load_effective_verifications(session, ids, observed_through=cutoff)
+            outcomes = _outcomes(session, ids, cutoff)
             for order in batch:
-                oid = order.order_id
-                status = "verified" if events.get(oid) else "refunded" if oid in refunded else "open"
-                yield sales_owner(order, index, aliases).store_id, status
+                yield sales_owner(order, index, aliases).store_id, outcomes[order.order_id]
+
+
+def _count(row, status):
+    row["total"] += 1
+    row[status] += 1
+
+
+def _outcomes(session, ids, cutoff):
+    """Apply the same as-of status rules to independently selected order cohorts."""
+    refunded = set(session.scalars(select(Coupon.order_id).where(
+        Coupon.order_id.in_(ids), Coupon.coupon_status_normalized == "refunded",
+        or_(Coupon.source_observed_at.is_(None), Coupon.source_observed_at <= cutoff),
+    )))
+    events = load_effective_verifications(session, ids, observed_through=cutoff)
+    return {oid: "verified" if events.get(oid) else "refunded" if oid in refunded else "open" for oid in ids}

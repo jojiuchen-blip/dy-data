@@ -108,6 +108,9 @@ def test_postgres_rolling_publication_with_coupon_and_concurrent_claims(full_pg_
         assert stats["orders_30d_unmapped"]["total"] == 0
         assert stats["orders_30d"] == dict(total=1, verified=1, open=0, refunded=0)
         assert stats["total"] == dict(leads=1, followed=1)
+        linked = stats["linked_orders_30d"]
+        assert linked["total"] == dict(total=1, verified=0, open=1, refunded=0)
+        assert linked["centers"]["中心"] == linked["districts"]["中心 / 大区"] == linked["total"]
         assert stats["ranks"]["centers"] == {"中心": 1}
         doc = delivery.preview(edition, "live", [])
         assert doc["mode"] == "image"

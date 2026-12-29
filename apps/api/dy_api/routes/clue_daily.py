@@ -248,3 +248,27 @@ def cloud_configure(target: str, body: CloudChange, request: Request,
     except delivery.Refused as error:
         raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
     return _response(request, {"saved": True})
+
+
+@router.post("/cloud/preview/{job}", dependencies=[Depends(get_current_global_admin)])
+def start_cloud_preview(job: str, request: Request, response: Response, session=Depends(_session),
+                        user: AuthContext = Depends(get_current_user)):
+    from apps.api.dy_api.cloud_push.preview import request_preview
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        ticket = request_preview(session, job, datetime.now(reports.SHANGHAI))
+    except delivery.Refused as error:
+        raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
+    return _response(request, dict(account=user.user_id or user.username, ticket=ticket))
+
+
+@router.get("/cloud/preview/{job}/{ticket}", dependencies=[Depends(get_current_global_admin)])
+def cloud_preview(job: str, ticket: str, request: Request, response: Response, session=Depends(_session),
+                  user: AuthContext = Depends(get_current_user)):
+    from apps.api.dy_api.cloud_push.preview import read_preview
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = read_preview(session, job, ticket, datetime.now(reports.SHANGHAI))
+    except delivery.Refused as error:
+        raise HTTPException(409, {"code": "CLUE_DAILY_REFUSED", "message": str(error)}) from None
+    return _response(request, dict(account=user.user_id or user.username, **result))

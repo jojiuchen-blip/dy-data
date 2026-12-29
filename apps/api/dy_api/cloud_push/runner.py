@@ -232,6 +232,9 @@ def lane(factory, stop, number, jobs):
 
 
 def start_threads(factory, stop):
+    from .preview import serve
+
+    threading.Thread(name="wecom-preview", target=serve, args=(factory, stop), daemon=True).start()
     for i, jobs in enumerate([("sales", "surge"), tuple(REGIONS), ("day7", "notice")]):
         threading.Thread(
             name=f"wecom-cloud-{i}", target=lane, args=(factory, stop, i, jobs), daemon=True

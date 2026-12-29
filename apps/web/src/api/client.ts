@@ -3577,3 +3577,18 @@ export function fetchCloudPush(signal: AbortSignal) {
 export function saveCloudPush(target: string, body: {version: number; group: string; webhook?: string; enabled: boolean}) {
   return sendJson<{saved: boolean}>("/admin/clue-daily/cloud/" + encodeURIComponent(target), {method: "PUT", body});
 }
+
+export interface PushPreview {
+  account: string;
+  status: "pending" | "ready" | "error";
+  at: string;
+  note: string;
+  parts: { title: string; text: string; image: string | null }[];
+}
+export function startPushPreview(job: string) {
+  return sendJson<{account: string; ticket: string}>("/admin/clue-daily/cloud/preview/" + encodeURIComponent(job), {method: "POST"});
+}
+export function fetchPushPreview(job: string, ticket: string, signal: AbortSignal) {
+  return requestJson<PushPreview>("/admin/clue-daily/cloud/preview/" + encodeURIComponent(job) + "/" +
+    encodeURIComponent(ticket), {}, { signal, forceRefresh: true });
+}
