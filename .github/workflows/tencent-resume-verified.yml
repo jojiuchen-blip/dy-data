@@ -69,31 +69,16 @@ jobs:
               s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
               s.execute(text("SET LOCAL statement_timeout='45s'"))
               t=func.coalesce(O.sale_time,O.pay_time)
-              orders={o.order_id for o in s.scalars(sold_orders(cutoff).where(t>=start,t<end,O.sku_id.in_(select(Rule.sku_id).where(Rule.product_scope=="精诚养车"))))}
-              rows={o['order_id']:o for o in s.execute(text(business.ORDER_SQL),dict(start=start,cut=end,yesterday=end-datetime.timedelta(days=1),products=sorted(PRODUCTS))).mappings()}
-              same={oid for oid,row in rows.items() if row['pay_time'].astimezone(TZ).date()==row['create_order_time'].astimezone(TZ).date()}
-              diff=orders-same
-              ver=load_effective_verifications(s,orders,observed_through=cutoff)
-              old={o for o,events in ver.items() if any(v.verified_at<end for v in events)}
-              now={o for o,events in ver.items() if events}
-              shifted=[o for o in s.execute(select(O.order_id,O.create_order_time,O.pay_time).where(O.order_id.in_(diff))) if o.create_order_time and o.pay_time and o.create_order_time.astimezone(TZ).date()!=o.pay_time.astimezone(TZ).date()]
-              params=dict(start=end-datetime.timedelta(days=60),cut=end,yesterday=end-datetime.timedelta(days=1),products=sorted(PRODUCTS))
-              refunds=business.successful_refunds(s.execute(text(business.REFUNDS_SQL),params).mappings(),end)
-              rejected,returned,revoked,paid=set(),set(),set(),set()
-              for v in s.execute(text(business.VERIFY_SQL),params).mappings():
-                  oid=v['order_id']
-                  if oid not in orders:continue
-                  cancelled=v['status']=='2' or v['cancel_time'] is not None
-                  refund=v['item_status']=='301' and (not v['coupon_refund_time'] or v['coupon_refund_time']<end)
-                  if cancelled:revoked.add(oid)
-                  if refund:rejected.add(oid)
-                  if business.after_redemption(refunds,v) is not None:returned.add(oid)
-                  if v['status']=='1' and not cancelled and not refund and not business.after_redemption(refunds,v):paid.add(oid)
-              net=paid-rejected-returned-revoked
-              x=now-net
-              seal(dict(only_board=len(x),only_business=len(net-now),cross_valid=len(net-same),cancelled=len(x&revoked),refunded=len(x&rejected),postrefund=len(x&returned),other=len(x-revoked-rejected-returned),active_coupon_in_same_order=len(paid&x),net=len(net)))
+              labels=[]
+              for lag in (0,7,30):
+                  a=start-datetime.timedelta(days=lag)
+                  b=end-datetime.timedelta(days=lag)
+                  window={o.order_id for o in s.scalars(sold_orders(cutoff).where(t>=a,t<b,O.sku_id.in_(select(Rule.sku_id).where(Rule.product_scope=="精诚养车"))))}
+                  ev=load_effective_verifications(s,window,observed_through=cutoff)
+                  labels.append([lag,len(window),sum(any(v.verified_at<end for v in items) for items in ev.values())])
+              seal(dict(rates=labels))
           ''')
-          print(json.dumps({'reason':stats}))
+          print(json.dumps({'rates':stats}))
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
       - uses: actions/upload-artifact@v4
