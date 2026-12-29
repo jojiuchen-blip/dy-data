@@ -3155,6 +3155,9 @@ type RegisteredQuery = Pick<FinanceQuery, "month" | "feeDirection" | "metricScop
 
 export interface RegisteredFeeRow {
   statementMonth: string;
+  invoiceNumber?: string;
+  invoiceAmountCent?: number;
+  invoiceDate?: string;
   sourceRow?: number;
   sourceRows?: string;
   storeId?: string;
@@ -3166,6 +3169,8 @@ export interface RegisteredFeeRow {
 
 type RegisteredFees = { available: false } | {
   available: true;
+  invoiceCount?: number;
+  invoiceAmountCent?: number;
   source?: "STORE_HISTORY";
   q?: string;
   version: string;

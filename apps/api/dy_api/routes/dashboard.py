@@ -4358,15 +4358,20 @@ def export_registered_fees(
 
     data = query.read(export_version=version)
     rows = data["list"]
+    invoice_fields = ["invoice_number", "invoice_amount_cent", "invoice_date"] if "invoice_count" in data else []
     if not chinese_download(request):
         for row in rows:
             for field in ("subject", "store_id", "store_name"):
                 row[field] = spreadsheet_text(row[field])
+            if "invoice_number" in row:
+                row["invoice_number"] = spreadsheet_text(row["invoice_number"], identifier=True)
     return _finance_csv_download(
         request=request, filename_prefix=f"finance-registered-{query.direction.lower()}",
-        fieldnames=["statement_month", "store_id", "store_name", "subject", "source_rows", "amount_cent"],
+        fieldnames=["statement_month", "store_id", "store_name", "subject", "source_rows", "amount_cent", *invoice_fields],
         header_labels={
             "subject": "财务主体", "source_rows": "原表行号",
+            "invoice_number": "推广服务费发票号码", "invoice_amount_cent": "推广费发票金额（元）",
+            "invoice_date": "推广费开票日期",
             "amount_cent": "推广费（元）" if query.direction == "PROMOTION" else "管理费（元）",
         } if chinese_download(request) else None,
         rows=rows,

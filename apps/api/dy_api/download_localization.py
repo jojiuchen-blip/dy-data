@@ -154,6 +154,8 @@ def chinese_date(value: object, *, month: bool = False) -> str:
 def localized_header(field: str, *, context: str = "", label: str | None = None) -> str:
     """Label the column using its business meaning and monetary unit."""
     key = CHINESE_COLUMN_KEYS.get(field, field)
+    if context == "finance-registered-promotion" and label and key.startswith("invoice_"):
+        return label
     if key == "statement_amount_cent" and context in {
         "finance-promotion-invoices", "finance-management-invoices",
     }:

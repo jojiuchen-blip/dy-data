@@ -463,6 +463,7 @@ function FinanceBillingWorkspace({
     const busy = registerResource.loading || registerResource.refreshing;
     const fee = feeDirection === "PROMOTION" ? "推广费" : "管理费";
     const byStore = registered?.source === "STORE_HISTORY";
+    const withInvoices = byStore && feeDirection === "PROMOTION" && registered?.invoiceCount !== undefined;
     const columns: Column<RegisteredFeeRow>[] = [
       ...(byStore ? [{
         key: "store", title: "门店", sticky: true, minWidth: 200,
@@ -471,23 +472,31 @@ function FinanceBillingWorkspace({
       { key: "subject", title: "财务主体", align: "left", sticky: !byStore, minWidth: 210, render: (row) => row.subject },
       ...(!byStore ? [{ key: "sap", title: "SAP 编码", mono: true, nowrap: true, render: (row: RegisteredFeeRow) => row.sapCode }] : []),
       { key: "month", title: "账期", nowrap: true, render: (row) => row.statementMonth },
-      { key: "source", title: "原表行号", align: "right", numeric: true, render: (row) => row.sourceRows ?? row.sourceRow },
       { key: "amount", title: fee, align: "right", numeric: true, render: (row) => row.amountCent === null ? "—" : formatCurrency(row.amountCent) },
     ];
+    if (withInvoices) {
+      columns.push(
+        { key: "invoice", title: "推广服务费发票号码", mono: true, nowrap: true, render: (row) => row.invoiceNumber ?? "—" },
+        { key: "invoiced", title: "发票金额", align: "right", numeric: true, render: (row) => currencyMetric(row.invoiceAmountCent) },
+        { key: "issued", title: "开票日期", nowrap: true, render: (row) => row.invoiceDate ?? "—" },
+      );
+    }
+    columns.push({ key: "source", title: "原表行号", align: "right", numeric: true, render: (row) => row.sourceRows ?? row.sourceRow });
     return (
       <div className="page-stack finance-page">
         <PageHeader title={title} className="finance-heading" actions={
           <Button variant="secondary" onClick={() => changeSource(true)}>查看原账单与发票</Button>
         } />
         {viewSwitcher}
-        <MetricStrip columns={3}>
+        <MetricStrip columns={withInvoices ? 4 : 3}>
           <MetricCard label={`财务原表${fee}总额`} value={currencyMetric(registered?.amountCent)} />
+          {withInvoices && <MetricCard label={`原表推广费发票（${registered.invoiceCount} 张）`} value={currencyMetric(registered.invoiceAmountCent)} />}
           <MetricCard label={byStore ? (metricScope === "MONTH" ? "门店数" : "门店月度记录数") : "原表行数"} value={registered?.total ?? "—"} />
           <MetricCard label="登记账期" value={metricScope === "MONTH" ? month : `2026-08 至 ${month}`} />
         </MetricStrip>
         <section className="finance-workbench" aria-label="财务登记筛选与操作">
           <div className="finance-workbench__filters">
-            <TextField label="搜索" type="search" value={search} placeholder={byStore ? "搜索门店、门店 ID 或财务主体" : "搜索财务主体或 SAP 编码"}
+            <TextField label="搜索" type="search" value={search} placeholder={withInvoices ? "搜索门店、门店 ID、财务主体或票号" : byStore ? "搜索门店、门店 ID 或财务主体" : "搜索财务主体或 SAP 编码"}
               onChange={(event) => setSearch(event.target.value)} />
             <TextField label="筛选账期" type="month" value={month} onChange={(event) => updateMonth(event.target.value)} />
             <SelectField label="指标口径" value={metricScope} onChange={(value) => setMetricScope(value as BillingMetricScope)}
@@ -502,7 +511,7 @@ function FinanceBillingWorkspace({
         {registerResource.error && <Button onClick={registerResource.reload} variant="secondary">重新读取财务原表</Button>}
         {notice ? <p role={noticeIsError ? "alert" : "status"}>{notice}</p> : null}
         <SectionCard title={`财务原表 · ${fee}明细`} className="content-section">
-          <p>{byStore ? "同店同月的金额已合并，原表空栏显示为“—”。" : "同一编码的多行分别保留。"}开票状态请查原账单与发票。</p>
+          <p>{byStore ? "同店同月的金额已合并，原表空栏显示为“—”。" : "同一编码的多行分别保留。"}{withInvoices ? "历史发票按费用所属月列示，空栏不代表未开票。线上审核与结算状态请查原账单与发票。" : "开票状态请查原账单与发票。"}</p>
           <DataTable columns={columns} rows={items} stickyHeader="container" emptyText="当前筛选下暂无记录"
             state={busy ? "loading" : registerResource.error ? "error" : "ready"} />
           <TablePagination loading={busy} onPageChange={setPage} onPageSizeChange={setPageSize}

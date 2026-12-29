@@ -1,6 +1,7 @@
 """Finance must read the same immutable rows as single-store settlement."""
 import csv
 import hashlib
+import json
 from io import StringIO
 
 import pytest
@@ -26,6 +27,75 @@ def archive(tmp_path, monkeypatch):
     path.write_bytes(raw)
     monkeypatch.setenv("STORE_FEE_HISTORY_FILE", str(path))
     monkeypatch.setenv("STORE_FEE_HISTORY_SHA256", hashlib.sha256(raw).hexdigest())
+
+
+@pytest.fixture
+def promo_proof(archive, tmp_path, monkeypatch):
+    def configure(**changes):
+        proof = {
+            "fee_direction": "PROMOTION", "statement_month": "2026-08", "source_sha256": "a" * 64,
+            "invoices": [{
+                "source_row": 3, "subject_sha256": hashlib.sha256(b"sales").hexdigest(),
+                "invoice_number": "00123456789012345678", "invoice_amount_cent": 35,
+                "invoice_date": "2026-09-11",
+            }],
+            **changes,
+        }
+        path = tmp_path / "invoices.json"
+        raw = json.dumps(proof).encode()
+        path.write_bytes(raw)
+        monkeypatch.setenv("STORE_PROMOTION_HISTORY_FILE", str(path))
+        monkeypatch.setenv("STORE_PROMOTION_HISTORY_SHA256", hashlib.sha256(raw).hexdigest())
+        return proof
+    configure()
+    return configure
+
+
+def test_original_promo_invoice_bound_to_statement_and_visible_stores(client, promo_proof, monkeypatch):
+    _login(client)
+    query = dict(QUERY, month="2026-08")
+    data = client.get(URL, params=query).json()["data"]
+    assert data["invoiceCount"] == 1 and data["invoiceAmountCent"] == data["amountCent"] == 35
+    assert data["list"][0]["invoiceDate"] == "2026-09-11"
+    assert data["list"][1].get("invoiceNumber") is None
+    number = "00123456789012345678"
+    params = dict(query, q=number)
+    found = client.get(URL, params=params).json()["data"]
+    assert found["total"] == 1 and found["list"][0]["invoiceNumber"] == number
+    for locale in ("zh-CN", "en-US"):
+        response = client.get(URL + "/export", params=dict(params, locale=locale, version=found["version"]))
+        rows = list(csv.DictReader(StringIO(response.content.decode("utf-8-sig"))))
+        assert len(rows) == 1 and "'" + number in rows[0].values()
+        if locale == "zh-CN":
+            assert rows[0]["推广费发票金额（元）"] == "0.35"
+    for change in ({"month": "2026-09"}, {"feeDirection": "MANAGEMENT"}):
+        other = client.get(URL, params=dict(query, **change)).json()["data"]
+        assert "invoiceCount" not in other and number not in str(other)
+    cumulative = client.get(URL, params=dict(QUERY, metricScope="CUMULATIVE")).json()["data"]
+    assert cumulative["invoiceCount"] == 1 and cumulative["amountCent"] == 105
+    user = AuthContext("id", "tester", "name", "admin", ("store-2",), "session", "assigned", ("FIN01",))
+    client.app.dependency_overrides[get_current_user] = lambda: user
+    scoped = client.get(URL, params=params).json()["data"]
+    assert scoped["total"] == scoped["invoiceCount"] == scoped["invoiceAmountCent"] == 0
+    assert client.get(URL + "/export", params=dict(query, version=data["version"])).status_code == 409
+
+
+def test_promo_evidence_cannot_duplicate_or_change_amounts(client, promo_proof, monkeypatch):
+    _login(client)
+    query = dict(QUERY, month="2026-08")
+    item = promo_proof()["invoices"][0]
+    version = client.get(URL, params=query).json()["data"]["version"]
+    for change in ({"invoices": [item, item]}, {"source_sha256": "b" * 64}, {"fee_direction": "MANAGEMENT"},
+                   *({"invoices": [dict(item, **x)]} for x in (
+                       {"invoice_amount_cent": 36}, {"subject_sha256": "a" * 64}, {"source_row": 5},
+                       {"invoice_number": 1234}, {"invoice_date": "not-a-date"}))):
+        promo_proof(**change)
+        assert client.get(URL, params=query).status_code == 503
+        assert client.get(URL, params=dict(query, feeDirection="MANAGEMENT")).status_code == 200
+    promo_proof(invoices=[dict(item, invoice_date="2026-09-12")])
+    assert client.get(URL + "/export", params=dict(query, version=version)).status_code == 409
+    monkeypatch.setenv("STORE_PROMOTION_HISTORY_SHA256", "0" * 64)
+    assert client.get(URL, params=query).status_code == 503
 
 
 @pytest.mark.parametrize("month", ["2026-08", "2026-09", "2026-10", "2026-11"])

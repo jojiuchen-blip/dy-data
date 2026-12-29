@@ -1,8 +1,43 @@
 """Switch periods in the finance UI without ever mixing a bill and the original."""
+import csv
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from test_visual_smoke import api_payload, browser, install_api_routes, vite_base_url  # noqa: F401
+from test_visual_smoke import (  # noqa: F401
+    api_payload, browser, install_api_routes, live_admin_fastapi_base_url,
+    vite_base_url, vite_live_admin_api_base_url,
+)
+from test_finance_store_archive import archive, promo_proof  # noqa: F401
+
+
+def test_live_finance_archive_filtered_download(browser, vite_live_admin_api_base_url, promo_proof):
+    """Use the real FastAPI handlers, including the request for the CSV file."""
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    page = context.new_page()
+    page.set_default_timeout(45000)
+    page.set_default_navigation_timeout(90000)
+    try:
+        page.goto(vite_live_admin_api_base_url + "/finance/promotion?month=2026-08", wait_until="domcontentloaded")
+        page.locator(".finance-page strong:visible", has_text="销售店").first.wait_for()
+        assert "0.35" in page.locator(".finance-page").inner_text()
+        assert "核销店" in page.locator(".finance-page").inner_text()
+        assert "00123456789012345678" in page.locator(".finance-page").inner_text()
+        assert "2026-09-11" in page.locator(".finance-page").inner_text()
+        with page.expect_response(lambda r: "registered-fees?" in r.url and "&q=" in r.url):
+            page.locator(".finance-page input[type=search]").fill("00123456789012345678")
+        with page.expect_download() as event:
+            page.get_by_role("button", name="导出当前筛选结果").click()
+        with event.value.path().open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+        assert len(rows) == 1 and rows[0]["推广费（元）"] == "0.35"
+        assert rows[0]["原表行号"] == "3、4"
+        assert rows[0]["推广服务费发票号码"] == "'00123456789012345678"
+        page.get_by_role("button", name="查看原账单与发票").click()
+        page.get_by_text("正式账单推广费总额", exact=True).first.wait_for()
+        page.get_by_role("button", name="返回财务登记").click()
+        page.locator(".finance-page strong:visible", has_text="核销店").first.wait_for()
+    finally:
+        context.close()
 
 
 @pytest.mark.parametrize("width", [1440, 768, 390])
