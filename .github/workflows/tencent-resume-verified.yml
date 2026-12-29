@@ -13,7 +13,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Count assigned and uninitialized stores in the current read-only edition
+      - uses: actions/checkout@v4
+        with:
+          ref: df66f44730c7f91e73ba8c8c595423290f477b39
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Prepare strictly scoped source delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY' > "$RUNNER_TEMP/check.py"
+          import base64,hashlib,json,subprocess
+          def git(*args):return subprocess.check_output(["git",*args])
+          base="e209a0aa58545f24f5a7f347c9a69a1c56f15d4e"
+          rev="df66f44730c7f91e73ba8c8c595423290f477b39"
+          assert git("rev-parse","HEAD").decode().strip()==rev
+          git("merge-base","--is-ancestor",base,rev)
+          paths=git('diff','--name-only',base,rev,'--','apps/api','alembic','apps/web/src').decode().splitlines()
+          assert paths==["alembic/versions/20261229_0157_jurisdiction_verification.py","apps/api/dy_api/assets/jcyc/clue-daily-v33.css","apps/api/dy_api/cloud_push/business.py","apps/api/dy_api/cloud_push/posters.py","apps/api/dy_api/cloud_push/preview.py","apps/api/dy_api/cloud_push/runner.py","apps/api/dy_api/cloud_push/sales.py","apps/api/dy_api/clue_daily.py","apps/api/dy_api/clue_daily_delivery.py","apps/api/dy_api/clue_daily_poster.py","apps/api/dy_api/clue_daily_snapshot.py","apps/api/dy_api/clue_daily_wecom.py","apps/api/dy_api/clue_task_metrics.py","apps/api/dy_api/dashboard_publications/clues.py","apps/api/dy_api/dashboard_publications/daily_metrics.py","apps/api/dy_api/dashboard_publications/lifecycle.py","apps/api/dy_api/dashboard_publications/metric_scope.py","apps/api/dy_api/dashboard_publications/ranking_build.py","apps/api/dy_api/dashboard_publications/ranking_read.py","apps/api/dy_api/dashboard_publications/ranking_schema.py","apps/api/dy_api/dashboard_publications/sources.py","apps/api/dy_api/dashboard_publications/verifications.py","apps/api/dy_api/douyin_ranking.py","apps/api/dy_api/ranking_export.py","apps/api/dy_api/ranking_snapshots.py","apps/api/dy_api/routes/_data.py","apps/api/dy_api/routes/clue_daily.py","apps/api/dy_api/routes/clues.py","apps/api/dy_api/routes/dashboard.py","apps/api/dy_api/schemas.py","apps/web/src/api/client.ts","apps/web/src/pages/AdminClueDailyPage.tsx","apps/web/src/pages/CloudPush.tsx","apps/web/src/pages/ClueCenterPage.tsx","apps/web/src/pages/ClueDailyMail.tsx","apps/web/src/pages/ClueDailyOverview.tsx","apps/web/src/pages/DouyinRankingPage.tsx","apps/web/src/styles.css","apps/web/src/types/clueDaily.ts","apps/web/src/types/dashboard.ts","apps/web/src/utils/clueDailyMail.ts","apps/web/src/utils/clueDailyOrganizationMail.ts","apps/web/src/utils/clueMetrics.ts","apps/web/src/utils/rankingOptions.ts"]
+          git('diff','--check',base,rev,'--',*paths)
+          def enc(data):return repr(base64.b64encode(data))
+          def pack(keys):return enc(git("diff","--no-ext-diff","--binary",base,rev,"--",*keys))
+          def selected(s,k):
+              if s=='web':return k.startswith("apps/web/src/")
+              if k.startswith("apps/web/"):return False
+              if s=='publication-worker' and "/cloud_push/" in k:return False
+              return True
+          print('import base64')
+          print('rev=',repr(rev))
+          print('deltas={}')
+          for service in ['api','worker','publication-worker','web']:
+              files=[k for k in paths if selected(service,k)]
+              print("deltas["+repr(service)+"]=("+repr(files)+",base64.b64decode("+pack(files)+"))")
+          PY
+      - name: Stage independent dashboard and report images with finance compatibility checks
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -29,7 +63,6 @@ jobs:
           printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
           unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
           cat <<'PY' >> "$RUNNER_TEMP/check.py"
-          rev="26b25483a6bfb57158aeb91c931d99df70ed4427"
           import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
           from pathlib import Path
           os.umask(0o077)
@@ -52,12 +85,285 @@ jobs:
           repo=base/'repo'
           config_file=str(repo/'deploy/compose.yaml')
           env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
-          probe="from apps.api.dy_api import clue_daily as cd,clue_daily_directory as directory\nfrom apps.api.dy_api.cloud_push.config import PATHS\nfrom apps.api.dy_api.db import get_session_factory\nfrom datetime import datetime\nfrom sqlalchemy import text\nwith get_session_factory()() as session:\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\n    day=datetime.now(cd.SHANGHAI).date()\n    ed=cd.latest(session,day)\n    report=ed.content\n    stores=report['stores']\n    print(\"STATS\",day,ed.revision)\n    rows,date=directory.read_directory(with_names=True)\n    result=directory.match_recipients(stores,rows,date,report[\"lead_store_counts\"],report[\"metric_store_counts\"])\n    shown={r['store_id'] for r in result['mail']['ranking']}\n    paths=set(p for ls in PATHS.values() for p in ls)\n    for by in (\"all\",\"regions\"):\n        selected=[r for r in stores if (by==\"all\" or r[\"region\"] in paths) and r[\"eligible\"]]\n        assigned=[r for r in selected if r[\"assigned\"]]\n        ranked=[r for r in assigned if r['store_id'] in shown]\n        print(\"STATS\",by,len(selected),len(assigned),len(ranked),sum(not r['activated'] for r in assigned),sum(r['assigned'] for r in assigned if not r[\"activated\"]),sum(not r['activated'] for r in ranked),sum(not r[\"assigned\"] and r[\"activated\"] for r in selected),sum(not r['assigned'] and r.get(\"todo\",0)>0 for r in selected))\n    print('STATS_done')\n"
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-api-1','python','-B','-'],input=probe.encode(),capture_output=True,timeout=100)
-          for l in r.stdout.decode().splitlines():
-              if re.fullmatch('STATS(?:_done|[ 0-9a-z-]+)',l):report(l)
-          if r.returncode:report(re.findall(rb'([A-Za-z]+Error)',r.stderr)[-3:],re.findall(rb'File "<stdin>", line ([0-9]+)',r.stderr))
-          check(r.returncode==0 and b'STATS_done' in r.stdout,'incomplete')
+          services=['api','web','worker','publication-worker']
+          lock=open('/run/dy-dashboard-release.lock','a')
+          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(os.geteuid()==0 and base.resolve()==base,'host')
+          usage=shutil.disk_usage(base)
+          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
+          
+          def sql(q):
+              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
+          
+          prev={'api':'e1814975c3fb','web':'92aab8379287','worker':'2cb52319e26f','publication-worker':'c2cb5e16544c','proxy':'65645c7bb6a0'}
+          def collect_live():
+              current={s:settings(s) for s in prev}
+              check(all(current[s]["Image"][7:19]==prev[s] and current[s]["State"]["Running"] for s in current),'baseline changed')
+              return current
+          old=collect_live()
+          entry=docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0]
+          check(entry.startswith('6049168a9c611803') and query_revision()=='20261226_0156','unexpected web or schema')
+          def layers(s):
+              items=old[s]['Config']['Labels']['com.docker.compose.project.config_files'].split(',')
+              check(all(Path(t).is_file() and Path(t).resolve().is_relative_to(base) for t in items),'layers')
+              return items
+          register_path=base/'releases/store-history-4b750a48a87d3a9e/registered.json'
+          check(any(m["Destination"]=='/run/private/registered.json' and not m['RW'] and m["Source"]==str(register_path) for m in old["api"]["Mounts"]),'read-only archive')
+          check(hashlib.sha256(register_path.read_bytes()).hexdigest()==envmap(old['api'])['STORE_FEE_HISTORY_SHA256'],'register version')
+          check(envmap(old['api']).get('BILLING_OFFLINE_SETTLED_THROUGH')=='2026-10','offline scope')
+          backups=sorted([p for p in (base/'logs/backups').glob('pre-migrate-*.dump') if re.fullmatch('pre-migrate-[0-9]{8}T[0-9]{6}Z.dump',p.name) and p.is_file() and not p.is_symlink() and p.stat().st_size],reverse=True)
+          report('baseline',query_revision(),entry[:16],len(backups),'backups')
+          if backups:
+              with backups[0].open("rb") as f:
+                  status=subprocess.run(['docker','exec','-i','dy-dashboard-postgres-1','pg_restore','--list'],stdin=f,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60)
+              report('backup_check',status.returncode==0)
+              check(status.returncode==0,'backup list')
+          
+          check(backups,'backup missing')
+          def construct_env():
+              # Match the running service without serializing account configuration.
+              current=envmap(old["api"])
+              additional={"MATCH_"+k:current[k] for k in ["DY_ADMIN_PASSWORD_HASH","DY_SUPER_ADMIN_PASSWORD_HASH"] if k in current}
+              return dict(os.environ,**additional)
+          def args_for(override,*args):
+              base_layers=layers("api")
+              return ['docker','compose','--project-name','dy-dashboard','--env-file',env_path,*[part for path in base_layers for part in ['-f',path]],'-f',str(override),*args]
+          def compose(override,*args,limit=135,feed=None):
+              return subprocess.run(args_for(override,*args),input=feed,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=construct_env(),timeout=limit)
+          check(layers("worker")==layers("publication-worker")==layers("api")[:-1] and layers("web")==layers("api") and fp(layers("api"))=="7080367bf002",'unverified compose lineage')
+          def ensure_environment(override):
+              r=compose(override,'config','--format','json')
+              check(r.returncode==0,'compose validation')
+              cfg=json.loads(r.stdout)
+              for s in prev:
+                  spec=cfg["services"][s]
+                  actual=envmap(old[s])
+                  diff=[k for k,v in spec.get("environment",{}).items() if str(v).replace('$$','$')!=actual.get(k)]
+                  if diff:report('config_difference',s,len(diff))
+                  check(not diff and not spec.get("privileged"),"environment drift")
+                  check(len(spec.get("volumes",[]))==len(old[s]["Mounts"]),"mount drift")
+                  if s in ('web','api'):
+                      check(old[s]["HostConfig"]["RestartPolicy"]["Name"]==spec.get('restart','no'),'restart drift')
+          def warmcheck(override):
+              r=compose(override,'run','--rm','--no-deps','-T','publication-worker','python','-m','apps.worker.dashboard_publications','--check-ready')
+              check(r.returncode==0,'dashboard readiness')
+          import re,tarfile,zipfile,collections
+          def capacity():
+              # deploy/tencent/deploy.sh: separate minimum available percentage and byte reserve.
+              for path in {base,backups[0].parent}:
+                  capacity=shutil.disk_usage(path)
+                  reserve=10737418240+backups[0].stat().st_size*150//100
+                  percent=capacity.free*100//capacity.total
+                  report('capacity',capacity.free,'bytes',percent,'percent',reserve,'bytes required','latest',backups[0].stat().st_size)
+                  check(capacity.free>=reserve and percent>=15,'capacity for next backup')
+          capacity()
+          def listfiles(root):
+              return {str(p.relative_to(root)):digest(p.read_bytes()) for p in (root/'src').rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in {'.tsx','.ts','.js','.jsx','.css','.svg'}}
+          def matchfile(name):
+              return re.search("dy[-_]?da|dy[-_]?releas|douyin|dy[-_]?clue|laike|dy[-_]?hot|clue[-_]?daily|dy[-_]?web|^dy[-_0-9]|dashboard",name,re.I)
+          webraw=docker("web","sh","-ec",'cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+          live={line.split(maxsplit=1)[1].removeprefix('./'):line.split()[0] for line in webraw.splitlines()}
+          paths=set(re.findall(r'assets/[-a-z0-9_.]+\.(?:js|css)',docker("web","cat","/usr/share/nginx/html/index.html"),re.I))
+          report("active_assets",len(live),"entry_deps",len(paths))
+          report("image_time",call("docker","inspect","--format","{{.Created}}","dy-dashboard-web-1")[:19])
+          roots=[base]
+          for d in [Path('/tmp'),Path('/opt'),Path('/srv'),Path('/var/tmp')]:
+              if d.is_dir():
+                  roots.extend(p for p in d.iterdir() if p!=base and not p.is_symlink() and matchfile(p.name))
+          candidates=[]
+          seen=set()
+          for d in roots:
+              if d.is_file():continue
+              for rt,dirs,ls in os.walk(d,followlinks=False):
+                  p=Path(rt)
+                  dirs[:]=[k for k in dirs if k not in ("node_modules","postgres","postgresql","db","browser-profile","browser-data","browser-exports","credentials","secrets","profiles","backups","logs","cache","__pycache__","site-packages","dist","data") and (not k.startswith(".") or matchfile(k)) and not (p/k).is_symlink() and len(p.relative_to(d).parts)<8]
+                  if p.name=='src' and 'App.tsx' in ls and (p/'pages/FinanceFeePage.tsx').is_file():
+                      folder=p.parent
+                      if not folder.is_symlink() and folder.resolve()==folder:candidates.append(folder)
+          folder=base/'releases/finance-archive-v2-26b25483a6bfb571/finance-web'
+          modules=next(f for f in candidates if fp(f)=='7b5ffa72480d')
+          check(fp(sorted(listfiles(folder).items()))=='32abbd61de13','input sources')
+          check(digest((folder/'package-lock.json').read_bytes())==digest((modules/'package-lock.json').read_bytes()),'dependency lock')
+          report("confirmed_inputs",len(listfiles(folder)))
+          def artifact(path):
+              return {str(p.relative_to(path)):hashlib.sha256(p.read_bytes()).hexdigest() for p in path.rglob('*') if p.is_file() and not p.is_symlink() and p.suffix in (".html",".css",".js")}
+          prior=artifact(folder/'dist')
+          check(all(live.get(k)==v for k,v in prior.items()) and prior.get("index.html")==entry,"artifact mismatch")
+          report("confirmed_artifact",len(prior))
+          def copy_web(stage):
+              stage.mkdir(mode=0o755,parents=True)
+              names=['src','public','index.html','tsconfig.json','tsconfig.app.json','tsconfig.node.json','package.json','package-lock.json','vite.config.ts']
+              for k in names:
+                  orig=folder/k
+                  if orig.is_symlink():raise RuntimeError("linked source")
+                  if orig.is_file():shutil.copyfile(orig,stage/k)
+                  elif orig.is_dir():
+                      if any(p.is_symlink() for p in orig.rglob("*")):raise RuntimeError("linked tree")
+                      shutil.copytree(orig,stage/k)
+              assert (modules/'node_modules').resolve()==modules/'node_modules'
+              assert (modules/'node_modules/.bin/tsc').is_file()
+              shutil.copytree(modules/'node_modules',stage/'node_modules',symlinks=True)
+              for path in stage.rglob('*'):
+                  if path.is_symlink():
+                      if not path.resolve().is_relative_to(stage.resolve()):raise RuntimeError("external dependency")
+                  else:os.chown(path,1000,1000)
+              os.chown(stage,1000,1000)
+          def build_web(stage,tag):
+              args=['docker','run','--rm','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--user','1000:1000','--cpus=1','--memory=1800m','--pids-limit=160','-e','HOME=/tmp','--tmpfs','/tmp:rw,nosuid,size=200m','-w','/app','-v',str(stage)+':/app','node:22-alpine','npm','run','build']
+              res=subprocess.run(args,stderr=subprocess.STDOUT,stdout=subprocess.PIPE,timeout=340)
+              if res.returncode:
+                  errors=sorted(set(re.findall(rb"error (TS[0-9]+)",res.stdout)))
+                  report('build_failed',tag,res.returncode,[s.decode() for s in errors],*[key.decode() for key in (b"permission denied",b"not found",b"not executable",b"not exist",b"Cannot find module",b"EACCES",b"ENOSPC",b"Cannot find native binding",b"does not exist") if key.lower() in res.stdout.lower()])
+                  raise RuntimeError("isolated build failed")
+              return artifact(stage/'dist')
+          import base64
+          release=base/'releases'/('metrics-v3-'+rev[:16])
+          def verified_container(service,tag):
+              return call("docker","image","inspect","--format","{{.Id}}",tag)
+          def image_name(service,kind):return "dy-metrics-v3-"+service+":"+kind+"-"+rev[:16]
+          def build_image(root,service,files):
+              oldname=image_name(service,'previous')
+              newname=image_name(service,'candidate')
+              call('docker','tag',old[service]['Image'],oldname)
+              check(verified_container(service,oldname)==old[service]['Image'],'rollback identity')
+              data=['FROM '+oldname,'LABEL org.opencontainers.image.revision="'+rev+'"']
+              if service=='web':
+                  data.append("COPY dist/ /usr/share/nginx/html/")
+              else:
+                  data.extend("COPY "+k+" /app/"+k for k in files)
+              (root/'Dockerfile').write_text('\n'.join(data)+'\n')
+              r=subprocess.run(['docker','build','--pull=false','--network=none','-t',newname,str(root)],capture_output=True,timeout=185)
+              if r.returncode:
+                  report("derived_image_failed",service,r.returncode)
+                  raise RuntimeError("image build")
+              fingerprint=verified_container(service,newname)
+              report('image',service,fingerprint[7:19])
+              return fingerprint
+          baseline={"alembic/versions/20261229_0157_jurisdiction_verification.py":None,"apps/api/dy_api/assets/jcyc/clue-daily-v33.css":"d347df1c8191349621fb91e83c16048adde8a866de92575bcc85d18b078f83cc","apps/api/dy_api/cloud_push/business.py":"e52f8c6b9b918341e06b605c01150fb82c2c835266e09002f264bb3a09f1c92a","apps/api/dy_api/cloud_push/posters.py":"b4fe96f19f8ca318724aebb83fa473e6f38273049aa2d89fcf504ce80e5113ff","apps/api/dy_api/cloud_push/preview.py":None,"apps/api/dy_api/cloud_push/runner.py":"97accd4caef92dc8da80afcc1938732a7ee2138325d4c5bfb24d1ecb43f107f3","apps/api/dy_api/cloud_push/sales.py":"6bd9a892baeb105e796b9c2384bd2432f4388de8c5ed26760ac67f6ea7f07700","apps/api/dy_api/clue_daily.py":"b84439e8589904c6623fb18065c5dda040b6fa6f2468f5e538bcd58bbd54a5b8","apps/api/dy_api/clue_daily_delivery.py":"add14e288d7bf3af570d535e9ac68041eb6f905552bec305c72a64d47f3160e9","apps/api/dy_api/clue_daily_poster.py":"f114c445148332d740b740a5a32efcb8cb498e78cb2877fba2a1ad10a0b67f8b","apps/api/dy_api/clue_daily_snapshot.py":"9c3bb19c8c208af669dab835e61b4158f0aefd866fcaacd5d3a79e24190dd9b9","apps/api/dy_api/clue_daily_wecom.py":"2852a43f5458dfa0839ec893656051eac1494f89e22cd96be60f6c51a15a8bdf","apps/api/dy_api/clue_task_metrics.py":"3d6f5215a70280e46af543686058c97950733b90db6af0a3e787ad13ec5e2589","apps/api/dy_api/dashboard_publications/clues.py":"5c235ceccf05359ec0be96b064e4e55cf85c77605956ffa3ad61c81ede993477","apps/api/dy_api/dashboard_publications/daily_metrics.py":"302ef78a2cad46816368a5e8b1ff4876a5b2ed3d1f59fbeed0ca26008e9dea5f","apps/api/dy_api/dashboard_publications/lifecycle.py":"ae6844e109c0061326448a0b0da77f38e5d3f56bf46d3f521563a05303ce1c3b","apps/api/dy_api/dashboard_publications/metric_scope.py":"30a602e7e01572ceb7360d2f7bbe69dff968cbd2e9cd0aa399b1c2275b6a8902","apps/api/dy_api/dashboard_publications/ranking_build.py":"85ec1f4485f3f97ea488a00f7c5ac974826dd510f5b98902b31c998f7e65781d","apps/api/dy_api/dashboard_publications/ranking_read.py":"74ffdcba40c0aff96e74b74b57355649bfc61e83b3039bb6ea33c9a9d2f68d5f","apps/api/dy_api/dashboard_publications/ranking_schema.py":"364afdbf89b88decca5742937e257e8914be4de7927b2bb549010bfe846ce3f4","apps/api/dy_api/dashboard_publications/sources.py":"8a5ffb0d9e7dc61b098f2cfef6b8f9cbda17561b043880b617dc3ecddda76985","apps/api/dy_api/dashboard_publications/verifications.py":"c9964398bb799980c473554ad44dfca90d3f736a7deb69522cd19f491a9c78fd","apps/api/dy_api/douyin_ranking.py":"09a7bf911669cc78919d1236c5ecc3b2e75a2fd68d52a1aef372db6a4e7bceb2","apps/api/dy_api/ranking_export.py":"1a209f11967aaa866ce44c740c12f33284e4a2448408395c7dac55bccf3ff6ad","apps/api/dy_api/ranking_snapshots.py":"56ab82528efb634ec1b8bf4d8ab5f354908b281a5d0671d595982fc698614ad1","apps/api/dy_api/routes/_data.py":"62eca4767bc2695453196054d86e8d111e7ee58dc6813736534c8f732a05341d","apps/api/dy_api/routes/clue_daily.py":"1d1b8f1c4a6fdd50a880bb140ff825714e1d61e1886e52514ef3b40ca9b27cff","apps/api/dy_api/routes/clues.py":"3745d291ea684bdd8c10b17609c8431c63c08e94c2ec4ad2e77b970c8d0ee0a3","apps/api/dy_api/routes/dashboard.py":"c9bc5bddba535b1b6dae5871613ae0058d70b5dec642e1134cb42bfcbcb42e47","apps/api/dy_api/schemas.py":"fac73cf6eaa6a0568ff04cefa903c8a39776394cc68e4752039559e0f05cc441","apps/web/src/api/client.ts":"6a522ff4c8b654e536fff8db46689f09ab5f1b556d4e795cf48d1169707344dd","apps/web/src/pages/AdminClueDailyPage.tsx":"ca59bdfc957124d82f7d3d7b24e4d4f82f73c9eebcac5279a94554fc8ce947ce","apps/web/src/pages/CloudPush.tsx":"35fc8e85e9eddebb282d0b1cac3b4b6eb000d8544e21d041f8165d8708a81a05","apps/web/src/pages/ClueCenterPage.tsx":"7ce1ad54d07d23edf9be39868d12bbfad75b67eea3e93282f0202334df983c47","apps/web/src/pages/ClueDailyMail.tsx":"6453c0a27b0676a19eea478c056a636f652b3cc9e6b1333aa38fb83ceb639514","apps/web/src/pages/ClueDailyOverview.tsx":"1879f5ae64ac56c4fba8f0f51c255c77d9624a4dd02548ffd316453d40f93bd3","apps/web/src/pages/DouyinRankingPage.tsx":"32803bfcb9d8fe6566734179c2af177915a8b91a78cfd61d32fcdf764e73c1ae","apps/web/src/styles.css":"c8822bc2222ce5b298c25c01ef3c4e6388f2b344754e9fd36f56f64d85d244ac","apps/web/src/types/clueDaily.ts":"b5db2ac449dd603ce6216f1b44865cba8367c68375e5a539223fd040b01117ad","apps/web/src/types/dashboard.ts":"c8dc4c6579de72ddb2d7869b448570267550814a92907c1c82845ad89fdd53d8","apps/web/src/utils/clueDailyMail.ts":"73ff2ad15b2d4e567e4b61edc5c00699c3319a5766a7939ef44b81bc17748d93","apps/web/src/utils/clueDailyOrganizationMail.ts":"d7d9371161c4ffe45aff705d56d2bd1535574c3969eab9fc90378db33b3bdf11","apps/web/src/utils/clueMetrics.ts":"062fa4896f9f2f2b3409053a0358cc632ffaf7d017ccb7da539d4f6d3967ec3d","apps/web/src/utils/rankingOptions.ts":"2b9b6ddb8096a7d8cee32befcc68413d11fa4e4944fb6af28d949ec11f703668"}
+          drifts={"api":{"apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"7206892f61a7c460601d72a2354d30759bc4ceb7b78b4fcfb3dd020ba761ffbc","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"e4de115d696e70de9bff7c125a3aed8347dd19362910070365435504f1a3ec73"},"worker":{"apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"7206892f61a7c460601d72a2354d30759bc4ceb7b78b4fcfb3dd020ba761ffbc","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"ad0690f962bb045b9acaf25141ead49d621373fb39cd7f3e46bb9584067e048d","apps/api/dy_api/schemas.py":"7b7f61af9725abe4da01081a2f026cf60c61b7d99458e49bf5c022082e5cfd3c"},"publication-worker":{"apps/api/dy_api/cloud_push/business.py":None,"apps/api/dy_api/cloud_push/posters.py":None,"apps/api/dy_api/cloud_push/runner.py":None,"apps/api/dy_api/cloud_push/sales.py":None,"apps/api/dy_api/clue_daily_delivery.py":"eb7210b9dd5866071e16773c198939d4071dcd6ce7c1ef4f420007adba7f8d4d","apps/api/dy_api/clue_daily_poster.py":"b5d75ac6d06b76420cc859253a9e176c56d1c318dca80bfc8d4983c5191a6886","apps/api/dy_api/dashboard_publications/clues.py":"138061efd74f1b371e95cc54bde96ab855a1c0771c0a30606643019df141e132","apps/api/dy_api/routes/_data.py":"9c82084454f1408a208a635451aae31ae4eb28269e903d7e6ed7e385095f24a0","apps/api/dy_api/routes/clue_daily.py":"f96a81d9f36543934d404297958482006fc500176e0fee287e7ceccb2c8cce9e","apps/api/dy_api/routes/clues.py":"06378921411b27555a40597421f8cbf4b383ffd5cdd80515a005a42800529177","apps/api/dy_api/routes/dashboard.py":"ad0690f962bb045b9acaf25141ead49d621373fb39cd7f3e46bb9584067e048d","apps/api/dy_api/schemas.py":"7b7f61af9725abe4da01081a2f026cf60c61b7d99458e49bf5c022082e5cfd3c"},"web":{"apps/web/src/api/client.ts":"6bcffd0f3e3053a28c583a7ec75d014c066ffdf69eb0bdc06387c9d68b353c52","apps/web/src/pages/ClueCenterPage.tsx":"2ddb148825e5afb7ca966a2069541a145b7b9a829ed4578261e18a272c7f38a6","apps/web/src/pages/DouyinRankingPage.tsx":"09294df337597d3ea56061688777156f7efe71b7657db7cdd4662d69f4a3393f","apps/web/src/styles.css":"1184ac64a53a76577dace583c8a467686f7b2e281714d15743b0f1da2f439eeb","apps/web/src/types/dashboard.ts":"eddb7ce1c113eef7a1a356a1e1ec9669418479fff0cc7afc41da63e7cee0486c"}}
+          def stage_code(tmp):
+              contexts={}
+              for service in services:
+                  root=tmp/('work-'+service)
+                  root.mkdir()
+                  files,delta=deltas[service]
+                  if service=='web':
+                      w=root/'apps/web'
+                      copy_web(w)
+                  else:
+                      reader="from pathlib import Path;import json,base64; print(json.dumps({k:base64.b64encode(Path(k).read_bytes()).decode() if Path(k).is_file() else None for k in "+repr(files)+"}))"
+                      for k,v in json.loads(docker(service,'python','-c',reader)).items():
+                          if v is None:continue
+                          path=root/k
+                          path.parent.mkdir(parents=True,exist_ok=True)
+                          path.write_bytes(base64.b64decode(v).replace(b'\r\n',b'\n'))
+                  def at(k):
+                      p=root/k
+                      return p.read_bytes() if p.exists() else None
+                  before={k:at(k) for k in files}
+                  for k,v in before.items():
+                      expected=drifts[service].get(k,baseline[k])
+                      check((digest(v.strip()) if v!=None else None)==expected,'input changed '+k)
+                  def apply_diff(*opts):
+                      result=subprocess.run(['git','apply','--whitespace=nowarn',*opts,'-'],cwd=root,input=delta,capture_output=True)
+                      if result.returncode:
+                          report("patch_conflict",service,*[s.decode() for s in re.findall(rb'([A-Za-z0-9_./-]+[.](?:py|css|ts|tsx):[0-9]+)',result.stderr)][:10])
+                          raise RuntimeError("patch blocked")
+                  apply_diff('--check')
+                  if service=='web':
+                      proof=build_web(w,'baseline')
+                      check(proof==prior,"current build changed")
+                      report('reproduced_baseline',len(proof))
+                  apply_diff()
+                  for k in files:
+                      check(at(k) and before[k]!=at(k),'unchanged file '+k)
+                      if k.endswith('.py'):compile(at(k),k,'exec')
+                      if service!='web':
+                          dest=tmp/('docker-'+service)/k
+                          dest.parent.mkdir(parents=True,exist_ok=True)
+                          shutil.copyfile(root/k,dest)
+                      else:os.chown(root/k,1000,1000)
+                  if service=='web':
+                      got=build_web(w,'candidate')
+                      check(got['index.html']!=entry and len(got)>=len(prior)-2,'unexpected web output')
+                      refs=set()
+                      for k in got:
+                          content=(w/'dist'/k).read_text(errors='replace')
+                          refs.update(x for x in re.findall(r'(?:assets/|\./)[A-Za-z0-9_\-]+-[a-zA-Z0-9_\-]{6,}\.(?:js|css)',content))
+                      check(not [x for x in refs if x.replace('./','assets/') not in got],'missing web dependency')
+                      scripts=' '.join((w/'dist'/k).read_text() for k in got if k.endswith('.js'))
+                      for token in ['财务原表明细','券码尾号','进入推广费开票','11 日起提交','结算办理月','财务原表','/admin/finance/registered-fees','财务主体','原表行号','includeStoreHistory','查看原账单与发票']:
+                          check(token in scripts,'missing merchant change')
+                      check('账单待确认，尚不可开票' not in scripts and '确认当前账单' not in scripts,'obsolete browser')
+                      for token in ["线索自店核销率（考核）","线索核销率（参考）","24小时跟进率（考核）","订单核销率（非考核）","刷新预览","linkedVerificationRate"]:
+                          check(token in scripts, "missing dashboard label "+token)
+                      report('compiled_frontend',len(got),"references",len(refs))
+                      shutil.copytree(w/'dist',tmp/'nginx/dist')
+                      source_copy=release/'metrics-web'
+                      if not source_copy.exists():
+                          source_copy.mkdir(mode=0o700)
+                          for key in ('src','public','index.html','package.json','package-lock.json','vite.config.ts','tsconfig.json','tsconfig.app.json','tsconfig.node.json','dist'):
+                              if (w/key).is_file():shutil.copyfile(w/key,source_copy/key)
+                              if (w/key).is_dir():shutil.copytree(w/key,source_copy/key)
+                      check(artifact(source_copy/'dist')==got and listfiles(source_copy)==listfiles(w),'retained sources')
+                  apply_diff('-R')
+                  check(all(at(k)==before[k] for k in files),'inverse check')
+                  contexts[service]=tmp/('nginx' if service=='web' else 'docker-'+service)
+                  report("verified_delta",service,len(files))
+              created={s:build_image(contexts[s],s,deltas[s][0]) for s in services}
+              def web_image(tag):
+                  raw=call('docker','run','--pull=never','--rm','--network=none','--cap-drop=ALL','--read-only','--entrypoint','sh',tag,'-ec','cd /usr/share/nginx/html && find . -type f \\( -name "*.html" -o -name "*.js" -o -name "*.css" \\) -exec sha256sum {} +')
+                  return {l.split(maxsplit=1)[1].removeprefix('./'):l.split()[0] for l in raw.splitlines()}
+              before_files=web_image(image_name('web','previous'))
+              after_files=web_image(image_name('web','candidate'))
+              check(before_files['index.html']==entry and after_files['index.html']!=entry,'web entry')
+              check(all(k in after_files and after_files[k]==v for k,v in before_files.items() if k.startswith('assets/')),'old tab preservation')
+              output={k:v for k,v in after_files.items() if before_files.get(k)!=v}
+              check(len(output)>1,'web changes')
+              report('preserved_browser_dependencies',len(before_files),len(after_files))
+              check(all(after_files.get(k)==v for k,v in got.items()),'candidate bundle')
+              check(before_files==live,'previous bundle')
+              return created,after_files
+          readback="from datetime import datetime,timezone\nimport inspect,os\nfrom sqlalchemy import text,select\nfrom apps.api.dy_api.db import get_session_factory\nfrom apps.api.dy_api.models import SettlementStatement\nfrom dy_api.routes import dashboard as route\nfrom apps.api.dy_api.invoice_basis import published_statement\nfrom src.dy_data.billing_dates import settlement_processing_month\nassert os.getenv(\"BILLING_OFFLINE_SETTLED_THROUGH\")==\"2026-10\"\nassert 'STATEMENT_CONFIRMATION_RETIRED' in inspect.getsource(route.confirm_store_settlement)\nfor year in (2026,2027,2028):\n    for month in range(1,13):\n        current=f\"{year}-{month:02d}\"\n        next_month=f\"{year+int(month==12)}-{month%12+1:02d}\"\n        for clock,expected in [((15,59,59,999999),current),((16,0,0,0),next_month)]:\n            now=datetime(year,month,10,*clock,tzinfo=timezone.utc)\n            assert settlement_processing_month(route._promotion_invoice_settlement_batch_month(now))==expected\nwith get_session_factory()() as session:\n    session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))\n    session.execute(text(\"SET LOCAL statement_timeout='25s'\"))\n    assert session.scalar(text(\"SHOW transaction_read_only\"))=='on'\n    assert session.scalar(text('SELECT version_num FROM alembic_version'))=='20261226_0156'\n    eligible=select(SettlementStatement).where(published_statement())\n    assert session.scalar(eligible.where(SettlementStatement.statement_month<='2026-10').limit(1)) is None\n    store_ids=tuple(session.scalars(select(SettlementStatement.store_id).where(published_statement(),SettlementStatement.promotion_net_fee_cent>0).distinct().limit(12)))\n    if store_ids:\n        periods,groups=route._promotion_invoice_carryforward_projection(session,store_ids=store_ids)\n        assert route._invoiceable_ids(session,'PROMOTION',store_ids=store_ids)=={k for k,v in periods.items() if v['invoiceable_amount_cent']>0}\n        assert all(g['invoiceable_amount_cent']>=0 for g in groups)\n        route._invoiceable_ids(session,'MANAGEMENT',store_ids=store_ids)\n        if any(v['invoiceable_amount_cent']>0 for v in periods.values()):print('ACTIVE_SCOPE_OK')\n    from apps.api.dy_api.financial_history import read_history, registered_history, history_choices\n    from dy_api.routes.publications import publication_filters\n    from dy_api.routes._data import DashboardDataStore,camelize\n    from starlette.requests import Request\n    from types import SimpleNamespace\n    from fastapi import HTTPException\n    import json,hashlib\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/dashboard/publications/settlement/filters\",\"headers\":[]})\n    version,periods=registered_history()\n    assert version and len(periods)==4\n    amounts=[]\n    # The normal publication reader holds a PostgreSQL FOR SHARE row lock.\n    # Use its regular transaction mode with a SELECT-only guard, then roll it back.\n    session.rollback()\n    session.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ\"))\n    session.execute(text(\"SET LOCAL statement_timeout='20s'\"))\n    session.execute(text(\"SET LOCAL lock_timeout='3s'\"))\n    from sqlalchemy import event\n    def select_only(conn,cursor,statement,parameters,context,executemany):\n        assert statement.lstrip().upper().startswith(\"SELECT \") and not executemany\n    event.listen(session.connection(),\"before_cursor_execute\",select_only)\n    test_store=DashboardDataStore(session)\n    admin=SimpleNamespace(has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"B02\",))\n    def options(user):\n        return publication_filters(\"settlement\",req,publication_id=None,include_calculated=False,include_commission_ranking=False,include_store_history=True,current_user=user,store=test_store)\n    choices=options(admin)\n    sidset={x[\"storeId\"] for x in choices['data']['stores']+choices['data']['storeHistory']['additionalStores']}\n    assert len(choices[\"data\"][\"storeHistory\"][\"periods\"])==4\n    pub=choices[\"meta\"][\"publication\"][\"id\"]\n    def read_route(sid,m,user):\n        return route.monthly_settlement(req,sid,m,product_scope=\"all\",product_type=\"all\",publication_id=pub,history_version=version,current_user=user,store=test_store)[\"data\"]\n    valid=set(session.scalars(text(\"select store_id from dim_stores\")))\n    for m,group in sorted(periods.items()):\n        ids=set(group['stores'])\n        assert ids <= sidset and ids <= valid\n        results=[camelize(read_history(sid,m,version))[\"registration\"] for sid in ids]\n        lines=[l for d in results for l in d[\"lines\"]]\n        amounts.append((m,sum(len(x[\"summaryRows\"]) for x in results),len(ids),len({l[\"sourceRow\"] for l in lines}),sum(x[\"promotionCent\"] or 0 for x in results),sum(x[\"managementCent\"] or 0 for x in results)))\n        for d in results:\n            for key in (\"promotionCent\",\"managementCent\"):\n                assert sum(x[key] or 0 for x in d[\"lines\"])==(d[key] or 0)\n        sid=next(x for x in ids if group[\"stores\"][x][\"lines\"])\n        outside=next(iter(ids-{sid}))\n        user=SimpleNamespace(has_global_data_access=False,store_ids=(sid,),role=\"store\",page_keys=(\"B02\",))\n        assert read_route(sid,m,user)==camelize(read_history(sid,m,version))\n        assert read_route(next(iter(valid-ids)),m,admin)[\"registration\"] is None\n        try:read_route(outside,m,user)\n        except HTTPException as e:assert e.status_code==403\n        else:raise AssertionError(\"scope\")\n        opt=options(user)[\"data\"]\n        assert {x[\"storeId\"] for x in opt[\"stores\"]+opt[\"storeHistory\"][\"additionalStores\"]}=={sid}\n    assert hashlib.sha256(json.dumps(amounts).encode()).hexdigest()=='84e8a69b013deb47a67d4545bb7cb14dbd6191198299bb5691d43bcb78702216'\n    print(\"HISTORY_BALANCED\")\n    session.rollback()\nprint('READBACK_OK')\nimport csv,io,decimal\nfrom urllib.parse import urlencode\nadmin=SimpleNamespace(is_admin=True,has_global_data_access=True,store_ids=(),role=\"admin\",page_keys=(\"FIN01\",\"FIN02\"))\nscoped=SimpleNamespace(is_admin=True,has_global_data_access=False,store_ids=(sid,),role=\"admin\",page_keys=(\"FIN01\",))\ndef route_input(m,d,who,q=\"\",scope=\"MONTH\"):\n    params={\"month\":m,\"feeDirection\":d,\"locale\":\"zh-CN\",\"includeStoreHistory\":\"true\",\"metricScope\":scope,\"q\":q}\n    req=Request({\"type\":\"http\",\"method\":\"GET\",\"path\":\"/api/v1/admin/finance/registered-fees\",\"headers\":[],\"query_string\":urlencode(params).encode()})\n    query=route._registered_query(req,month=m,fee_direction=d,metric_scope=scope,q=q,current_user=who)\n    return req,query\ndef page(req,query,num=1):\n    return route.get_registered_fees(req,page=num,page_size=50,query=query)[\"data\"]\ndef download(req,query,version):\n    doc=route.export_registered_fees(req,version=version,query=query)\n    assert doc.status_code==200 and doc.headers[\"x-export-result\"]==\"SUCCESS\"\n    return list(csv.DictReader(io.StringIO(doc.body.decode(\"utf-8-sig\"))))\ndef denied(code,fn):\n    try:fn()\n    except HTTPException as e:assert e.status_code==code\n    else:raise AssertionError(\"access was not rejected\")\nchecks=0\nfor m,group in sorted(periods.items()):\n    for direction,label,col in [(\"PROMOTION\",\"推广费（元）\",\"promotion_cent\"),(\"MANAGEMENT\",\"管理费（元）\",\"management_cent\")]:\n        req,query=route_input(m,direction,admin)\n        first=page(req,query)\n        v=first[\"version\"]\n        expected=group['stores']\n        assert first[\"source\"]==\"STORE_HISTORY\" and first[\"total\"]==len(expected)\n        rows=[]\n        for number in range(1,1+(len(expected)+49)//50):\n            part=page(req,query,number)\n            assert part[\"version\"]==v and first[\"amountCent\"]==part[\"amountCent\"]\n            rows.extend(part[\"list\"])\n        assert len(rows)==len(expected) and {r[\"storeId\"] for r in rows}==set(expected)\n        exported=download(req,query,v)\n        assert len(exported)==len(rows)\n        for line,record in zip(exported,rows):\n            store=expected[record[\"storeId\"]]\n            assert record[\"amountCent\"]==store[col] and record[\"subject\"]==store[\"subject\"] and record[\"storeName\"]==store[\"store_name\"]\n            assert record[\"sourceRows\"]==line[\"原表行号\"]==\"、\".join(map(str,store[\"summary_rows\"]))\n            assert line[label]==(\"\" if store[col] is None else format(decimal.Decimal(store[col])/100,\".2f\"))\n        assert sum(r[\"amountCent\"] or 0 for r in rows)==sum(s[col] or 0 for s in expected.values())==first[\"amountCent\"]\n        assert first[\"amountCent\"]==sum(int(decimal.Decimal(x[label] or \"0\")*100) for x in exported)\n        denied(409,lambda:download(req,query,\"0\"*64))\n        checks+=1\n    print(\"VERIFIED_PERIOD\",m,len(group[\"stores\"]),checks,flush=True)\nreq,query=route_input(\"2026-11\",\"PROMOTION\",scoped)\none=page(req,query)\nassert len(one[\"list\"])==one[\"total\"]==1 and one[\"list\"][0][\"storeId\"]==sid\nassert len(download(req,query,one[\"version\"]))==1\ndenied(403,lambda:route_input(\"2026-11\",\"MANAGEMENT\",scoped))\ndenied(409,lambda:download(req,query,v))\nassert page(*route_input(\"2026-10\",\"PROMOTION\",admin,q=\"____no_matching_store_141_____\"))[\"total\"]==0\nassert page(*route_input(\"2026-11\",\"PROMOTION\",admin,scope=\"CUMULATIVE\"))[\"amountCent\"]==sum(x[-2] for x in amounts)\nassert checks==8\nprint(\"FINANCE_ARCHIVE_OK\",checks)"
+          def probe_history_api(override=None,service="api"):
+              script=readback.encode()
+              if override:
+                  r=compose(override,'run','--rm','--no-deps','-T',service,'python','-',feed=script)
+              else:
+                  r=subprocess.run(['docker','exec','-i','dy-dashboard-'+service+'-1','python','-'],input=script,capture_output=True,timeout=100)
+              for line in r.stdout.decode(errors="ignore").splitlines():
+                  if re.fullmatch(r"VERIFIED_PERIOD 2026-[0-9]{2} [0-9]+ [0-9]+",line):report(line)
+              success=b"READBACK_OK" in r.stdout and r.returncode==0
+              if not success:
+                  report('readback_failed',service,r.returncode,re.findall(rb"([A-Za-z]{3,40}(?:Exception|Error|Violation))",r.stderr)[-7:],re.findall(rb'File "<stdin>", line (\d+)',r.stderr)[-2:],re.findall(rb"([A-Za-z]{2,34}Error):",r.stderr)[-2:])
+              check(success,'read-only eligibility guard')
+              check(b"HISTORY_BALANCED" in r.stdout and b"FINANCE_ARCHIVE_OK 8" in r.stdout,'financial history')
+              report('financial_history_all_totals_scoped',service,'scoped_data',b'ACTIVE_SCOPE_OK' in r.stdout)
+          check(release.resolve()==release,"release path")
+          release.mkdir(mode=0o700,exist_ok=True)
+          check(release.stat().st_uid==0 and not release.stat().st_mode & 0o077,'release permissions')
+          check(not (release/'active.json').exists() and not (release/'before.json').exists(),'already switched')
+          with tempfile.TemporaryDirectory(dir=release) as tmp:
+              images,output=stage_code(Path(tmp))
+          def save(name,obj):
+              value=release/name
+              t=release/(name+'.partial')
+              t.write_text(json.dumps(obj,sort_keys=True))
+              t.replace(value)
+          
+          for target in ('previous','candidate'):
+              spec={s:{'image':image_name(s,target)} for s in services}
+          
+              save(target+'.json',{'services':spec})
+              ensure_environment(release/(target+'.json'))
+          report('service_environment_matches')
+          override=release/'candidate.json'
+          capacity()
+          r=compose(override,"run","--rm","--no-deps","-T","api","alembic","show","20261229_0157")
+          check(not r.returncode and b"20261226_0156" in r.stdout,"migration lineage")
+          probe_history_api(override)
+          
+          save('prepared.json',{'rev':rev,'original':{s:old[s]['Image'] for s in prev},'created':images,'web':output,'previous_web':live,'time':int(time.time())})
+          report('prepared_no_cutover',rev,output['index.html'][:16])
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
