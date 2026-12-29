@@ -38,7 +38,7 @@ jobs:
           def selected(s,k):
               if s=='web':return k.startswith("apps/web/src/")
               if k.startswith("apps/web/"):return False
-              if s=='publication-worker' and "/cloud_push/" in k:return False
+              if s=='publication-worker' and ("/cloud_push/" in k or k.endswith("/routes/clue_daily.py")):return False
               return True
           print('import base64')
           print('rev=',repr(rev))
