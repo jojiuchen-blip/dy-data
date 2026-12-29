@@ -4,85 +4,93 @@ name: Resume verified Tencent deployment
 permissions:
   contents: read
 concurrency:
-  group: period-readback-141
+  group: dy141-finance-history-regression
   cancel-in-progress: false
 jobs:
-  verify-store-history:
+  verify-finance-invoices:
     if: github.ref == 'refs/heads/codex/dydata-141-invoice-check'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
-    steps:
-      - name: Check overlap by amount, issuer and fee periods without exposing invoice data
-        shell: bash
+    timeout-minutes: 32
+    services:
+      postgres:
+        image: postgres:16
         env:
-          TENCENT_HOST: ${{ vars.TENCENT_HOST }}
-          TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
-          TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
-          TENCENT_SSH_KEY: ${{ secrets.TENCENT_SSH_KEY }}
-          TENCENT_KNOWN_HOSTS: ${{ secrets.TENCENT_KNOWN_HOSTS }}
+          POSTGRES_DB: dydata_release
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dydata_release"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 950d29b66d11cfd65761fe464cb31d02362879c7
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Verify immutable application scope and install dependencies
         run: |
-          set -euo pipefail
-          umask 077
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$TENCENT_SSH_KEY" > ~/.ssh/tencent_lighthouse
-          printf '%s\n' "$TENCENT_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          unset TENCENT_SSH_KEY TENCENT_KNOWN_HOSTS
-          cat <<'PYREMOTE' > "$RUNNER_TEMP/prepare151.py"
-          rev="4b750a48a87d3a9ea6156f4fe927e1edd233dd63"
-          import fcntl,os,sys,shutil,subprocess,hashlib,json,re,tempfile,time
-          from pathlib import Path
-          os.umask(0o077)
-          def report(*message): print("source141",*message,flush=True)
-          def call(*args,limit=60):
-              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=limit)
-              if r.returncode:raise RuntimeError("command failed")
-              return r.stdout.decode().strip()
-          def docker(service,*args):return call("docker","exec","dy-dashboard-"+service+"-1",*args)
-          def digest(data):return hashlib.sha256(data.replace(b"\r\n",b"\n")).hexdigest()
-          def fp(path):return digest(str(path).encode())[:12]
-          def settings(s):
-              return json.loads(call("docker","inspect","dy-dashboard-"+s+"-1"))[0]
-          def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
-          def check(ok,error):
-              if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          base=Path('/opt/dy-dashboard')
-          repo=base/'repo'
-          config_file=str(repo/'deploy/compose.yaml')
-          env_path=str(base/'env/production.env')
-          services=['api','worker','publication-worker','web']
-          lock=open('/run/dy-dashboard-release.lock','a')
-          fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-          check(os.geteuid()==0 and base.resolve()==base,'host')
-          usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),'capacity')
-
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
-
-          work=base/'releases/promo-invoice-141-1229'
-          archive=work/'evidence.json'
-          check(archive.resolve()==archive and hashlib.sha256(archive.read_bytes()).hexdigest()=="d6c1503a1288fe5c69bff97ab13f5405cab39c5a555d9c8dcadc5f16120eb31e","archive")
-          f=Path(next(x['Source'] for x in settings('api')['Mounts'] if x['Destination']=='/run/private/registered.json' and not x['RW']))
-          period=json.loads(f.read_bytes())['2026-08']
-          by_row={n:s for s,k in period['stores'].items() for n in k['summary_rows']}
-          seen={row["invoice_number"]:row for row in json.loads(archive.read_bytes())["invoices"]}
-          q="select p.invoice_number,p.invoice_date,p.invoice_amount_cent,a.store_id,a.statement_month,a.allocated_amount_cent,p.invoice_status from promotion_invoice_allocation a join promotion_invoice p using(invoice_id) where p.is_current and a.is_current"
-          linked=set()
-          for line in sql(q).splitlines():
-              number,date,amount,store,month,allocation,status=line.split('|')
-              if number not in seen:continue
-              linked.add(number)
-              row=seen[number]
-              report('online_match',month,'same_store',by_row[row["source_row"]]==store,'same_amount',int(amount)==row["invoice_amount_cent"],'same_date',date==row["invoice_date"],'allocation_equals_face',int(allocation)==row["invoice_amount_cent"],'status',int(status))
-          report('overlapping_numbers',len(linked))
-          for rel in ['routes/dashboard.py','finance_archive.py','financial_history.py']:
-              report('runtime',rel,docker("api","sha256sum","apps/api/dy_api/"+rel).split()[0][:16])
-          report('entry',docker('web','sha256sum','/usr/share/nginx/html/index.html').split()[0][:16],query_revision())
-          for p in [work/"recipient.key",work/"recipient.pem"]:
-              if p.is_file() and not p.is_symlink() and p.resolve()==p and work.resolve()==work and p.stat().st_uid==0:p.unlink()
-          report('one_time_recipient_retired')
-          PYREMOTE
-          python3 -m py_compile "$RUNNER_TEMP/prepare151.py"
-          ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/prepare151.py"
+          set -eu
+          test "$(git rev-parse HEAD~1)" = "26b25483a6bfb57158aeb91c931d99df70ed4427"
+          git diff --check HEAD~1 HEAD
+          git diff --quiet HEAD~1 HEAD -- alembic deploy .github
+          pip install -q -r requirements.txt
+          npm --prefix apps/web ci --no-audit --no-fund
+          docker exec "${{ job.services.postgres.id }}" createdb -U postgres dydata_delivery_test
+      - name: Verify direct registration, cross-period handling, retired jobs, concurrency and reporting
+        env:
+          PYTHONPATH: .:apps/api:apps/cli/src
+          DY_RELEASE_POSTGRES_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_release
+          DYDATA_FINANCE_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+          DYDATA_PUBLICATION_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+          DYDATA_PROTECTED_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@127.0.0.1:5432/dydata_delivery_test
+        run: |
+          set -eu
+          # Measure peak RSS in the dedicated process used for this module.
+          python -m pytest -q -s --tb=short --junitxml=/tmp/direct-scale.xml \
+            tests/test_dashboard_publication_finance_postgres.py::test_postgres_200_stores_12_months_build_budget
+          python -m pytest -q -rs --tb=short --junitxml=/tmp/direct-result.xml \
+            -k "not test_postgres_200_stores_12_months_build_budget" \
+            tests/test_financial_history.py tests/test_finance_store_archive.py tests/test_api_account_permissions.py \
+            tests/test_dashboard_publication_period_readiness.py \
+            tests/test_direct_promotion_invoicing.py \
+            tests/test_design_system_enforcement.py \
+            tests/test_api_store_billing.py \
+            tests/test_billing_auto_confirmation.py \
+            tests/test_frontend_store_finance_pages.py \
+            tests/test_frontend_store_settlement_confirmation.py \
+            tests/test_dashboard_publication_finance.py \
+            tests/test_api_finance_contract_g5.py \
+            tests/test_api_finance_g2.py \
+            tests/test_frontend_finance_contracts.py \
+            tests/test_billing_statement_generation.py \
+            tests/test_finance_download_localization.py \
+            tests/test_api_finance_imports.py \
+            tests/test_api_finance_submitted_invoices.py \
+            tests/test_api_management_invoice_current.py \
+            tests/test_dashboard_publication_finance_monthly.py \
+            tests/test_certified_month_close.py \
+            tests/test_api_promotion_invoice_postgres.py tests/test_billing_auto_confirmation_postgres.py \
+            tests/test_dydata104_finance_state_matrix.py tests/test_dashboard_publication_finance_postgres.py \
+            tests/test_protected_billing_authority_postgres.py tests/test_protected_billing_authority.py
+          python - <<'PY'
+          from xml.etree import ElementTree as ET
+          cases=list(ET.parse('/tmp/direct-result.xml').iter("testcase"))
+          scale=list(ET.parse('/tmp/direct-scale.xml').iter("testcase"))
+          assert len(scale)==1 and '200_stores_12_months' in scale[0].get("name")
+          cases+=scale
+          skipped=[q for q in cases if q.find('skipped') is not None]
+          print('source141 verified cases',len(cases),'skipped',len(skipped))
+          assert len(cases)>400 and not skipped
+          PY
+      - name: Build production browser assets
+        run: npm --prefix apps/web run build
