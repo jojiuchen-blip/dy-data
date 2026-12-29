@@ -56,29 +56,66 @@ jobs:
                   print('metrics156',service,'failed',re.findall(rb'File "([^"]+)", line (\d+)',res.stderr)[-4:],re.findall(rb'(\w+Error):',res.stderr)[-2:],file=sys.stderr)
                   raise RuntimeError('preview gate')
               return lines[0].decode()
-          stats=collect("worker",r'''
-          from apps.api.dy_api.cloud_push.source import TZ,PRODUCTS
+          stats=collect("api",r'''
+          from apps.api.dy_api.cloud_push.source import TZ
           from apps.api.dy_api.clue_task_metrics_sources import load_effective_verifications
-          from apps.api.dy_api.models import RawDouyinOrder as O,DimSkuProductRule as Rule
-          from apps.api.dy_api.dashboard_publications.ranking_build import sold_orders
+          from apps.api.dy_api.dashboard_publications import clues
+          from apps.api.dy_api.dashboard_publications.sources import effective_organization_version
+          from apps.api.dy_api.ranking_schema_v1 import org_history
+          from apps.api.dy_api.models import ClueDailyEdition
           from sqlalchemy import select,func
+          from collections import defaultdict, Counter
           end=datetime.datetime.combine(day,datetime.time(),TZ)
           start=end-datetime.timedelta(days=30)
-          cutoff=datetime.datetime.fromisoformat("2026-12-29T10:49:32.024932+08:00")
           with get_session_factory()() as s:
               s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
               s.execute(text("SET LOCAL statement_timeout='45s'"))
-              t=func.coalesce(O.sale_time,O.pay_time)
-              labels=[]
-              for lag in (0,7,30):
-                  a=start-datetime.timedelta(days=lag)
-                  b=end-datetime.timedelta(days=lag)
-                  window={o.order_id for o in s.scalars(sold_orders(cutoff).where(t>=a,t<b,O.sku_id.in_(select(Rule.sku_id).where(Rule.product_scope=="精诚养车"))))}
-                  ev=load_effective_verifications(s,window,observed_through=cutoff)
-                  labels.append([lag,len(window),sum(any(v.verified_at<end for v in items) for items in ev.values())])
-              seal(dict(rates=labels))
+              x=clues.rounds.c
+              ed=s.get(ClueDailyEdition,(day,17))
+              if not ed or not s.scalar(select(x.order_id).where(x.publication_id==ed.publication_id).limit(1)):
+                  ed=clue_daily.latest(s,day)
+              data=ed.content
+              cutoff=datetime.datetime.fromisoformat(data['snapshot_at'])
+              mode,version=effective_organization_version(s,end)
+              roster=org_history if mode=="history" else clues.organizations
+              where=roster.c.mapping_version==version if mode=="history" else roster.c.publication_id==ed.publication_id
+              locations={}
+              for store,c,d,a in s.execute(select(roster.c.store_id,roster.c.service_center_name,roster.c.district_name,roster.c.area_name).where(where)):
+                  parts=[str(k or '').strip() for k in (c,d,a)]
+                  if all(parts) and '待补充归属' not in parts:locations[store]=parts
+              for r in data['stores']:
+                  if r["region"]:locations[r['store_id']]=r["region"].split(' / ')
+              ass=defaultdict(dict)
+              credit=defaultdict(set)
+              followed=defaultdict(set)
+              def key(sid,i):
+                  return ' / '.join(locations[sid][:i]) if sid in locations else None
+              for row in s.execute(select(x.order_id,x.assigned_store_id,x.assigned_at,x.verification_numerator,x.follow_any_numerator).where(x.publication_id==ed.publication_id,x.is_jingcheng.is_(True),x.assigned_at>=start,x.assigned_at<end)):
+                  oid,sid,at,good,f=row
+                  for path in ["total",key(sid,1),key(sid,2),key(sid,3)]:
+                      assert path
+                      ass[path][oid]=min(ass[path].get(oid,at),at)
+                      if good:credit[path].add(oid)
+                      if f:followed[path].add(oid)
+              events=load_effective_verifications(s,ass["total"],observed_through=cutoff)
+              def metrics(row,i):
+                  path=row.get("region","total")
+                  assigned=set(ass[path])
+                  allv={o for o in assigned if events[o]}
+                  eligible={o for o in allv if any(e.verified_at>=ass[path][o] for e in events[o])}
+                  local={o for o in eligible if not i or any(e.verified_at>=ass[path][o] and key(e.store_id,i)==path for e in events[o])}
+                  foreign={o for o in eligible-local if any(e.verified_at>=ass[path][o] and key(e.store_id,i) for e in events[o])}
+                  old=credit[path]
+                  assert row['received']==len(assigned)
+                  return dict(path=path,n=len(assigned),old=row['verified'],oldCheck=len(old),local=len(local),any=len(allv),outside=len(foreign),unknown=len(eligible-local-foreign),before=len(allv-eligible),no_follow=len(allv-followed[path]),added_no_follow=len(allv-old-followed[path]),lost=len(old-allv))
+              result=dict(at=data["snapshot_at"],rev=ed.revision,total=metrics(data["total"],0))
+              for i,l in enumerate(["centers","districts","regions"],1):
+                  m=[metrics(r,i) for r in data[l] if r["received"]]
+                  seen=Counter(o for r in m for o in ass[r["path"]])
+                  result[l]=dict(rows=m,transfers=sum(n>1 for n in seen.values()),cross=sum(n>1 and bool(events[o]) for o,n in seen.items()))
+              seal(result)
           ''')
-          print(json.dumps({'rates':stats}))
+          print(json.dumps({'scope':stats}))
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py" > "$RUNNER_TEMP/review.sealed"
       - uses: actions/upload-artifact@v4
