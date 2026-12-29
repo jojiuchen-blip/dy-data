@@ -23,6 +23,7 @@ def test_live_finance_archive_filtered_download(browser, vite_live_admin_api_bas
         assert "核销店" in page.locator(".finance-page").inner_text()
         assert "00123456789012345678" in page.locator(".finance-page").inner_text()
         assert "2026-09-11" in page.locator(".finance-page").inner_text()
+        assert "原表行号" not in page.locator(".finance-page").inner_text()
         with page.expect_response(lambda r: "registered-fees?" in r.url and "&q=" in r.url):
             page.locator(".finance-page input[type=search]").fill("00123456789012345678")
         with page.expect_download() as event:
@@ -30,7 +31,7 @@ def test_live_finance_archive_filtered_download(browser, vite_live_admin_api_bas
         with event.value.path().open(encoding="utf-8-sig", newline="") as file:
             rows = list(csv.DictReader(file))
         assert len(rows) == 1 and rows[0]["推广费（元）"] == "0.35"
-        assert rows[0]["原表行号"] == "3、4"
+        assert "原表行号" not in rows[0]
         assert rows[0]["推广服务费发票号码"] == "'00123456789012345678"
         page.get_by_role("button", name="查看原账单与发票").click()
         page.get_by_text("正式账单推广费总额", exact=True).first.wait_for()
@@ -80,7 +81,8 @@ def test_history_switch_and_download(browser, vite_base_url, tmp_path, width, th
         page.goto(vite_base_url + "/finance/promotion?month=2026-10", wait_until="domcontentloaded")
         page.locator(".finance-page strong:visible", has_text="示例销售门店").first.wait_for()
         assert "12.87" in page.locator(".finance-page").inner_text()
-        assert "3、5" in page.locator(".finance-page").inner_text()
+        assert "3、5" not in page.locator(".finance-page").inner_text()
+        assert "原表行号" not in page.locator(".finance-page").inner_text()
         assert "待开票金额" not in page.locator(".finance-page").inner_text()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
         page.screenshot(path=tmp_path / f"finance-{width}-{theme}.png")
@@ -95,6 +97,8 @@ def test_history_switch_and_download(browser, vite_base_url, tmp_path, width, th
         page.goto(vite_base_url + "/finance/management?month=2026-11", wait_until="domcontentloaded")
         page.locator(".finance-page strong:visible", has_text="示例销售门店").first.wait_for()
         assert "财务原表管理费总额" in page.locator(".finance-page").inner_text()
+        assert "原表行号" not in page.locator(".finance-page").inner_text()
+        assert "3、5" not in page.locator(".finance-page").inner_text()
         assert not bills
         with page.expect_request("**/admin/finance/summary?*"):
             page.locator(".finance-page input[type=month]").fill("2026-12")

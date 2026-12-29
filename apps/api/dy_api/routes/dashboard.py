@@ -4367,9 +4367,9 @@ def export_registered_fees(
                 row["invoice_number"] = spreadsheet_text(row["invoice_number"], identifier=True)
     return _finance_csv_download(
         request=request, filename_prefix=f"finance-registered-{query.direction.lower()}",
-        fieldnames=["statement_month", "store_id", "store_name", "subject", "source_rows", "amount_cent", *invoice_fields],
+        fieldnames=["statement_month", "store_id", "store_name", "subject", "amount_cent", *invoice_fields],
         header_labels={
-            "subject": "财务主体", "source_rows": "原表行号",
+            "subject": "财务主体",
             "invoice_number": "推广服务费发票号码", "invoice_amount_cent": "推广费发票金额（元）",
             "invoice_date": "推广费开票日期",
             "amount_cent": "推广费（元）" if query.direction == "PROMOTION" else "管理费（元）",

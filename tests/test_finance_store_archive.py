@@ -66,6 +66,7 @@ def test_original_promo_invoice_bound_to_statement_and_visible_stores(client, pr
         response = client.get(URL + "/export", params=dict(params, locale=locale, version=found["version"]))
         rows = list(csv.DictReader(StringIO(response.content.decode("utf-8-sig"))))
         assert len(rows) == 1 and "'" + number in rows[0].values()
+        assert not {"原表行号", "source_rows", "source_row"}.intersection(rows[0])
         if locale == "zh-CN":
             assert rows[0]["推广费发票金额（元）"] == "0.35"
     for change in ({"month": "2026-09"}, {"feeDirection": "MANAGEMENT"}):
@@ -118,7 +119,8 @@ def test_archive_matches_export_with_no_statements(client, archive, month, direc
     response = client.get(URL + "/export", params=params)
     assert response.status_code == 200
     rows = list(csv.DictReader(StringIO(response.content.decode("utf-8-sig"))))
-    assert len(rows) == 2 and rows[0]["原表行号"] == "3、4"
+    assert len(rows) == 2 and "原表行号" not in rows[0]
+    assert "3、4" not in rows[0].values()
     key = "推广费（元）" if direction == "PROMOTION" else "管理费（元）"
     assert [r[key] for r in rows] == (["0.35", "0.00"] if direction == "PROMOTION" else ["", "0.35"])
     assert client.get(URL + "/export", params=dict(params, version="0"*64)).status_code == 409

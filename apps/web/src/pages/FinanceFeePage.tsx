@@ -481,7 +481,6 @@ function FinanceBillingWorkspace({
         { key: "issued", title: "开票日期", nowrap: true, render: (row) => row.invoiceDate ?? "—" },
       );
     }
-    columns.push({ key: "source", title: "原表行号", align: "right", numeric: true, render: (row) => row.sourceRows ?? row.sourceRow });
     return (
       <div className="page-stack finance-page">
         <PageHeader title={title} className="finance-heading" actions={
@@ -491,7 +490,7 @@ function FinanceBillingWorkspace({
         <MetricStrip columns={withInvoices ? 4 : 3}>
           <MetricCard label={`财务原表${fee}总额`} value={currencyMetric(registered?.amountCent)} />
           {withInvoices && <MetricCard label={`原表推广费发票（${registered.invoiceCount} 张）`} value={currencyMetric(registered.invoiceAmountCent)} />}
-          <MetricCard label={byStore ? (metricScope === "MONTH" ? "门店数" : "门店月度记录数") : "原表行数"} value={registered?.total ?? "—"} />
+          <MetricCard label={byStore ? (metricScope === "MONTH" ? "门店数" : "门店月度记录数") : "登记记录数"} value={registered?.total ?? "—"} />
           <MetricCard label="登记账期" value={metricScope === "MONTH" ? month : `2026-08 至 ${month}`} />
         </MetricStrip>
         <section className="finance-workbench" aria-label="财务登记筛选与操作">

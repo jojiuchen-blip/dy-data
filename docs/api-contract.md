@@ -297,6 +297,8 @@ DYDATA-104 的账号、渠道生效月延续及显式停用接口见 [结算范�
 
 2026 年 8 至 11 月，财务页 GET /api/v1/admin/finance/registered-fees 和 /export 读取与单店分账相同的核准原表。传 month、feeDirection、metricScope、q、includeStoreHistory=true；列表使用 page 和 pageSize，导出携带列表 version 并按本次权限复查。返回数据含 source、amountCent、total、list，金额为分，原表空值保留为空。权限按 FIN01 或 FIN02 及当前门店范围执行。版本、筛选或权限变化返回 409。缺少指定原表或摘要不匹配时停止展示。无凭证、开票或付款写入。
 
+财务页、单店分账及登记金额导出不展示来源行号。查询保留来源字段供内部核对，原票匹配、账期及费用保持不变。
+
 有已校验的推广费原票时，财务管理员可按票号检索。列表中有原票的门店增加 `invoiceNumber`（20 位文本）、`invoiceDate` 和 `invoiceAmountCent`。筛选汇总的 `invoiceCount` 和 `invoiceAmountCent` 仅覆盖授权范围内有凭据的记录，跨月开票仍归费用所属月，空栏不能判断为未开。CSV 保留票号为文本。下载版本包含原票版本，管理费与门店原表接口不读取推广票。
 
 可选只读文件由 `STORE_PROMOTION_HISTORY_FILE` 和 `STORE_PROMOTION_HISTORY_SHA256` 同时配置，单份文件对应一个原始账期。发布时按原表来源摘要、费用方向、原表行、主体摘要、票面金额及日期校验。只接受单店单月一张全额票，重复或无法核实的票不得发布。原票仅用于核对，不创建审核、付款或分摊记录。
