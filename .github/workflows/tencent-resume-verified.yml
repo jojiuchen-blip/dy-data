@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Read only the two daily schedules and aggregate delivery states
+      - name: One authorized 2026-12-29 leadership report image pair to existing TEST robot only
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -45,21 +45,15 @@ jobs:
           def envmap(s):return dict(k.partition("=")[::2] for k in s["Config"]["Env"])
           def check(ok,error):
               if not ok:raise RuntimeError(error)
-          def query_revision():
-              return docker("postgres","sh","-ec",'psql -Atq -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')
-          def sql(q):
-              return docker("postgres","sh","-ec",'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"','-', 'begin read only;set local statement_timeout=15000;'+q+';rollback;')
           
-          check(settings("worker")['State']['Running'],"worker")
-          report('worker_running')
-          schedule=sql("""SELECT t.target,CASE WHEN r.target IS NULL THEN 'absent' WHEN r.enabled THEN 'enabled' ELSE 'disabled' END,COALESCE(r.send_at,'none') FROM (VALUES ('live'), ('sales')) t(target) LEFT JOIN clue_daily_robots r ON t.target=r.target ORDER BY t.target""")
-          for line in schedule.splitlines():
-              if re.fullmatch(r'(live|sales)\|(absent|enabled|disabled)\|(none|[0-9]{2}:[0-9]{2})',line):report("schedule",line)
-          receipts=sql("""SELECT report_date,target,status,count(*),to_char(min(updated_at AT TIME ZONE 'Asia/Shanghai'),'HH24:MI'),to_char(max(updated_at AT TIME ZONE 'Asia/Shanghai'),'HH24:MI') FROM clue_daily_deliveries WHERE target IN ('live','sales') AND report_date=(now() AT TIME ZONE 'Asia/Shanghai')::date GROUP BY 1,2,3 ORDER BY 1,2,3""")
-          for line in receipts.splitlines():
-              if re.fullmatch(r'[0-9-]+\|(live|sales)\|[a-z_]+\|[0-9]+\|[0-9:]+\|[0-9:]+',line):report("today",line)
-          from_worker=docker('worker','python','-B','-c',"from apps.api.dy_api.cloud_push.config import JOBS;print(JOBS['sales'][1],JOBS['surge'][1])")
-          check(re.fullmatch('[0-9:]+ [0-9:]+',from_worker),'timing')
-          report('sales_times',from_worker)
+          for service,version in [('api','e110e1248554'),('worker','a049f3ae637b')]:
+              st=settings(service)
+              check(st['Image'][7:19]==version and st['State']['Running'],'release changed')
+          script="from datetime import datetime\nimport time\nfrom apps.api.dy_api import clue_daily as cd,clue_daily_delivery as d\nfrom apps.api.dy_api.db import get_session_factory\nfactory=get_session_factory()\nday=datetime.now(cd.SHANGHAI).date()\ndef out(*a): print(\"TRIAL\",*a,flush=True)\ndef require(ok,flag):\n    if not ok:\n        out(\"STOP\",flag)\n        raise SystemExit(2)\nrequire(day.isoformat()==\"2026-12-29\",\"day\")\ntarget=\"test\"\noperator=\"Codex-20261229-test-v3\"\nwith factory() as s:\n    robot=s.get(d.Robot,target)\n    require(robot is not None,\"test_missing\")\n    require(robot.enabled and robot.target==\"test\" and not robot.send_at,\"test_not_enabled\")\n    version=robot.version\n    out(\"TEST_ENABLED\",version)\n    history=d.receipts(s,day,target)\n    latest=cd.latest(s,day)\n    require(latest is not None,\"not_ready\")\n    prior=max([r.revision for r in history] or [0])\n    out('HISTORY',prior,len(history))\n    selected=d.delivery_edition(s,latest,history)\n    require(selected.revision==latest.revision,\"partial_older_pair\")\n    require(not d.blocked_reason(s,day,latest),\"report_blocked\")\n    require(not d.poster_blocked(s,day,latest),\"poster_blocked\")\n    revision=latest.revision\n    info=latest.content.get(\"wecom_v33\",{})\n    require(info.get(\"metric_scope\")==3 and info.get(\"window_end\")==\"2026-12-28\",\"wrong_window\")\n    require(info.get(\"linked_orders_30d\") and \"linked_verified\" in latest.content[\"total\"],\"not_approved_template\")\n    payload=d.preview(latest,target,history)\n    require(payload.get('mode')=='image' and payload['parts']==['中心总览','大区明细'],\"wrong_parts\")\n    for part in (1,2):\n        page=d.poster_html(latest,target,payload[\"correction\"],part)\n        require(all(k in page for k in (\"【试发】\",\"抖音线索经营日报\",payload[\"parts\"][part-1],\"全部线索关联订单的去向分布\",\"线索自店核销率\",\"线索核销率\")),\"template_mismatch\")\n    out(\"VERIFIED\",revision,2,\"CORRECTION\" if payload[\"correction\"] else \"FIRST\")\n    existing=[r for r in history if r.revision==revision]\n    require(not any(r.revision!=revision and r.status in (\"unknown\",\"queued\") for r in history),\"unresolved\")\n    if existing:\n        require(len(existing)==2 and all(r.key_digest==robot.key_digest and r.group_name==robot.group_name and r.content_digest==payload[\"digest\"] for r in existing),\"different_existing_pair\")\n        out(\"EXISTING\",revision)\n    else:\n        require(not any(r.operator==operator for r in history),\"one_time_only\")\n        require(datetime.now(cd.SHANGHAI).date()==day,\"changed_day\")\n        d.enqueue(s,day,\"test\",revision=revision,version=version,digest=payload[\"digest\"],action=\"correct\" if payload[\"correction\"] else \"send\",operator=operator)\n        out(\"QUEUED\",revision)\nlast=None\nfor i in range(65):\n    with factory() as s:\n        matching=[r for r in d.receipts(s,day,\"test\") if r.revision==revision]\n        state=tuple((row.part,row.status,row.updated_at.astimezone(cd.SHANGHAI).strftime(\"%H:%M:%S\")) for row in matching)\n    if state!=last:\n        for part,status,stamp in state:out(\"PART\",revision,part,status,stamp)\n        last=state\n    if len(state)==2 and all(row[1]==\"accepted\" for row in state):\n        out(\"BOTH_ACCEPTED\",revision)\n        break\n    if any(row[1]==\"failed\" for row in state):break\n    time.sleep(3)\nrequire(len(state)==2 and all(row[1]==\"accepted\" for row in state),\"receipts_pending_or_failed\")\n"
+          r=subprocess.run(['docker','exec','-i','dy-dashboard-api-1','python','-B','-u','-'],input=script.encode(),capture_output=True,timeout=235)
+          for line in r.stdout.decode().splitlines():
+              if re.fullmatch(r'TRIAL [a-zA-Z_0-9: -]{1,95}',line): report(line)
+          if r.returncode:report('stopped',r.returncode,re.findall(rb'([a-zA-Z]*(?:Error|Refused))',r.stderr)[-2:],re.findall(rb'File "<stdin>", line ([0-9]+)',r.stderr)[-2:])
+          check(r.returncode==0,'test result requires review')
           PY
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/check.py"
