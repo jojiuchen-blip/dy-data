@@ -8,11 +8,20 @@ COPY package*.json ./
 RUN npm ci --registry=${NPM_CONFIG_REGISTRY}
 
 COPY . .
-RUN npm run build
+RUN npm run build && sh scripts/prepare-static-permissions.sh
 
 FROM nginx:1.27-alpine
 
 COPY --from=build /app/dist /usr/share/nginx/html
+
+# Check the shipped files as the worker, not the privileged entrypoint.
+USER nginx
+RUN cd /usr/share/nginx/html/account-activation-guide \
+    && grep -q '账号激活指引' index.html \
+    && test -r assets/styles.css && test -r assets/app.js \
+    && test -r assets/account-activation-screen.png \
+    && test -r output/pdf/account-activation-guide.pdf
+USER root
 
 ENV API_UPSTREAM=http://api.railway.internal:8000
 

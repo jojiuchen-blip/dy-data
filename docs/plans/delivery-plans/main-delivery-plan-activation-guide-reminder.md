@@ -22,9 +22,10 @@ Codex 实现与验证，用户业务验收；不改 API 或认证规则。
 ## 执行阶段
 | Task | 子开发计划 | 状态 |
 |---|---|---|
-| T0.1 | [提醒与指南](sub-delivery-plan-activation-guide-reminder-T0.1-guide.md) | 已完成 |
+| T0.1 | [提醒与指南](sub-delivery-plan-activation-guide-reminder-T0.1-guide.md) | 已完成 2026-09-29 |
+| T0.2 | [公开资源访问](sub-delivery-plan-activation-guide-reminder-T0.2-static.md) | 进行中 |
 ## 任务看板
-[看板](task-kanban-activation-guide-reminder.md)；当前任务 T0.1，已完成，生产版本4662d6b2。
+[看板](task-kanban-activation-guide-reminder.md)。T0.1 已发布于 4662d6b2。当前任务 T0.2 跟踪 DYDATA-160 的公开静态资源访问修复。
 ## 发布闸门
 独立于正在发布的 DYDATA-100；测试、用户验收及发布授权后再发布本增量。
 ## 风险与应对
@@ -33,3 +34,4 @@ Codex 实现与验证，用户业务验收；不改 API 或认证规则。
 检查模式切换，复用 Dialog，测试关闭、重新进入及公开指南。
 ## PRD → 任务反向索引
 `mainprd-dy-data.md` 产品背景与 DYDATA-101 → T0.1。
+DYDATA-160 → T0.2。

@@ -1,4 +1,9 @@
+import os
 from pathlib import Path
+import stat
+import subprocess
+
+import pytest
 
 
 WEB_SRC = Path(__file__).resolve().parents[1] / "apps" / "web" / "src"
@@ -22,6 +27,40 @@ def test_activation_guide_is_a_public_auth_independent_page() -> None:
     assert "正在检查登录状态" not in guide_html
     assert "/auth/me" not in guide_html
     assert (PUBLIC_GUIDE / "output" / "pdf" / "account-activation-guide.pdf").is_file()
+
+
+def test_web_image_prepares_static_permissions_after_build() -> None:
+    dockerfile = (WEB_SRC.parent / "Dockerfile").read_text(encoding="utf-8")
+    build, _, runtime = dockerfile.partition("FROM nginx:")
+    assert "sh scripts/prepare-static-permissions.sh" in build.partition("npm run build")[2]
+    assert "COPY --from=build /app/dist /usr/share/nginx/html" in runtime
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux image file modes")
+def test_private_build_inputs_become_readable_only_in_public_dist(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    guide = dist / "account-activation-guide"
+    source = tmp_path / "private.txt"
+    source.write_bytes(b"private")
+    source.chmod(0o600)
+    for item in (
+        guide / "index.html",
+        guide / "assets" / "app.js",
+        guide / "output" / "pdf" / "guide.pdf",
+        dist / "auth" / "background.webp",
+    ):
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(b"public")
+        item.chmod(0o600)
+    for directory in (dist, guide, guide / "assets", guide / "output", guide / "output" / "pdf"):
+        directory.chmod(0o700)
+
+    script = WEB_SRC.parent / "scripts" / "prepare-static-permissions.sh"
+    subprocess.run(["sh", str(script)], cwd=tmp_path, check=True)
+
+    for path in (dist, *dist.rglob("*")):
+        assert stat.S_IMODE(path.stat().st_mode) == (0o755 if path.is_dir() else 0o644)
+    assert stat.S_IMODE(source.stat().st_mode) == 0o600
 
 
 def test_activation_form_uses_two_step_identity_check_flow() -> None:
