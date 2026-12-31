@@ -27,7 +27,8 @@ jobs:
           test "$(git rev-parse HEAD^)" = "c67a7a52840f80d460ef1495e94caaf14e22761e"
           git diff --check HEAD^ HEAD
           python -m pip install -q -r requirements.txt
-          python -m pytest tests/test_monthly_finance_delivery.py tests/test_laike_month_close.py tests/test_laike_daily.py tests/test_laike_export_history.py -q --tb=short
+          python -m playwright install chromium --only-shell
+          python -m pytest -rs tests/test_monthly_finance_delivery.py tests/test_laike_month_close.py tests/test_laike_daily.py tests/test_laike_export_history.py -q --tb=short
   monthly-finance:
     needs: finance-tests
     if: github.ref == 'refs/heads/codex/dydata-152-delivery-control'
