@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 9
     steps:
-      - name: Read back numeric cells at Excel precision and deliver the approved test once
+      - name: Reconcile the exact sent workbook and successful coupon refunds in read-only mode
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -58,16 +58,13 @@ jobs:
           from zoneinfo import ZoneInfo
           authority=base/'releases'/'finance-delivery-152'
           root=authority/'0321fefb24f123bebfd8a607317a7e4ec399761e'
-          dest=authority/'destination'
           def priv(p):
               return p.resolve()==p and p.stat().st_uid==0 and p.stat().st_mode&0o077==0
-          check(all(priv(p) for p in (authority,root,dest,root/'finance_delivery.py',root/'monthly_finance_push.py')),'release protection')
-          check(hashlib.sha256(dest.read_bytes()).hexdigest()=='9dcf5ac027423173b125a740f85fbc3e5518f86d9ef22df609ff9686ba8da73d','recipient pin')
-          check(datetime.datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()=='2026-12-31','preview window closed')
+          check(all(priv(p) for p in (authority,root,root/'finance_delivery.py',root/'monthly_finance_push.py')),'release protection')
+          check(datetime.datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()=='2026-12-31','inspection window closed')
           state=Path('/var/lib/dy-finance-delivery')
           check(priv(state),'state')
           testdir=state/'preview-20261201-20261230'
-          testdir.mkdir(exist_ok=True,mode=0o700)
           check(priv(testdir),'isolated preview state')
           guard=(testdir/'guard').open('a')
           fcntl.flock(guard.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -76,7 +73,7 @@ jobs:
               raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
               check(len(raw)<=446,'receipt size')
               with tempfile.NamedTemporaryFile() as key:
-                  key.write(base64.b64decode('MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvHqgl1M0wTzQMBYusrjTgs4BVjoBEqHU30icUb6JPLZHHeveJx+P7XRH1CDB2zK0aMTxZs5J20L8/uTxSGjcy8ha7Yl20Jpn3UmAT7hRMbApoSUL1DP/vDxfZkO79wU+3FcGf1fhSOqzJ17hd5PYMglUjLExAY9JIQs8CfdiXGdvemw6rrMhM95a9Hgr3yazrQyEnugNmCwL3qo4jvMaXhlPe39DgVvyMyyYfkGXCL1Tw/+MrywmlDfqPJC5CCES7jM1R2fr63hFgAo2Xy0AcuMqQ/p9vcR7vw+3JgzU2S6exbcqQULsvEOahi23DznDXjXt4PACbFRYYg043B2TybXzl4JUZO/zbprxTzP1Gzy8gyiAHrbmxn+05iaUP3C3g8Qom19G8frald1aDqz1+t9hNbV+iEEjmFEPSgsLzyZZ0qimXRbcdUe6pUmJiagoABpWVRm2+j2Q04l40aL5snJWsrbmnwgMwO3/NEUXWRp6QfAC3jD8C2SN9+YGFkKNjL/K/deQxMiah/LxZrNRiYMyOnIPY0qgO+GTuFBXZtrXGbCxvXXoZZVZQlTqKwRVWbBtLEMlrpvkEMtgDBx5zHGmSWjEIobm969Loz/g9mqI1DBn1lugX3UVECrzy/3CZP+DI8Hc+rRvlxyqzh/spoCwARigR461OQOXhnsgOpkCAwEAAQ=='))
+                  key.write(base64.b64decode('MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA28m4HaXh+DbCA8dBju8gwpKK/YYaDy8ZzzW0GZ9HFHIr/4ElYO/3XMafP/6ZG5+HgPX13o/4+gaXbVlKCaMx1tML6ZgHdwI8vN4pkFLqjTI+2TTcab72WB5eoJFHnEcVkJPYOCl8aOAy/6a2AZ6i678xwIxvvO8QQNAOMH0DGCHq8+OVOFXqWe4Ne/9UoCTNRsU4oAao53+GtZHjus9GFlHCFEKrBWTcZEGricFE9cpbvfMMaDrt4nvmbNZmya7NfzOa+GM5nOF/+vHdXtfL3l2cXXH5+8A1xP84pvCU3a0N6eX3oGxlvEO96xAft70//PMrBSfamiweLxv2VM07v2TiaAZTeJqlMRmKCml1FsugyHWYTbuKtL6CqKMpOx0hQ0LgRT27tW2cyIwoEv+08SqFLXgRG5gH+96SBERpaITwJtsT7hIIq+6Qh9WpOrxbbxLZ8qEpLKomQE8j7PEcyYCs6C7KFqu7cTlhKGm9WFQaOio8kRg5OiTDeOhz8szMO0V0kEWnFCs6Y+ceYbnuX5ifE+y/h890zo4bHeplJuRa9zqPDHDZxW1klPeg2s4ISNc9Lmq24Mv+xv0frYlloAEveOMDjLYECzqwccYAzySZ8SaK0HOkhOrQt3lTyIjFgtantdZNbuQt40RqoS6ggwCQP84w0q314mxUdOZBdNkCAwEAAQ=='))
                   key.flush()
                   p=subprocess.run(['openssl','pkeyutl','-encrypt','-pubin','-keyform','DER','-inkey',key.name,'-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256','-pkeyopt','rsa_mgf1_md:sha256'],input=raw,capture_output=True)
                   check(not p.returncode,'sealed confirmation')
@@ -91,56 +88,38 @@ jobs:
                   report('worker_error',codes[-3:],kind[-1:],markers[-1:])
                   raise RuntimeError("worker inspection")
               return res.stdout
-          runner=runpy.run_path(str(root/'monthly_finance_push.py'))
-          info=json.loads((testdir/'metadata.json').read_text())
-          blob=(testdir/'verified.xlsx').read_bytes()
-          check(info[0]=='801a7655775c8c4ef2a8a07684dbb39b9ec40dc9a97b8b58ae37f103723249db' and info[1]=='a5fa5c4a0a8b8dff10ae874eea4b84e26a9f4ea523da9ea85102bca80f1feed9' and hashlib.sha256(blob).hexdigest()==info[1] and len(blob)==info[10],"exact preview")
-          check(len(info[2])==4 and info[2][0] and info[2][1],"four sheets")
-          check(not (state/'2026-12'/'receipt.json').exists(),'no official send')
           from io import BytesIO
-          import re,zipfile,xml.etree.ElementTree as ET
           from decimal import Decimal
-          def as_cents(cell):
-              val=Decimal(cell)*100
+          import zipfile,xml.etree.ElementTree as ET
+          def read_rows(book,no):
+              with zipfile.ZipFile(BytesIO(book)) as z:
+                  xml=ET.fromstring(z.read('xl/worksheets/sheet%d.xml'%no))
+              def fields(row):
+                  return {re.sub('[0-9]+','',c.attrib['r']):(''.join(t.text or '' for t in c.findall('.//{*}t')) if c.get('t')=='inlineStr' else c.findtext('{*}v')) for c in row.findall('{*}c')}
+              return [fields(r) for r in xml.findall('.//{*}row')[1:]]
+          def cents(cell):
               exact=Decimal(str(float(cell)))*100
-              check(exact==exact.to_integral_value() and abs(val-exact)<Decimal("0.0000001"),"fractional cents")
+              check(exact==exact.to_integral_value() and abs(Decimal(cell)*100-exact)<Decimal("0.0000001"),"invalid cent")
               return int(exact)
-          def strings(node):
-              return ''.join(t.text or '' for t in node.findall('.//{*}t'))
-          def fields(row):
-              return {re.sub('[0-9]+','',c.attrib['r']):(strings(c) if c.get('t')=='inlineStr' else c.findtext('{*}v')) for c in row.findall('{*}c')}
-          with zipfile.ZipFile(BytesIO(blob)) as z:
-              check(z.testzip() is None and not any('externalLinks' in n or 'vbaProject' in n for n in z.namelist()),'workbook integrity')
-              workbook=ET.fromstring(z.read('xl/workbook.xml'))
-              check([i.get('name') for i in workbook.findall('.//{*}sheet')]==['汇总','符合政策订单','核实跨月是否分佣','商品ID对应费率'],'sheet titles')
-              data=[]
-              for idx,count in enumerate(info[2],1):
-                  sheet=ET.fromstring(z.read('xl/worksheets/sheet%d.xml'%idx))
-                  rows=sheet.findall('.//{*}row')
-                  check(len(rows)==count+1 and '测试版' in strings(rows[0]) and not sheet.findall('.//{*}f'),'test marking')
-                  data.append([fields(r) for r in rows[1:]])
-              summary,eligible,cross,rates=data
-              check([sum(as_cents(row[key]) for row in summary) for key in ['E','F']]==info[3],'totals')
-              for i,(col,label) in enumerate([('Z','推广服务费'),('AB','管理服务费')]):
-                  check(sum(as_cents(r[col]) for r in eligible)+sum(as_cents(r['H']) for r in cross if r.get('G')==label)==info[3][i],'reconciliation')
-              check(all(r['G'][:10]>='2026-12-01' and r['G'][:10]<='2026-12-30' and r['N'] in ('直播','短视频') and '测试版' in r['AD'] and '请勿开票或结算' in r['AD'] for r in eligible),'scope')
-              check(all(('接口逐券应结' in r['AD'])==(r['G'][:10]>'2026-12-23') for r in eligible),'basis')
-              check(len({(r['A'],r['C']) for r in eligible})==len(eligible),'duplicate coupon')
-              check(sum(r['G'][:10]>'2026-12-23' for r in eligible)==info[13][2],'source counts')
-          report('receipt_preflight',True,'scoped_preview',True)
-          sender=runner['Bot'](dest.read_text().strip())
-          class Preview:
-              def upload(self,name,body):
-                  check(body==blob,'certified data only')
-                  return sender.upload('测试版-抖音分佣明细-20261201-20261230.xlsx',body)
-              def send(self,media):
-                  return sender.send(media)
-          outcome=runner['deliver'](testdir,'2026-12',sender.target,lambda:(info[0],blob),Preview())
-          rec=json.loads((testdir/'2026-12'/'receipt.json').read_text())
-          check(rec['file_sha256']==info[1] and rec['target']==sender.target,'receipt binding')
-          report('preview_state',outcome,'ack',rec['result']==0,'automatic_unaffected',not (state/'2026-12'/'receipt.json').exists())
-          seal([outcome,rec['attempts'],rec['updated_at'],rec['result'],rec['file_sha256'],rec['version']])
-          check(outcome=='sent' and rec['result']==0,'no positive receipt')
+          sent=testdir/'2026-12'
+          receipt=json.loads((sent/'receipt.json').read_text())
+          book=(testdir/'verified.xlsx').read_bytes()
+          check(receipt["state"]=="sent" and receipt['result']==0 and receipt['file_sha256']==hashlib.sha256(book).hexdigest(),'sent version')
+          summary,details,cross=[read_rows(book,i) for i in [1,2,3]]
+          amounts=[sum(cents(r[col]) for r in summary) for col in ('E','F')]
+          gross=[sum(cents(r[col]) for r in details) for col in ('Z','AB')]
+          corrections=[[r['A'],r['B'],r['D'],r['F'],r['G'],cents(r['H'])] for r in cross if r.get('H')]
+          adjust=[sum(r[-1] for r in corrections if r[-2]==label) for label in ('推广服务费','管理服务费')]
+          check([g+c for g,c in zip(gross,adjust)]==amounts,'sent totals')
+          scope=[[r['A'],r['C'],r['G'],r['D'],cents(r['M']),cents(r['Z']),cents(r['AB']),r['Y'],r['F'],r['AA'],r['AC'],r['N']] for r in details]
+          check(len(scope)==len({(r[0],r[1]) for r in scope}),'duplicate row')
+          def audit(script):
+              payload="import json\nscope,corrections=json.loads("+repr(json.dumps([scope,corrections],separators=(',',':')))+")\n"
+              info=json.loads(worker(payload+script))
+              for part in info:seal(part)
+              report('refund_check_complete',True,'sent_workbook_reconciles',True,'writes_to_billing',False)
+          seal([len(details),gross,adjust,amounts,len(corrections),len(set(x[1] for x in corrections))])
+          audit("from apps.worker.laike_close.daily import current,heads,runs,lines,get_session_factory,revisions\nfrom apps.worker.laike_close.daily_source import export_root\nfrom apps.worker.laike_close.batch import digest\nfrom sqlalchemy import text,select,func\nfrom collections import Counter\nimport json,datetime,os\nday=datetime.date(2026,12,30)\nmonth='2026-12'\ns=get_session_factory()()\ns.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\nstats=current(s,month)\nmod=\"daily-commission-\"+month\npub=s.scalar(select(heads.c.publication_id).where(heads.c.module==mod))\nf=export_root(day)/'receipt.json'\ndef require(c,mark):\n    if not c:raise RuntimeError('CHECK152 '+mark)\nfrom apps.worker.laike_close.batch import bounds\nfrom apps.worker.laike_close.review import local_stamp,codes\nfrom apps.worker.laike_close.source import SH\nfrom apps.worker.collectors.ledger_refunds import _refund_completed_at\nfrom apps.api.dy_api.models import (RawDouyinRefundRecord as R,DouyinRefundEvent as E,RawDouyinOrderCoupon as C,RawDouyinVerifyRecord as V,SettlementFeeResult as F,SettlementFeeResultCurrent as FC,SettlementStatementEntry as Entry,SettlementStatement as Bill)\nfrom collections import defaultdict\nfrom decimal import Decimal\nbegin,end=bounds(month); cut=begin+datetime.timedelta(days=30); now=datetime.datetime.now(SH).replace(microsecond=0)\norders={i[0] for i in scope}\nix={(i[0],i[1],i[2],i[3]):i for i in scope}\nmapped={};missed=set(ix)\nfor v,cp in s.execute(select(V,C).join(C,C.coupon_id==V.coupon_id).where(C.order_id.in_(orders),V.verify_time>=begin,V.verify_time<cut,V.cancel_time.is_(None))):\n    tags=codes(v.raw_payload) or codes(cp.raw_payload)\n    for t in tags:\n        k=cp.order_id,t,local_stamp(v.verify_time),v.poi_id\n        if k in ix:\n            require(cp.coupon_id not in mapped,'conflict')\n            mapped[cp.coupon_id]=ix[k]\n            missed.discard(k)\nrequire(not missed and len(mapped)==len(ix),'mapping')\n\ndef short(t):return local_stamp(t)[5:16]\nq=select(R).where(R.normalized_refund_status==2,R.refund_completed_at>=begin,R.refund_completed_at<now)\norig=list(s.scalars(q))\nevents=list(s.scalars(select(E).where(E.refund_status==2,E.occurred_at>=begin,E.occurred_at<now)))\nchildren={}\nfor r in orig:\n    p=r.raw_payload or {}\n    for a in p.get('refund_info_list') or []:\n        if str(a.get('refund_status'))=='500':\n            children[r.order_id,str(a.get('certificate_id')),str(a.get('refund_id'))]=a\nhits=[[cid[-6:],o[-5:],a.get('user_refund_amount'),a.get('platform_market_refund_amount'),a.get('real_refund_amount'),mapped[cid][4:7]] for (o,cid,rid),a in children.items() if cid in mapped]\nlinked=[[e.coupon_id[-6:],e.refund_amount_cent,e.refund_type,short(e.occurred_at)] for e in events if e.coupon_id in mapped]\nrefs={r[1] for r in corrections}\nprevious=[[x.coupon_id[-6:],x.original_business_month,x.fee_direction,x.source_amount_cent,x.refunded_amount_cent,x.fee_amount_cent,str(x.fee_rate),x.result_status] for x in s.scalars(select(F).join(FC,FC.fee_result_id==F.fee_result_id).where(F.coupon_id.in_(refs)))]\nfees={e.coupon_id for e in events if e.coupon_id}\ncharged=s.execute(select(F.original_business_month,func.count(func.distinct(F.coupon_id)),func.sum(F.fee_amount_cent)).join(FC,FC.fee_result_id==F.fee_result_id).where(F.coupon_id.in_(fees),F.fee_direction==1).group_by(F.original_business_month))\ncovers=Counter(str((r.raw_payload or {}).get('after_sale_status')) for r in orig)\nout=[[len(orig),len({r.order_id for r in orig}),len(children),len(events),len(fees),short(max(r.refund_completed_at for r in orig)) if orig else '-',sum(1 for r in orig if r.order_id in orders),len(hits),len(linked),sum(1 for e in events if not e.coupon_id),len(mapped),len(revisions(s,day)),stats.get(\"through\"),list(covers.items())[:4]],[[r[0][-5:],r[1][-6:],r[2],r[-2],r[-1]] for r in corrections][:6],hits[:4],linked[:5],previous[:4],[list(i) for i in charged][:6]]\nprint(json.dumps(out,default=str))\n")
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/monthly152.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/monthly152.py"
