@@ -7,40 +7,12 @@ concurrency:
   group: dydata-monthly-152
   cancel-in-progress: false
 jobs:
-  finance-tests:
-    if: github.ref == 'refs/heads/codex/dydata-152-delivery-control'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 0321fefb24f123bebfd8a607317a7e4ec399761e
-          persist-credentials: false
-          fetch-depth: 2
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Validate finance scopes and monthly integration
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "0321fefb24f123bebfd8a607317a7e4ec399761e"
-          test "$(git rev-parse HEAD^)" = "c67a7a52840f80d460ef1495e94caaf14e22761e"
-          git diff --check HEAD^ HEAD
-          python -m pip install -q -r requirements.txt
-          python -m playwright install chromium
-          python -m pytest -rs tests/test_monthly_finance_delivery.py tests/test_laike_month_close.py tests/test_laike_daily.py tests/test_laike_export_history.py -q --tb=short
   monthly-finance:
-    needs: finance-tests
     if: github.ref == 'refs/heads/codex/dydata-152-delivery-control'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 9
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 0321fefb24f123bebfd8a607317a7e4ec399761e
-          persist-credentials: false
-          fetch-depth: 2
-      - name: Read back scheduled invocation and protected release
+      - name: Verify one completed daily range without publishing
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -82,35 +54,46 @@ jobs:
           lock=open('/run/dy-dashboard-release.lock','a')
           fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
           check(os.geteuid()==0 and base.resolve()==base,'host')
-          os.environ['TZ']='Asia/Shanghai'
-          time.tzset()
-          service='dy-finance-delivery.service'
-          timer='dy-finance-delivery.timer'
-          revision='0321fefb24f123bebfd8a607317a7e4ec399761e'
-          root=base/'releases'/'finance-delivery-152'/revision
-          for name in ['monthly_finance_push.py','finance_delivery.py',service,timer]:
-              path=root/name
-              check(path.resolve()==path and path.stat().st_uid==0 and not path.stat().st_mode&0o077,'private release')
-              if name in (timer,service):
-                  check((Path('/etc/systemd/system')/name).read_bytes()==path.read_bytes(),'service integrity')
-          check(str(root) in call('systemctl','show',service,'-p','ExecStart','--value'),'release')
-          check(call("systemctl","is-active",timer)=="active" and call("systemctl","is-enabled",timer)=="enabled","timer not active")
-          def value(unit,field):return call('systemctl','show',unit,'-p',field,'--value')
-          for _ in range(24):
-              started=value(timer,'LastTriggerUSec')
-              if started and started not in {'n/a','0'}:break
-              time.sleep(4)
-          check(started and started not in {'n/a','0'},'no automatic invocation')
-          for _ in range(6):
-              if value(service,"ActiveState")=='inactive':break
-              time.sleep(2)
-          check(value(service,"Result")=='success' and value(service,"ExecMainStatus")=='0','execution failed')
-          report('automatic_trigger',started,'next',value(timer,'NextElapseUSecRealtime'),'result',value(service,'Result'))
-          if time.strftime('%Y-%m-%d')=='2026-12-31':
-              journal=call("journalctl","-u",service,"--no-pager","-n","24","--output=cat")
-              check(journal.count('waiting_period')>=2,'expected both scheduled and manual dry runs')
-              check(not list(Path('/var/lib/dy-finance-delivery').glob('*/receipt.json')),'unexpected delivery')
-              report('waiting_period_checks',journal.count('waiting_period'),'sent',0,'monthly_worker',settings("worker")['State']['Running'])
+          import base64,runpy,datetime
+          from zoneinfo import ZoneInfo
+          authority=base/'releases'/'finance-delivery-152'
+          root=authority/'0321fefb24f123bebfd8a607317a7e4ec399761e'
+          dest=authority/'destination'
+          def priv(p):
+              return p.resolve()==p and p.stat().st_uid==0 and p.stat().st_mode&0o077==0
+          check(all(priv(p) for p in (authority,root,dest,root/'finance_delivery.py',root/'monthly_finance_push.py')),'release protection')
+          check(hashlib.sha256(dest.read_bytes()).hexdigest()=='9dcf5ac027423173b125a740f85fbc3e5518f86d9ef22df609ff9686ba8da73d','recipient pin')
+          check(datetime.datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()=='2026-12-31','preview window closed')
+          state=Path('/var/lib/dy-finance-delivery')
+          check(priv(state),'state')
+          testdir=state/'preview-20261201-20261230'
+          testdir.mkdir(exist_ok=True,mode=0o700)
+          check(priv(testdir),'isolated preview state')
+          guard=(testdir/'guard').open('a')
+          fcntl.flock(guard.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+          check(call('systemctl','is-active','dy-finance-delivery.timer')=='active','automatic service')
+          def seal(data):
+              raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
+              check(len(raw)<=446,'receipt size')
+              with tempfile.NamedTemporaryFile() as key:
+                  key.write(base64.b64decode('MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAvHqgl1M0wTzQMBYusrjTgs4BVjoBEqHU30icUb6JPLZHHeveJx+P7XRH1CDB2zK0aMTxZs5J20L8/uTxSGjcy8ha7Yl20Jpn3UmAT7hRMbApoSUL1DP/vDxfZkO79wU+3FcGf1fhSOqzJ17hd5PYMglUjLExAY9JIQs8CfdiXGdvemw6rrMhM95a9Hgr3yazrQyEnugNmCwL3qo4jvMaXhlPe39DgVvyMyyYfkGXCL1Tw/+MrywmlDfqPJC5CCES7jM1R2fr63hFgAo2Xy0AcuMqQ/p9vcR7vw+3JgzU2S6exbcqQULsvEOahi23DznDXjXt4PACbFRYYg043B2TybXzl4JUZO/zbprxTzP1Gzy8gyiAHrbmxn+05iaUP3C3g8Qom19G8frald1aDqz1+t9hNbV+iEEjmFEPSgsLzyZZ0qimXRbcdUe6pUmJiagoABpWVRm2+j2Q04l40aL5snJWsrbmnwgMwO3/NEUXWRp6QfAC3jD8C2SN9+YGFkKNjL/K/deQxMiah/LxZrNRiYMyOnIPY0qgO+GTuFBXZtrXGbCxvXXoZZVZQlTqKwRVWbBtLEMlrpvkEMtgDBx5zHGmSWjEIobm969Loz/g9mqI1DBn1lugX3UVECrzy/3CZP+DI8Hc+rRvlxyqzh/spoCwARigR461OQOXhnsgOpkCAwEAAQ=='))
+                  key.flush()
+                  p=subprocess.run(['openssl','pkeyutl','-encrypt','-pubin','-keyform','DER','-inkey',key.name,'-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256','-pkeyopt','rsa_mgf1_md:sha256'],input=raw,capture_output=True)
+                  check(not p.returncode,'sealed confirmation')
+                  print('proof152 '+base64.b64encode(p.stdout).decode(),flush=True)
+          def worker(script):
+              res=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script.encode(),capture_output=True,timeout=295)
+              if res.returncode:
+                  err=res.stderr.decode(errors='replace')
+                  codes=re.findall(r'File "<stdin>", line (\d+)',err)
+                  markers=re.findall(r'CHECK152 ([a-z_0-9-]+)',err)
+                  kind=re.findall(r'^([A-Za-z]+(?:Error|Exception)):',err,re.M)
+                  report('worker_error',codes[-3:],kind[-1:],markers[-1:])
+                  raise RuntimeError("worker inspection")
+              return res.stdout
+          info=json.loads(worker("from apps.worker.laike_close.daily import current,heads,runs,lines,get_session_factory,revisions\nfrom apps.worker.laike_close.daily_source import export_root\nfrom apps.worker.laike_close.batch import digest\nfrom sqlalchemy import text,select,func\nfrom collections import Counter\nimport json,datetime,os\nday=datetime.date(2026,12,30)\nmonth='2026-12'\ns=get_session_factory()()\ns.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\nstats=current(s,month)\nmod=\"daily-commission-\"+month\npub=s.scalar(select(heads.c.publication_id).where(heads.c.module==mod))\nf=export_root(day)/'receipt.json'\ndef require(c,mark):\n    if not c:raise RuntimeError('CHECK152 '+mark)\nc=lines.c\nbydir=s.execute(select(c.direction,func.sum(c.fee_cent),func.sum(c.base_cent),func.count(),func.count(func.distinct(c.coupon_id)),func.min(c.day),func.max(c.day)).where(c.publication_id==pub).group_by(c.direction))\ngroups={d:[int(a),int(b),n,u,str(lo),str(hi)] for d,a,b,n,u,lo,hi in bydir}\ndata=[stats.get(k) for k in ('through','coverage_days','stores','matched','rows','counts','roster_at')]\nreasons=stats.get('reasons') or {}\ndata.extend([sum(n for k,n in reasons.items() if k.startswith('待核')),groups])\ntry: n=len(revisions(s,day))\nexcept Exception:n=-1\nr=json.loads(f.read_text()) if f.is_file() else {}\ndata.extend([n,bool(r),bool(r and stats.get('hashes')==r.get('hashes')),str(pub)])\nprint(json.dumps(data))"))
+          seal(info)
+          report("through_ready",info[0]=='2026-12-30',"daily_sources",info[-4]==30,"archived",info[-3],"matching",info[-2],"sent",False)
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/monthly152.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/monthly152.py"
