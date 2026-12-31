@@ -363,6 +363,30 @@ def test_real_monthly_job_quarantines_one_coupon_and_publishes_peers(bootstrap_s
             assert report_file["分佣明细"]["P2"].value == report_file["分佣明细"]["R2"].value == 16.8
         finally:
             report_file.close()
+        # Group delivery waits for both exact published versions and uses the certified source only.
+        from io import BytesIO
+        from apps.api.dy_api.models import SettlementStatementVisibility
+        from apps.worker.laike_close.finance_delivery import certified, TABS
+        statements = list(db.scalars(select(SettlementStatement)))
+        for bill in statements:
+            assert certified(db, MONTH) is None
+            db.add(SettlementStatementVisibility(
+                statement_id=bill.statement_id, publication_id="test-publication", first_visible_at=NOW))
+            db.flush()
+        version, attachment = certified(db, MONTH)
+        assert version == statements[0].monthly_close_input_sha256
+        finance = load_workbook(BytesIO(attachment))
+        assert tuple(finance.sheetnames) == TABS
+        assert finance["符合政策订单"].max_row == 2
+        assert finance["符合政策订单"]["Z2"].value == finance["符合政策订单"]["AB2"].value == 16.8
+        assert finance["汇总"].max_row == 3
+        finance.close()
+        statements[0].promotion_original_fee_cent += 1
+        statements[0].promotion_net_fee_cent += 1
+        db.flush()
+        with pytest.raises(ValueError, match="per-store"):
+            certified(db, MONTH)
+        db.rollback()
     assert close.ensure_month_close_job(factory, now=NOW) == job_id
     (tmp_path / "orders.xlsx").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="digest"):

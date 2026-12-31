@@ -1,0 +1,21 @@
+[Unit]
+Description=Verified monthly finance workbook delivery
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=wecom:__BASE__/destination
+ExecStart=/usr/bin/python3 -I __ROOT__/monthly_finance_push.py
+StateDirectory=dy-finance-delivery
+StateDirectoryMode=0700
+ProtectSystem=strict
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=yes
+LimitCORE=0
+TimeoutStartSec=240
