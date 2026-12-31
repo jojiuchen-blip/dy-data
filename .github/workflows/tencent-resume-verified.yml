@@ -27,7 +27,7 @@ jobs:
           test "$(git rev-parse HEAD^)" = "c67a7a52840f80d460ef1495e94caaf14e22761e"
           git diff --check HEAD^ HEAD
           python -m pip install -q -r requirements.txt
-          python -m playwright install chromium --only-shell
+          python -m playwright install chromium
           python -m pytest -rs tests/test_monthly_finance_delivery.py tests/test_laike_month_close.py tests/test_laike_daily.py tests/test_laike_export_history.py -q --tb=short
   monthly-finance:
     needs: finance-tests
@@ -40,7 +40,7 @@ jobs:
           ref: 0321fefb24f123bebfd8a607317a7e4ec399761e
           persist-credentials: false
           fetch-depth: 2
-      - name: Activate verified monthly finance timer
+      - name: Read back scheduled invocation and protected release
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -82,92 +82,35 @@ jobs:
           lock=open('/run/dy-dashboard-release.lock','a')
           fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
           check(os.geteuid()==0 and base.resolve()==base,'host')
-          from datetime import datetime
-          from zoneinfo import ZoneInfo
-          import base64,runpy
-          host=base/'releases'/'finance-delivery-152'
-          dest=host/'destination'
-          private=lambda p:p.resolve()==p and p.stat().st_uid==0 and not p.stat().st_mode&0o077
-          check(private(host) and private(dest),'protected credentials required')
-          check(hashlib.sha256(dest.read_bytes()).hexdigest()=='9dcf5ac027423173b125a740f85fbc3e5518f86d9ef22df609ff9686ba8da73d','destination verification')
-          check(not (host/'transport.key').exists(),'transport key')
-          sh=ZoneInfo("Asia/Shanghai")
-          check(datetime.now(sh)<datetime(2027,1,1,tzinfo=sh),'pre-month activation window ended')
-          check(settings("worker")["State"]["Running"],"worker not running")
-          def install(files):
-              revision='0321fefb24f123bebfd8a607317a7e4ec399761e'
-              root=host/revision
-              root.mkdir(mode=0o700,exist_ok=True)
-              check(private(root),'code directory')
-              units=['dy-finance-delivery.service','dy-finance-delivery.timer']
-              check(sorted(files)==sorted(['monthly_finance_push.py','finance_delivery.py',*units]),'install scope')
-              for name,value in files.items():
-                  raw=base64.b64decode(value,validate=True)
-                  if name.endswith('.py'):
-                      compile(raw,name,'exec')
-                  else:
-                      raw=raw.replace(b'__BASE__',bytes(host)).replace(b'__ROOT__',bytes(root))
-                  path=root/name
-                  check(not path.is_symlink(),'file')
-                  if path.exists():
-                      check(path.read_bytes()==raw,'immutable revision')
-                  else:
-                      with path.open('xb') as stream:
-                          stream.write(raw)
-                  check(private(path),'code permissions')
-              report("release",revision,"scope",len(files))
-              module=runpy.run_path(str(root/'monthly_finance_push.py'))
-              bot=module['Bot'](dest.read_text().strip())
-              check(bot.target==hashlib.sha256(dest.read_bytes()).hexdigest(),'configured destination')
-              check(module['period'](datetime.now(sh)) is None,'no backfill')
-              check(module['period'](datetime(2027,1,1,0,5,tzinfo=sh))=='2026-12','calendar gate')
-              check(module['read_certified']('2026-12') is None,'must wait for settlement')
-              report("dry_run","before_month_end","no_file_no_send","production_worker_read_only_ok")
-              os.environ["TZ"]="Asia/Shanghai"
-              time.tzset()
-              expr=next(v.split("=",1)[1] for v in (root/units[1]).read_text().splitlines() if v.startswith("OnCalendar="))
-              calendar=call("systemd-analyze","calendar","--base-time=2026-12-31 23:59:59","--iterations=3",expr)
-              check(all("2027-01-01 00:"+minute+":00" in calendar for minute in ("05","15","25")),"cross year calendar")
-              report("calendar","2027-01-01","00:05","00:15","00:25","Asia/Shanghai")
-              result=subprocess.run(['systemd-analyze','verify',*[str(root/u) for u in units]],capture_output=True)
-              check(not result.returncode,'systemd unit check')
-              destdir=Path('/etc/systemd/system')
-              for u in units:
-                  path=destdir/u
-                  check(not path.is_symlink() and (not path.exists() or path.read_bytes()==(root/u).read_bytes()),'existing service')
-              for u in units:
-                  if not (destdir/u).exists():
-                      call("install","-m","0644",str(root/u),str(destdir/u))
-              call("systemctl","daemon-reload")
-              check(call("systemctl","show",units[0],"-p","FragmentPath","--value")==str(destdir/units[0]),'service path')
-              check(call("systemctl","show",units[1],"-p","FragmentPath","--value")==str(destdir/units[1]),'timer path')
-              check(not any(call("systemctl","show",u,"-p","DropInPaths","--value") for u in units),'unit overrides')
-              call("systemctl","start",units[0])
-              check(call("systemctl","show",units[0],"-p","Result","--value")=='success','service preflight')
-              before=call("journalctl","-u",units[0],"--no-pager","-n","15","--output=cat")
-              check('waiting_period' in before,'closed period barrier')
-              report("systemd_service","success","waiting_period","send_attempts",0)
-              call("systemctl","enable","--now",units[1])
-              enabled=call("systemctl","is-enabled",units[1])
-              active=call("systemctl","is-active",units[1])
-              due=call("systemctl","show",units[1],"-p","NextElapseUSecRealtime","--value")
-              check(enabled=='enabled' and active=='active' and due,'timer state')
-              state=Path('/var/lib/dy-finance-delivery')
-              check(private(state) and not list(state.glob('*/receipt.json')),'no previous delivery')
-              report('timer',enabled,active,'next',due,'dedupe_storage_private',True)
-              report('monthly_worker',settings("worker")["State"]["Running"],'db_migrations',0,'other_services_restarted',0)
+          os.environ['TZ']='Asia/Shanghai'
+          time.tzset()
+          service='dy-finance-delivery.service'
+          timer='dy-finance-delivery.timer'
+          revision='0321fefb24f123bebfd8a607317a7e4ec399761e'
+          root=base/'releases'/'finance-delivery-152'/revision
+          for name in ['monthly_finance_push.py','finance_delivery.py',service,timer]:
+              path=root/name
+              check(path.resolve()==path and path.stat().st_uid==0 and not path.stat().st_mode&0o077,'private release')
+              if name in (timer,service):
+                  check((Path('/etc/systemd/system')/name).read_bytes()==path.read_bytes(),'service integrity')
+          check(str(root) in call('systemctl','show',service,'-p','ExecStart','--value'),'release')
+          check(call("systemctl","is-active",timer)=="active" and call("systemctl","is-enabled",timer)=="enabled","timer not active")
+          def value(unit,field):return call('systemctl','show',unit,'-p',field,'--value')
+          for _ in range(24):
+              started=value(timer,'LastTriggerUSec')
+              if started and started not in {'n/a','0'}:break
+              time.sleep(4)
+          check(started and started not in {'n/a','0'},'no automatic invocation')
+          for _ in range(6):
+              if value(service,"ActiveState")=='inactive':break
+              time.sleep(2)
+          check(value(service,"Result")=='success' and value(service,"ExecMainStatus")=='0','execution failed')
+          report('automatic_trigger',started,'next',value(timer,'NextElapseUSecRealtime'),'result',value(service,'Result'))
+          if time.strftime('%Y-%m-%d')=='2026-12-31':
+              journal=call("journalctl","-u",service,"--no-pager","-n","24","--output=cat")
+              check(journal.count('waiting_period')>=2,'expected both scheduled and manual dry runs')
+              check(not list(Path('/var/lib/dy-finance-delivery').glob('*/receipt.json')),'unexpected delivery')
+              report('waiting_period_checks',journal.count('waiting_period'),'sent',0,'monthly_worker',settings("worker")['State']['Running'])
           PYREMOTE
-          python3 - <<'WRAP'
-          import pathlib,subprocess,os,base64
-          assert subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()=='0321fefb24f123bebfd8a607317a7e4ec399761e'
-          expected=["apps/worker/laike_close/finance_delivery.py","scripts/monthly_finance_push.py","deploy/tencent/dy-finance-delivery.service","deploy/tencent/dy-finance-delivery.timer","tests/test_monthly_finance_delivery.py","docs/verification/20261231-dydata-152-monthly-delivery.md","tests/test_laike_month_close.py","CHANGELOG.md"]
-          assert sorted(subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD']).decode().splitlines())==sorted(expected)
-          payload={}
-          for name in expected[:4]:
-              data=subprocess.check_output(['git','show','HEAD:'+name])
-              payload[pathlib.Path(name).name]=base64.b64encode(data).decode()
-          with (pathlib.Path(os.environ['RUNNER_TEMP'])/'monthly152.py').open('a') as f:
-              print('install('+repr(payload)+')',file=f)
-          WRAP
           python3 -m py_compile "$RUNNER_TEMP/monthly152.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/monthly152.py"
