@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 9
     steps:
-      - name: Verify scheduler heartbeat and daily evidence for private preview
+      - name: Measure available export storage without changes
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -91,12 +91,22 @@ jobs:
                   report('worker_error',codes[-3:],kind[-1:],markers[-1:])
                   raise RuntimeError("worker inspection")
               return res.stdout
-          log=subprocess.run(['docker','logs','--since','12h','--tail','25000','dy-dashboard-worker-1'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20).stdout.decode(errors='replace')
-          logtypes=re.findall(r'laike_estimate_retry type=([A-Za-z]+Error)',log)
-          report('recent_daily',len(logtypes),logtypes[-3:])
-          info=json.loads(worker("from apps.worker.laike_close.daily import current,heads,runs,lines,get_session_factory,revisions\nfrom apps.worker.laike_close.daily_source import export_root\nfrom apps.worker.laike_close.batch import digest\nfrom sqlalchemy import text,select,func\nfrom collections import Counter\nimport json,datetime,os\nday=datetime.date(2026,12,30)\nmonth='2026-12'\ns=get_session_factory()()\ns.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\nstats=current(s,month)\nmod=\"daily-commission-\"+month\npub=s.scalar(select(heads.c.publication_id).where(heads.c.module==mod))\nf=export_root(day)/'receipt.json'\ndef require(c,mark):\n    if not c:raise RuntimeError('CHECK152 '+mark)\nfrom apps.worker.laike_close import collect\nfrom apps.worker.laike_close.daily_source import capture\nfrom apps.worker.resource_monitor import current_resource_decision\nimport traceback,time\nfrom pathlib import Path\nfrom apps.ops_agent.resources import ResourceAction\nfrom apps.api.dy_api.models import ComponentHeartbeat as HB\nfrom apps.worker.resource_monitor import STALE_SECONDS\nfrom apps.worker.laike_close import collect\nimport socket\nhb=s.scalar(select(HB).where(HB.component_type=='worker',HB.component_instance_id.like('worker-resource-monitor-'+socket.gethostname()+'-%')).order_by(HB.last_heartbeat_at.desc()).limit(1))\nresource=(hb.activity_json or {}).get('resource_guard') if hb else {}\nage=(datetime.datetime.now(datetime.timezone.utc)-hb.last_heartbeat_at).total_seconds() if hb else 86400\nallowed=0<=age<=STALE_SECONDS and resource.get('state')=='normal' and resource.get('allow_history')==True\nfrom apps.worker.collectors.coupon_ledgers import coupon_ledger_targets\nfrom apps.worker.laike_close.batch import bounds\nfrom apps.worker.receipt_amounts import verified_ledger_basis_cent\nstart=bounds(month)[0];end=start+datetime.timedelta(days=30)\ncounts=[0,0,0,0]\nfor v,c,o in s.execute(coupon_ledger_targets(start,end)):\n    if v.cancel_time is not None:continue\n    i=int(v.verify_time>=start+datetime.timedelta(days=23))*2\n    counts[i]+=1\n    if verified_ledger_basis_cent(v,coupon_id=c.coupon_id,order_id=o.order_id) is not None:counts[i+1]+=1\n\nz=collect._capacity_marker()\ndata={'pending':collect.export_paused(),'active':collect.FIXED_BROWSER_EXPORT_ACTIVE_FILE.exists(),'room':allowed,'count':counts,'hbage':int(age),'can':resource.get('allow_history'),'state':resource.get('state'),'from':os.getenv('LAIKE_DAILY_FROM',''),'ago':int((time.time()-z.stat().st_mtime)//60) if z.exists() else None}\ndata['days']=[j for j in range(24,31) if (export_root(day.replace(day=j))/'receipt.json').is_file()]\ns.close()\nif data['room'] and not data['active']:\n    try:\n        rows,sales,r=capture(get_session_factory(),day)\n        data['ok']=r['counts']\n    except Exception as e:\n        data['error']=type(e).__name__\n        data['frames']=[x.name+str(x.lineno) for x in traceback.extract_tb(e.__traceback__) if '/laike_close/' in x.filename][-5:]\n        if isinstance(e,(ValueError,RuntimeError)) and str(e).isascii() and not any(x in str(e) for x in ('http','@','=',':','/')):\n            data['why']=str(e)[:64]\nprint(json.dumps(data))"))
-          seal(info)
-          report('day_capture',bool(info.get("ok")),'sent',False)
+          info=json.loads(worker("from apps.worker.laike_close.daily import current,heads,runs,lines,get_session_factory,revisions\nfrom apps.worker.laike_close.daily_source import export_root\nfrom apps.worker.laike_close.batch import digest\nfrom sqlalchemy import text,select,func\nfrom collections import Counter\nimport json,datetime,os\nday=datetime.date(2026,12,30)\nmonth='2026-12'\ns=get_session_factory()()\ns.execute(text(\"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY\"))\nstats=current(s,month)\nmod=\"daily-commission-\"+month\npub=s.scalar(select(heads.c.publication_id).where(heads.c.module==mod))\nf=export_root(day)/'receipt.json'\ndef require(c,mark):\n    if not c:raise RuntimeError('CHECK152 '+mark)\nimport shutil\nfrom apps.worker.laike_close.daily_source import MAX_ARCHIVE_BYTES,MAX_FILE_BYTES\np=f.parent\nu=shutil.disk_usage(p)\nfiles=[x for x in p.parent.glob('*/*.xlsx') if not x.is_symlink()]\nsize=sum(x.stat().st_size for x in files)\nM=1024**2\nprint(json.dumps([len(files),size//M,MAX_ARCHIVE_BYTES//M,u.total//M,u.free//M,int(max(u.total*.15,10*1024**3)+2*MAX_FILE_BYTES)//M]))"))
+          def runcheck(*a,t=55):
+              try:return call(*a,limit=t)
+              except Exception:return ''
+          def summary(p):
+              u=shutil.disk_usage(p)
+              return [u.total//1048576,u.free//1048576]
+          items=['backups','releases','artifacts','logs','backup','repo']
+          sizes=[]
+          for p in [base/k for k in items]:
+              size=runcheck('du','-sm',str(p)).split()
+              sizes.append(int(size[0]) if size else 0)
+          cache=runcheck('docker','system','df','--format','{{.Type}}|{{.Size}}|{{.Reclaimable}}')
+          data=[info,summary(base),sizes,cache[:215]]
+          seal(data)
+          report('archive_limit_ok',info[1]+256<=info[2],'free_limit_ok',info[4]>info[5],'read_only',True)
           PYREMOTE
           python3 -m py_compile "$RUNNER_TEMP/monthly152.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/monthly152.py"
