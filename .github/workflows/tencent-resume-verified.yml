@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 9
     steps:
-      - name: Verify the archived test-only workbook and post once to the pinned recipient
+      - name: Read back numeric cells at Excel precision and deliver the approved test once
         shell: bash
         env:
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
@@ -102,8 +102,9 @@ jobs:
           from decimal import Decimal
           def as_cents(cell):
               val=Decimal(cell)*100
-              check(val==val.to_integral_value(),"fractional cents")
-              return int(val)
+              exact=Decimal(str(float(cell)))*100
+              check(exact==exact.to_integral_value() and abs(val-exact)<Decimal("0.0000001"),"fractional cents")
+              return int(exact)
           def strings(node):
               return ''.join(t.text or '' for t in node.findall('.//{*}t'))
           def fields(row):
