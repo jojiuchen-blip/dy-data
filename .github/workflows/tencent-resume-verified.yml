@@ -12,9 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - name: Validate scheduled monthly settlement and provision a private one-use recipient
+      - name: Install sealed recipient in server-only storage, without sending any message
         shell: bash
         env:
+          ENVELOPE: ${{ secrets.DY152_TRANSFER_4844D179 }}
           TENCENT_HOST: ${{ vars.TENCENT_HOST }}
           TENCENT_SSH_PORT: ${{ vars.TENCENT_SSH_PORT }}
           TENCENT_SSH_USER: ${{ vars.TENCENT_SSH_USER }}
@@ -54,51 +55,34 @@ jobs:
           lock=open('/run/dy-dashboard-release.lock','a')
           fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
           check(os.geteuid()==0 and base.resolve()==base,'host')
-          import ssl,socket
-          usage=shutil.disk_usage(base)
-          check(usage.free>max(10*2**30,0.15*usage.total),"capacity")
+          import base64
           host=base/'releases'/'finance-delivery-152'
-          host.mkdir(mode=0o700,exist_ok=True)
           check(host.resolve()==host and host.stat().st_uid==0 and host.stat().st_mode&0o077==0,'private directory')
-          report("systemd",call('systemctl','--version').splitlines()[0].split()[1],sys.version.split()[0],query_revision(),shutil.which("docker"))
-          obj=settings("worker")
-          report("worker",obj["Image"][7:19],obj["State"]["Running"],obj["State"].get("Health",{}).get("Status"),obj['Config']['WorkingDir'])
-          report("existing",sum('month' in s.lower() or 'finance' in s.lower() for s in call('systemctl','list-timers','--all','--no-pager').splitlines()),any('WECOM' in s and ('FINANCE' in s or 'CLOSE' in s) for s in envmap(obj)))
-          try:
-              with socket.create_connection(('qyapi.weixin.qq.com',443),timeout=8) as sock:
-                  with ssl.create_default_context().wrap_socket(sock,server_hostname="qyapi.weixin.qq.com") as tls:report("network",tls.version())
-          except Exception as e:report("no_tls",type(e).__name__)
-          script="""
-          from apps.worker.laike_close.__main__ import status
-          from apps.worker.laike_close import collect,review,report
-          from apps.worker import priority_scheduler,scheduler
-          from apps.api.dy_api.db import get_session_factory
-          from sqlalchemy import text
-          from datetime import datetime
-          import inspect,json,os,sys,hashlib
-          from pathlib import Path
-          print('host_time',datetime.now(collect.SH).isoformat()[:19],sys.version.split()[0])
-          with get_session_factory()() as s:
-              s.execute(text('SET TRANSACTION READ ONLY'))
-              st,_=status(s,'2026-12')
-              print('current',json.dumps({k:v for k,v in st.items() if k in ('configured','monthly_mode','ledger_mode','worker_continuous_mode','browser_configured','sources_sealed','month_complete','report_ready','latest_full_daily_at','current_statements','visible_statements')}))
-          for mod in [collect,report,review,priority_scheduler,scheduler]:
-              print('source',mod.__name__,hashlib.sha256(Path(mod.__file__).read_bytes().replace(bytes([13,10]),bytes([10]))).hexdigest()[:16])
-          print("slots",priority_scheduler.PRIORITY_DAILY_CUTOFF,scheduler.MONTH_CLOSE_DISCOVERY_INTERVAL_SECONDS)
-          for hour in [21,22,23,0,1,2]:
-              t=datetime(2026,12,31,hour,tzinfo=collect.SH) if hour>2 else datetime(2027,1,1,hour,tzinfo=collect.SH)
-              print('collect',hour,collect.due(t))
-          print('scope',bool(os.getenv('LAIKE_CLOSE_FROM')), 'collection_loop' in inspect.getsource(scheduler))
-          """
-          r=subprocess.run(['docker','exec','-i','dy-dashboard-worker-1','python','-'],input=script.encode(),capture_output=True,timeout=70)
-          for l in r.stdout.decode(errors='ignore').splitlines():
-              if l.startswith(('current {','host_time ','source apps.worker','collect ','slots ','scope ')):report(l)
-          if r.returncode:report("check_failed",r.returncode,re.findall(rb'([A-Za-z]{2,40}Error)',r.stderr)[-2:])
-          key=host/'transport.key'
-          cert=host/'transport.pem'
-          if not key.exists():
-              call('openssl','req','-new','-newkey','rsa:3072','-days','1','-nodes','-x509','-subj','/CN=dy-monthly-target','-keyout',str(key),'-out',str(cert))
-          for line in cert.read_text().splitlines():report('recipient',line)
+          def install(envelope):
+              raw=base64.b64decode(envelope,validate=True)
+              check(hashlib.sha256(raw).hexdigest()=="fa8bf4247de5852502eca5a8594c36277df5de8cf6847d02a1da095d4ecd99a9","transport consistency")
+              target=host/'destination'
+              check(not target.is_symlink(),"invalid path")
+              if not target.exists():
+                  res=subprocess.run(['openssl','cms','-decrypt','-binary','-inform','DER','-inkey',str(host/'transport.key'),'-recip',str(host/'transport.pem')],input=raw,capture_output=True)
+                  check(res.returncode==0 and hashlib.sha256(res.stdout).hexdigest()=="9dcf5ac027423173b125a740f85fbc3e5518f86d9ef22df609ff9686ba8da73d","delivery check")
+                  check(re.fullmatch(rb'https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[0-9a-f-]{36}',res.stdout),'recipient format')
+                  with target.open('xb') as f:
+                      f.write(res.stdout)
+                      f.flush()
+                      os.fsync(f.fileno())
+              check(target.stat().st_uid==0 and target.stat().st_mode&0o077==0,"target permissions")
+              check(hashlib.sha256(target.read_bytes()).hexdigest()=="9dcf5ac027423173b125a740f85fbc3e5518f86d9ef22df609ff9686ba8da73d","recipient changed")
+              for p in (host/'transport.key',host/'transport.pem'):
+                  if p.resolve()==p and p.is_file() and not p.is_symlink():p.unlink()
+              report('protected_recipient',True,'one_time_key_removed',not (host/'transport.key').exists(),'send_attempts',0)
           PYREMOTE
+          python3 - <<'WRAP'
+          import os,pathlib,base64
+          blob=os.environ['ENVELOPE']
+          assert base64.b64decode(blob,validate=True)
+          with (pathlib.Path(os.environ['RUNNER_TEMP'])/'monthly152.py').open('a') as f:f.write('install('+repr(blob)+')\n')
+          WRAP
+          unset ENVELOPE
           python3 -m py_compile "$RUNNER_TEMP/monthly152.py"
           ssh -i ~/.ssh/tencent_lighthouse -p "${TENCENT_SSH_PORT:-22}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=15 -o ConnectTimeout=20 "$TENCENT_SSH_USER@$TENCENT_HOST" 'sudo -n python3 -u -' < "$RUNNER_TEMP/monthly152.py"
